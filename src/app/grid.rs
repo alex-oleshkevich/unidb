@@ -2,24 +2,29 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, Window, div,
-    px,
+    App, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, SharedString, Stateful, Styled as _, Window, div, px,
 };
 use rever_ui::Palette;
 use serde_json::{Map, Value};
 
+use super::theme::Colors;
+
 use crate::db::{self, Cell, Row};
 
 const CHAR_WIDTH: f32 = 8.;
-const CELL_PADDING: f32 = 20.;
+const CELL_PADDING: f32 = 18.;
 const MIN_WIDTH: f32 = 72.;
 const MAX_WIDTH: f32 = 320.;
+pub const ROW_HEIGHT: f32 = 24.;
+pub const HEADER_HEIGHT: f32 = 28.;
 const MEASURED_ROWS: usize = 100;
 const SHOWN_CHARS: usize = 300;
 const SHOWN_BYTES: usize = 32;
 
 #[derive(Default)]
 pub struct Grid {
+    pub selected: Option<(usize, usize)>,
     columns: Vec<db::Column>,
     // The column shown at each place, changed by dragging a header
     order: Vec<usize>,
@@ -36,6 +41,7 @@ impl Grid {
         self.order = (0..columns.len()).collect();
         self.columns = columns;
         self.rows.clear();
+        self.selected = None;
     }
 
     // True when a column became wider
@@ -133,7 +139,8 @@ impl TableDelegate for Grid {
     fn column(&self, index: usize, _: &App) -> Column {
         let Some(index) = self.data_column(index) else {
             return Column::new("row", "")
-                .width(px(56.))
+                .width(px(52.))
+                .p_0()
                 .text_right()
                 .fixed_left()
                 .movable(false)
@@ -142,6 +149,7 @@ impl TableDelegate for Grid {
         };
 
         let column = Column::new(index.to_string(), self.columns[index].name.clone())
+            .p_0()
             .width(px(self.widths[index]));
         if self.is_number(index) {
             column.text_right()
@@ -166,6 +174,42 @@ impl TableDelegate for Grid {
         }
     }
 
+    fn render_tr(
+        &mut self,
+        row: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        // The kit's own line under a row cuts the lines between the cells
+        div().id(("row", row)).border_b_0()
+    }
+
+    fn render_th(
+        &mut self,
+        column: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let palette = *cx.global::<Palette>();
+
+        div()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            // The kit keeps 8 px for a sort icon that is never drawn
+            .mr(px(-8.))
+            .px(px(8.))
+            .line_height(px(HEADER_HEIGHT - 1.))
+            .truncate()
+            .text_left()
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .bg(palette.panel)
+            .border_r_1()
+            .border_color(palette.line)
+            .child(self.column_name(column).unwrap_or_default().to_string())
+    }
+
     fn render_td(
         &mut self,
         row: usize,
@@ -174,13 +218,32 @@ impl TableDelegate for Grid {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let palette = *cx.global::<Palette>();
+        let line = palette.line.alpha(0.55);
+        let is_selected = self.selected.is_some_and(|(selected, _)| selected == row);
         let text = div()
+            .size_full()
+            .px(px(8.))
+            .line_height(px(ROW_HEIGHT - 1.))
             .truncate()
+            .border_r_1()
+            .border_b_1()
+            .border_color(line)
             .font_family(cx.theme().mono_font_family.clone())
-            .text_size(cx.theme().mono_font_size);
+            .text_size(cx.theme().mono_font_size)
+            .when(is_selected, |text| text.bg(cx.global::<Colors>().soft));
         if column == 0 {
-            return text.text_color(palette.faint).child((row + 1).to_string());
+            return text
+                .when(!is_selected, |text| text.bg(palette.panel))
+                .text_size(px(12.))
+                .text_color(palette.faint)
+                .child((row + 1).to_string());
         }
+        let text = text.when(self.selected == Some((row, column)), |text| {
+            text.border_2()
+                .px(px(6.))
+                .line_height(px(ROW_HEIGHT - 4.))
+                .border_color(palette.accent)
+        });
 
         let Some(cell) = self.cell(row, column) else {
             return text;

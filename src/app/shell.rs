@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -22,15 +22,16 @@ use gpui_kit::{
     Subscription, Window, canvas, div, px,
 };
 use rever_ui::{
-    Palette, Panel, Panels, PickerItem, PickerPicked, PickerState, Side, WorkbenchState,
-    empty_state, icon_button, panel_head, panel_title, picker, picker_popover, status_bar,
-    text_button, title_bar, workbench,
+    Palette, Panel, Panels, Side, WorkbenchState, empty_state, icon_button, panel_head, picker,
+    status_bar, text_button, title_bar, workbench,
 };
 
 use super::connection_form::{ConnectionForm, FormEvent};
+use super::controls::{heading, normal, text_input};
 use super::dialogs::{Changed, DialogEvent, SaveAs};
 use super::finder::{Finder, FinderEvent, Found, Pick};
 use super::frame_stats::FrameStats;
+use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popover};
 use super::query_tab::{QueryTab, Source, file_title, open};
 use super::suggest::SharedCatalog;
 use super::tree::{self, Node, TreeRows, connection_row, group_row, schema_row};
@@ -48,6 +49,7 @@ use crate::project::{Connection, ConnectionKind, Project};
 use crate::secrets::{Keyring as _, SystemKeyring};
 
 const MESSAGE_CHARS: usize = 500;
+const PATH_CHARS: usize = 28;
 const ROW_HEIGHT: f32 = 26.;
 const QUERIES_MAX_HEIGHT: f32 = 220.;
 
@@ -142,7 +144,7 @@ pub struct Shell {
     queries: Vec<PathBuf>,
     home: Option<Home>,
     projects: Vec<KnownProject>,
-    project_picker: Entity<PickerState>,
+    project_menu: Entity<ProjectMenu>,
     overlay: Option<(Overlay, Subscription)>,
     focus_before: Option<FocusHandle>,
     message: Option<SharedString>,
@@ -179,11 +181,11 @@ impl Shell {
 
         let tree = cx.new(|cx| TreeState::new(cx));
         cx.subscribe_in(&tree, window, Self::on_tree_event).detach();
-        let project_picker = cx.new(|cx| PickerState::new(window, cx));
-        cx.subscribe_in(&project_picker, window, Self::on_project_picked)
+        let project_menu = cx.new(|cx| ProjectMenu::new(window, cx));
+        cx.subscribe_in(&project_menu, window, Self::on_project_picked)
             .detach();
-        cx.observe(&project_picker, |this, picker, cx| {
-            if picker.read(cx).is_open() {
+        cx.observe(&project_menu, |this, menu, cx| {
+            if menu.read(cx).is_open() {
                 this.read_projects(cx);
             }
             cx.notify();
@@ -233,7 +235,7 @@ impl Shell {
             queries: opened.queries,
             home,
             projects: state.projects,
-            project_picker,
+            project_menu,
             overlay: None,
             focus_before: None,
             message: None,
@@ -491,19 +493,19 @@ impl Shell {
 
     fn on_project_picked(
         &mut self,
-        _: &Entity<PickerState>,
-        picked: &PickerPicked,
+        _: &Entity<ProjectMenu>,
+        picked: &ProjectPicked,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match (picked.section, picked.row) {
-            (0, row) => {
-                if let Some(known) = self.projects.get(row) {
+        match picked {
+            ProjectPicked::Known(row) => {
+                if let Some(known) = self.projects.get(*row) {
                     self.open_project(known.root.clone(), cx);
                 }
             }
-            (_, 0) => self.new_project(cx),
-            _ => self.open_folder(window, cx),
+            ProjectPicked::New => self.new_project(cx),
+            ProjectPicked::OpenFolder => self.open_folder(window, cx),
         }
     }
 
@@ -627,6 +629,14 @@ impl Shell {
     }
 
     fn open_form(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = index
+            && self.entries[index].is_changed()
+        {
+            // Saving the form approves its target, so the difference has to be seen first
+            self.open_changed(index, window, cx);
+            return;
+        }
+
         let entry = index.and_then(|index| self.entries.get(index));
         let connection = entry.map(|entry| (entry.connection.clone(), entry.access));
         let password = entry.and_then(|entry| entry.password.clone());
@@ -781,6 +791,7 @@ impl Shell {
         self.query_rows = rows;
         self.query_tree
             .update(cx, |tree, cx| tree.set_items(items, cx));
+        self.mark_query(cx);
     }
 
     fn toggle_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1018,6 +1029,7 @@ impl Shell {
                     this.queries = queries;
                     this.build_queries(cx);
                     tab.update(cx, |tab, cx| tab.saved_as(path, text, cx));
+                    this.mark_query(cx);
                     this.close_overlay(window, cx);
                     if closes {
                         let place = this.tabs.iter().position(|other| *other == tab);
@@ -1221,7 +1233,21 @@ impl Shell {
         if let Some(tab) = self.tabs.get(index) {
             tab.update(cx, |tab, cx| tab.focus(window, cx));
         }
+        self.mark_query(cx);
         cx.notify();
+    }
+
+    fn mark_query(&mut self, cx: &mut Context<Self>) {
+        let row = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| match &tab.read(cx).source {
+                Source::Scratchpad(_) => Some(0),
+                Source::File(path) => Some(1 + self.queries.iter().position(|it| it == path)?),
+                Source::Untitled => None,
+            });
+        self.query_tree
+            .update(cx, |tree, cx| tree.set_selected_index(row, cx));
     }
 
     fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1332,7 +1358,7 @@ impl Shell {
         let has_project = self.home.is_some();
         let filter = self.filter.as_ref().map(|filter| {
             div().key_context("TreeFilter").flex_none().p(px(6.)).child(
-                Input::new(filter).prefix(
+                text_input(filter).prefix(
                     Icon::new(IconName::Search)
                         .size(px(14.))
                         .text_color(palette.faint),
@@ -1344,7 +1370,7 @@ impl Shell {
             .min_h_0()
             .child(
                 panel_head(cx)
-                    .child(panel_title("Databases", cx))
+                    .child(heading("Databases"))
                     .child(div().flex_1())
                     .child(
                         icon_button("filter", IconName::Search, self.filter.is_some(), cx)
@@ -1389,7 +1415,7 @@ impl Shell {
                 .child(
                     panel_head(cx)
                         .border_b_0()
-                        .child(panel_title("Queries", cx))
+                        .child(heading("Queries"))
                         .child(div().flex_1())
                         .child(
                             icon_button("new-query-file", IconName::Plus, false, cx)
@@ -1541,7 +1567,7 @@ impl Shell {
 
     fn start_screen(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let action = |id: &'static str, icon: Lucide, label: &'static str| {
-            Button::new(id).ghost().icon(icon).label(label)
+            normal(Button::new(id)).ghost().icon(icon).label(label)
         };
 
         h_flex().size_full().justify_center().child(
@@ -1571,33 +1597,26 @@ impl Shell {
         let projects = self
             .projects
             .iter()
-            .map(|known| PickerItem {
+            .map(|known| ProjectRow {
+                icon: Lucide::Folder,
                 label: file_title(&known.root),
                 detail: Some(shown_path(&known.root, home_dir.as_deref()).into()),
-                current: Some(&known.root) == current,
+                is_current: Some(&known.root) == current,
             })
             .collect();
-        let action = |label: &'static str| PickerItem {
-            label: label.into(),
-            detail: None,
-            current: false,
-        };
-        let switcher = picker_popover(
-            "projects",
+        let switcher = project_popover(
             picker("project", self.name.clone(), cx).font_weight(gpui_kit::FontWeight::SEMIBOLD),
-            &self.project_picker,
-            vec![
-                projects,
-                vec![action("New project"), action("Open folder…")],
-            ],
+            &self.project_menu,
+            projects,
             cx,
         );
 
-        title_bar(cx).child(
+        let bar = title_bar(cx).when(!cfg!(target_os = "macos"), |bar| bar.pl(px(8.)));
+        bar.child(
             h_flex()
                 .size_full()
-                .px(px(6.))
-                .gap(px(4.))
+                .pr(px(10.))
+                .gap(px(2.))
                 .child(switcher)
                 .when(self.home.is_none(), |bar| {
                     bar.child(
@@ -1632,6 +1651,7 @@ impl Shell {
             .children(active.map(|tab| {
                 let is_production = tab.connection.kind == ConnectionKind::Production;
                 h_flex()
+                    .px(px(6.))
                     .gap(px(6.))
                     .when(is_production, |row| {
                         row.child(tree::production_dot(palette))
@@ -1644,13 +1664,14 @@ impl Shell {
                     .filter(|tab| tab.access == Access::ReadOnly)
                     .map(|_| {
                         h_flex()
-                            .gap(px(4.))
-                            .child(Icon::new(Lucide::Lock).size(px(12.)))
+                            .px(px(6.))
+                            .gap(px(6.))
+                            .child(Icon::new(Lucide::Lock).size(px(14.)))
                             .child("Read-only")
                     }),
             )
             .child(div().flex_1())
-            .children(active.map(|tab| div().child(tab.position())))
+            .children(active.map(|tab| div().px(px(6.)).child(tab.position())))
     }
 
     fn tab_strip(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1670,8 +1691,27 @@ impl Shell {
                     Source::File(_) | Source::Untitled => Lucide::FileCode,
                 };
 
+                let is_active = index == self.active;
+                let group: SharedString = format!("tab-{index}").into();
+                let close = icon_button(("close-tab", index), IconName::Close, false, cx)
+                    .size(px(18.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close(index, window, cx);
+                    }));
+
                 Tab::new()
-                    .label(dragged.title.clone())
+                    .aria_label(dragged.title.clone())
+                    .group(group.clone())
+                    // Takes back the padding the kit puts between the icon, the name and the cross
+                    .child(
+                        div()
+                            .mx(px(-10.))
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14.))
+                            .child(dragged.title.clone()),
+                    )
                     .prefix(
                         h_flex()
                             .pl(px(10.))
@@ -1683,18 +1723,43 @@ impl Shell {
                     )
                     .suffix(
                         h_flex()
-                            .pr(px(4.))
-                            .when(is_dirty, |suffix| {
-                                suffix.child(div().size(px(7.)).rounded_full().bg(palette.text))
-                            })
+                            .h_full()
+                            .pr(px(6.))
                             .child(
-                                icon_button(("close-tab", index), IconName::Close, false, cx)
-                                    .size(px(22.))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.close(index, window, cx);
-                                    })),
-                            ),
+                                div()
+                                    .relative()
+                                    .size(px(18.))
+                                    .when(is_dirty, |place| {
+                                        place.child(
+                                            div()
+                                                .absolute()
+                                                .inset(px(5.5))
+                                                .rounded_full()
+                                                .bg(palette.text)
+                                                .group_hover(group.clone(), |dot| dot.invisible()),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .when(!is_active || is_dirty, |cross| {
+                                                cross
+                                                    .invisible()
+                                                    .group_hover(group, |cross| cross.visible())
+                                            })
+                                            .child(close),
+                                    ),
+                            )
+                            .when(!is_active && index + 1 != self.active, |suffix| {
+                                suffix.child(
+                                    div()
+                                        .absolute()
+                                        .right_0()
+                                        .top_0()
+                                        .h_full()
+                                        .w(px(1.))
+                                        .bg(palette.line),
+                                )
+                            }),
                     )
                     .on_mouse_down(
                         MouseButton::Middle,
@@ -1715,7 +1780,6 @@ impl Shell {
 
         TabBar::new("tabs")
             .max_width(px(220.))
-            .menu(true)
             .children(tabs)
             .selected_index(self.active)
             .on_click(cx.listener(|this, index: &usize, window, cx| {
@@ -1885,7 +1949,7 @@ impl Render for Shell {
                     .inset_0()
                     .items_start()
                     .when(is_dialog, |layer| {
-                        layer.justify_center().pt(px(72.)).px(px(16.)).occlude()
+                        layer.justify_center().items_center().p(px(16.)).occlude()
                     })
                     .child(view)
             }))
@@ -1900,8 +1964,16 @@ impl Render for Shell {
 }
 
 fn shown_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
-    match home.and_then(|home| path.strip_prefix(home).ok()) {
+    let path = match home.and_then(|home| path.strip_prefix(home).ok()) {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
+    };
+
+    // The list shortens the name and not the path, so a long path would leave no name
+    let chars = path.chars().count();
+    if chars <= PATH_CHARS {
+        return path;
     }
+    let end: String = path.chars().skip(chars - PATH_CHARS + 1).collect();
+    format!("…{end}")
 }

@@ -1,8 +1,10 @@
 mod connection_form;
+mod controls;
 mod dialogs;
 mod finder;
 mod frame_stats;
 mod grid;
+mod project_menu;
 mod prompt;
 mod query_tab;
 mod result;
@@ -16,7 +18,7 @@ mod windows;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
-use gpui_kit::{App, Global, KeyBinding, px, size};
+use gpui_kit::{Global, KeyBinding, px, size};
 use rever_ui::Metrics;
 
 use crate::db::{Password, Target};
@@ -179,7 +181,7 @@ pub fn run(opened: Opened) -> Result<()> {
     let handle = runtime.handle().clone();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             rever_ui::init(METRICS, cx);

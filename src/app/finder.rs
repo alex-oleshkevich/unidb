@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{CommandGroup, CommandItem, CommandState};
-use gpui_kit::component::{Icon, Sizable as _, h_flex};
+use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use rever_ui::{Palette, key_text, palette, palette_layer};
 
+use super::controls::small;
 use super::tree::production_dot;
 use crate::completion::{fuzzy, matched};
 
@@ -125,28 +126,29 @@ impl Render for Finder {
 
         let open = cx.weak_entity();
         let query = cx.weak_entity();
-        let list = list.footer(move |_, _, cx| {
+        let tables: Vec<bool> = self
+            .shown
+            .iter()
+            .map(|index| matches!(self.all[*index].pick, Pick::Table { .. }))
+            .collect();
+        let list = list.footer(move |command, _, cx| {
             let palette = *cx.global::<Palette>();
             let open = open.clone();
             let query = query.clone();
-            let is_table = query
-                .read_with(cx, |this, cx| {
-                    this.selected(cx)
-                        .is_some_and(|index| matches!(this.all[index].pick, Pick::Table { .. }))
-                })
-                .unwrap_or(false);
+            // The list is being drawn, so its own state is the argument and reading the entity panics
+            let place = command.selected_index().map(|place| place.row);
+            let is_table = place.is_some_and(|row| tables.get(row) == Some(&true));
 
             h_flex()
                 .justify_end()
                 .gap(px(4.))
-                .p(px(4.))
+                .p(px(5.))
                 .border_t_1()
                 .border_color(palette.line)
                 .when(is_table, |foot| {
                     foot.child(
-                        Button::new("finder-query")
+                        small(Button::new("finder-query"))
                             .ghost()
-                            .small()
                             .label("New query")
                             .on_click(move |_, _, cx| {
                                 query
@@ -160,9 +162,8 @@ impl Render for Finder {
                     )
                 })
                 .child(
-                    Button::new("finder-open")
+                    small(Button::new("finder-open"))
                         .ghost()
-                        .small()
                         .label("Open")
                         .on_click(move |_, _, cx| {
                             open.update(cx, |this, cx| {
@@ -175,7 +176,7 @@ impl Render for Finder {
                 )
         });
 
-        div().child(palette_layer(
+        div().size_full().child(palette_layer(
             list,
             move |_, cx| {
                 dismissed

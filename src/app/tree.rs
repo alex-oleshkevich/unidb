@@ -297,20 +297,20 @@ pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, cx: &App) -> ListItem
         } else {
             IconName::ChevronRight
         })
-        .size(px(14.))
+        .size(px(12.))
         .text_color(palette.faint)
     });
 
     ListItem::new(index)
         .h(px(ROW_HEIGHT))
         .py_0()
-        .pl(px(8. + entry.depth() as f32 * INDENT))
-        .pr(px(10.))
+        .pl(px(6. + entry.depth() as f32 * INDENT))
+        .pr(px(8.))
         .child(
             h_flex()
                 .w_full()
                 .gap(px(6.))
-                .child(div().w(px(14.)).flex_none().children(chevron))
+                .child(div().w(px(12.)).flex_none().children(chevron))
                 .children(row.engine.map(|engine| engine_badge(engine, cx)))
                 .children(
                     row.icon
@@ -321,11 +321,10 @@ pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, cx: &App) -> ListItem
                                 icon
                             }
                         })
-                        .map(|icon| Icon::new(icon).size(px(14.)).text_color(palette.muted)),
+                        .map(|icon| Icon::new(icon).size(px(14.)).text_color(palette.faint)),
                 )
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .when(matches!(row.node, Node::Note(_)), |label| {
@@ -334,6 +333,7 @@ pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, cx: &App) -> ListItem
                         .child(entry.item().label.clone()),
                 )
                 .when(row.is_production, |row| row.child(production_dot(palette)))
+                .child(div().flex_1())
                 .children(row.detail.clone().map(|detail| {
                     div()
                         .flex_none()

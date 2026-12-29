@@ -37,6 +37,7 @@ impl ResultPane {
         let grid = cx.new(|cx| {
             TableState::new(Grid::default(), window, cx)
                 .cell_selectable(true)
+                .row_header(false)
                 .sortable(false)
         });
         cx.subscribe_in(&grid, window, QueryTab::on_grid_event)

@@ -14,14 +14,17 @@ case $command in
 start) # [WIDTH HEIGHT]
     mkdir -p "$shots" var/live/home
     docker build -q -t unidb-live -f scripts/live.Dockerfile scripts >/dev/null 2>&1
-    host_pwd=$PWD
+    host_home=$HOME
     # Docker resolves paths on the host, not in the T3 Code box
-    command -v pkg-config >/dev/null || host_pwd=$HOME/.local/share/t3-code/home${PWD#"$HOME"}
+    command -v pkg-config >/dev/null || host_home=$HOME/.local/share/t3-code/home
+    # A debug build reads its icons from the registry of the machine that built it, here or in CI
+    registry=.cargo/registry
     gpu=()
     docker run --rm -v /dev:/host:ro debian:trixie-slim test -e /host/dri/renderD128 && gpu=(--device /dev/dri)
     docker run -d --rm --init --name "$name" --network host "${gpu[@]}" --user "$(id -u):$(id -g)" \
         $(docker run --rm -v /dev:/host:ro debian:trixie-slim stat -c '--group-add %g' /host/dri/renderD128 2>/dev/null) \
-        -v "$host_pwd:/unidb" -w /unidb/var/live --tmpfs "/run/user:mode=1777" \
+        -v "$host_home${PWD#"$HOME"}:/unidb" -w /unidb/var/live --tmpfs "/run/user:mode=1777" \
+        -v "$host_home/$registry:$HOME/$registry:ro" -v "$host_home/$registry:/home/runner/$registry:ro" \
         -e HOME=/unidb/var/live/home -e XDG_RUNTIME_DIR=/run/user/live -e WAYLAND_DISPLAY=wayland-1 \
         -e SWAYSOCK=/run/user/live/sway.sock -e WLR_BACKENDS=headless -e WLR_LIBINPUT_NO_DEVICES=1 \
         -e WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128 \
@@ -31,6 +34,7 @@ start) # [WIDTH HEIGHT]
                 "seat * hide_cursor 0" "xwayland disable" > /run/user/live/config
             exec sway -c /run/user/live/config 2>sway.log' >/dev/null
     for _ in $(seq 50); do docker exec "$name" swaymsg -t get_outputs >/dev/null 2>&1 && break; sleep .2; done
+    docker exec -d "$name" python3 /unidb/scripts/live-pointer.py; sleep .5
     ;;
 run) # ENV=VALUE... BINARY ARGS...
     docker exec -d "$name" sh -c 'exec env "$@" >>app.log 2>&1' sh "$@"; sleep 3 ;;

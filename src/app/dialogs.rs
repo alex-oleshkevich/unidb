@@ -1,37 +1,42 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, div, px,
 };
 use rever_ui::{Palette, icon_button};
 
 use super::CloseForm;
-use crate::db::{Engine, Password};
+use super::controls::{normal, text_input};
+use super::theme::Colors;
+use crate::db::{Engine, Password, Target};
 use crate::local::Approval;
 use crate::project::Connection;
 
 const NAME_WIDTH: f32 = 110.;
 
-pub fn dialog_frame(width: f32, palette: Palette) -> Div {
+pub fn dialog_frame(width: f32, cx: &App) -> Div {
+    let palette = *cx.global::<Palette>();
+
     v_flex()
         .w(px(width))
         .max_w_full()
-        .bg(palette.panel)
+        .bg(cx.global::<Colors>().raised)
         .text_color(palette.text)
         .border_1()
-        .border_color(palette.line)
-        .rounded(px(8.))
+        .border_color(palette.line_strong)
+        .rounded(px(7.))
         .shadow_lg()
 }
 
 pub fn dialog_head(palette: Palette) -> Div {
     h_flex()
-        .h(px(36.))
+        .h(px(32.))
         .flex_none()
-        .px(px(12.))
+        .pl(px(10.))
+        .pr(px(5.))
         .border_b_1()
         .border_color(palette.line)
         .font_weight(FontWeight::SEMIBOLD)
@@ -40,8 +45,9 @@ pub fn dialog_head(palette: Palette) -> Div {
 pub fn dialog_foot(palette: Palette) -> Div {
     h_flex()
         .flex_none()
-        .p(px(12.))
-        .gap(px(8.))
+        .px(px(10.))
+        .py(px(8.))
+        .gap(px(6.))
         .border_t_1()
         .border_color(palette.line)
 }
@@ -91,7 +97,7 @@ impl Render for SaveAs {
         let palette = *cx.global::<Palette>();
         let is_empty = self.name.read(cx).value().trim().is_empty();
 
-        dialog_frame(400., palette)
+        dialog_frame(400., cx)
             .key_context("ConnectionForm")
             .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(DialogEvent::Closed)))
             .child(dialog_head(palette).child("Save query"))
@@ -100,7 +106,7 @@ impl Render for SaveAs {
                     .p(px(12.))
                     .gap(px(8.))
                     .child(
-                        Input::new(&self.name)
+                        text_input(&self.name)
                             .aria_label("Name")
                             .suffix(div().text_color(palette.faint).child(".sql")),
                     )
@@ -114,13 +120,13 @@ impl Render for SaveAs {
                 dialog_foot(palette)
                     .child(div().flex_1())
                     .child(
-                        Button::new("cancel")
+                        normal(Button::new("cancel"))
                             .ghost()
                             .label("Cancel")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Closed))),
                     )
                     .child(
-                        Button::new("save")
+                        normal(Button::new("save"))
                             .primary()
                             .label("Save")
                             .disabled(is_empty)
@@ -148,7 +154,15 @@ impl Changed {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let password = cx.new(|cx| {
+            let host = match &connection.target {
+                Target::Sqlite(_) => String::new(),
+                Target::Postgres(server) | Target::MySql(server) => server.host.clone(),
+            };
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(format!("Password for {host}"))
+        });
         password.update(cx, |password, cx| password.focus(window, cx));
         cx.subscribe(&password, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -175,6 +189,7 @@ impl Changed {
 impl Render for Changed {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.global::<Palette>();
+        let colors = *cx.global::<Colors>();
         let mono = cx.theme().mono_font_family.clone();
         let now = self.connection.details();
         let mut names: Vec<&String> = self
@@ -206,7 +221,7 @@ impl Render for Changed {
             let is_changed = before != after;
 
             row()
-                .when(is_changed, |row| row.bg(palette.active))
+                .when(is_changed, |row| row.bg(colors.soft))
                 .child(
                     div()
                         .w(px(NAME_WIDTH))
@@ -228,13 +243,13 @@ impl Render for Changed {
                         .min_w_0()
                         .font_family(mono.clone())
                         .text_size(px(13.))
-                        .when(is_changed, |value| value.text_color(palette.error))
+                        .when(is_changed, |value| value.text_color(colors.draft))
                         .child(after),
                 )
         });
         let has_password = self.connection.target.engine() != Engine::Sqlite;
 
-        dialog_frame(560., palette)
+        dialog_frame(560., cx)
             .key_context("ConnectionForm")
             .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(DialogEvent::Closed)))
             .child(
@@ -271,20 +286,20 @@ impl Render for Changed {
                                 .text_color(palette.muted)
                                 .child("Password"),
                         )
-                        .child(Input::new(&self.password).aria_label("Password")),
+                        .child(text_input(&self.password).aria_label("Password")),
                 )
             })
             .child(
                 dialog_foot(palette)
                     .child(div().flex_1())
                     .child(
-                        Button::new("cancel")
+                        normal(Button::new("cancel"))
                             .ghost()
                             .label("Cancel")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Closed))),
                     )
                     .child(
-                        Button::new("approve")
+                        normal(Button::new("approve"))
                             .primary()
                             .label("Approve and connect")
                             .on_click(cx.listener(|this, _, _, cx| this.approve(cx))),

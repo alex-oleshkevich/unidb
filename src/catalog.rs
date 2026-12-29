@@ -51,6 +51,7 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    // The current one comes first
     pub fn schemas(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .tables
@@ -62,7 +63,7 @@ impl Catalog {
             .filter(|name| !name.is_empty())
             .cloned()
             .collect();
-        names.sort();
+        names.sort_by_key(|name| (*name != self.current_schema, name.clone()));
         names.dedup();
 
         names

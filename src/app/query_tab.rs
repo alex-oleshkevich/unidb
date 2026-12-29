@@ -8,12 +8,11 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
-    Editor, EditorState, Input, InputEvent, InputState, Position, RopeExt as _,
+    Editor, EditorState, InputEvent, InputState, Position, RopeExt as _,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
-use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex,
@@ -27,7 +26,8 @@ use gpui_kit::{
 };
 use rever_ui::{Palette, icon_button, picker};
 
-use super::grid::{Grid, whole};
+use super::controls::{normal, segments, small, text_input};
+use super::grid::{Grid, HEADER_HEIGHT, ROW_HEIGHT, whole};
 use super::result::{ResultPane, RunState, Statement};
 use super::shell::{Entry, Shell};
 use super::suggest::{SharedCatalog, SqlCompletion};
@@ -102,6 +102,7 @@ impl QueryTab {
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("sql")
+                .indent_guides(false)
                 .default_value(text.to_string());
             state.lsp_mut().completion_provider = Some(Rc::new(provider));
             state
@@ -309,8 +310,11 @@ impl QueryTab {
 
     fn open_unlock(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.unlock_open = open;
-        self.unlock_name
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        let label = format!("Type {}", self.connection.name);
+        self.unlock_name.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.set_placeholder(label, window, cx);
+        });
         cx.notify();
     }
 
@@ -338,6 +342,10 @@ impl QueryTab {
             TableEvent::ColumnWidthsChanged(widths) => {
                 grid.update(cx, |grid, _| grid.delegate_mut().resized(widths));
             }
+            TableEvent::SelectCell(row, column) => grid.update(cx, |grid, cx| {
+                grid.delegate_mut().selected = Some((*row, *column));
+                cx.notify();
+            }),
             // The kit can drop a column before the row numbers, which stay first
             TableEvent::MoveColumn(..) => grid.update(cx, |grid, cx| grid.refresh(cx)),
             TableEvent::RightClickedCell(row, column) => {
@@ -667,17 +675,15 @@ impl QueryTab {
             .iter()
             .any(|pane| matches!(pane.state, RunState::Running { stopping: true, .. }));
         let button = if self.is_running() {
-            Button::new("stop")
+            small(Button::new("stop"))
                 .outline()
-                .small()
                 .icon(Lucide::Square)
                 .label(if is_stopping { "Stopping…" } else { "Stop" })
                 .disabled(is_stopping)
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
         } else {
-            Button::new("run")
+            small(Button::new("run"))
                 .primary()
-                .small()
                 .icon(Lucide::Play)
                 .label("Run")
                 .on_click(cx.listener(|this, _, window, cx| this.run(window, cx)))
@@ -784,9 +790,8 @@ impl QueryTab {
         }
         if self.access == Access::Write {
             return Some(
-                Button::new("lock")
+                small(Button::new("lock"))
                     .outline()
-                    .small()
                     .icon(Lucide::LockOpen)
                     .label("Writes allowed")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -806,9 +811,8 @@ impl QueryTab {
         let unlock = Popover::new("unlock")
             .anchor(Anchor::TopRight)
             .trigger(
-                Button::new("read-only")
+                small(Button::new("read-only"))
                     .ghost()
-                    .small()
                     .icon(Lucide::Lock)
                     .label("Read-only"),
             )
@@ -831,18 +835,15 @@ impl QueryTab {
                             .child("Allow writes in this tab"),
                     )
                     .when(asks_name, |content| {
-                        content
-                            .child(div().text_color(palette.muted).child(label.clone()))
-                            .child(Input::new(&name).aria_label(label.clone()))
+                        content.child(text_input(&name).aria_label(label.clone()))
                     })
                     .child(
                         h_flex()
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                Button::new("keep")
+                                normal(Button::new("keep"))
                                     .ghost()
-                                    .small()
                                     .label("Cancel")
                                     .on_click(move |_, window, cx| {
                                         cancel.update(cx, |tab, cx| {
@@ -851,9 +852,8 @@ impl QueryTab {
                                     }),
                             )
                             .child(
-                                Button::new("allow")
+                                normal(Button::new("allow"))
                                     .primary()
-                                    .small()
                                     .label("Allow")
                                     .disabled(!may_allow)
                                     .on_click(move |_, window, cx| {
@@ -879,7 +879,9 @@ impl QueryTab {
             } => self.error(pane, error, palette, cx).into_any_element(),
             _ if pane.grid.read(cx).delegate().has_columns() => DataTable::new(&pane.grid)
                 .bordered(false)
-                .xsmall()
+                .fixed_cols_border(false)
+                .header_row_height(px(HEADER_HEIGHT))
+                .with_size(px(ROW_HEIGHT))
                 .into_any_element(),
             _ => div().into_any_element(),
         };
@@ -888,13 +890,13 @@ impl QueryTab {
                 h_flex()
                     .gap(px(8.))
                     .child(
-                        Button::new("more")
+                        normal(Button::new("more"))
                             .outline()
                             .label("Load 1,000 more")
                             .on_click(cx.listener(|this, _, _, cx| this.more(false, cx))),
                     )
                     .child(
-                        Button::new("all")
+                        normal(Button::new("all"))
                             .ghost()
                             .label("Load all")
                             .on_click(cx.listener(|this, _, _, cx| this.more(true, cx))),
@@ -913,7 +915,7 @@ impl QueryTab {
                             .child("Closed after 30 s"),
                     )
                     .child(
-                        Button::new("again")
+                        normal(Button::new("again"))
                             .outline()
                             .icon(Lucide::Play)
                             .label("Run again")
@@ -924,23 +926,23 @@ impl QueryTab {
             ),
             _ => None,
         };
+        let choose = |this: &mut Self, index, cx: &mut Context<Self>| {
+            this.shown = index;
+            cx.notify();
+        };
         let title = if self.results.len() == 1 {
-            div().child("Result").into_any_element()
+            segments("results", ["Result"], 0, cx, choose).into_any_element()
         } else {
             h_flex()
                 .min_w_0()
                 .gap(px(8.))
-                .child(
-                    TabBar::new("results")
-                        .segmented()
-                        .small()
-                        .children((1..=self.results.len()).map(|number| number.to_string()))
-                        .selected_index(self.shown)
-                        .on_click(cx.listener(|this, index: &usize, _, cx| {
-                            this.shown = *index;
-                            cx.notify();
-                        })),
-                )
+                .child(segments(
+                    "results",
+                    (1..=self.results.len()).map(|number| number.to_string()),
+                    self.shown,
+                    cx,
+                    choose,
+                ))
                 .child(
                     div()
                         .min_w_0()
@@ -958,13 +960,13 @@ impl QueryTab {
             .min_h_0()
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .h(px(36.))
                     .flex_none()
-                    .px(px(12.))
+                    .pl(px(8.))
+                    .pr(px(12.))
                     .gap(px(12.))
                     .border_b_1()
                     .border_color(palette.line)
-                    .bg(palette.panel)
                     .child(div().flex_1().min_w_0().child(title))
                     .child(
                         div()
@@ -976,9 +978,10 @@ impl QueryTab {
             .child(div().flex_1().min_h_0().child(body))
             .children(strip.map(|strip| {
                 h_flex()
-                    .h(px(40.))
+                    .h(px(37.))
                     .flex_none()
-                    .px(px(12.))
+                    .pl(px(10.))
+                    .pr(px(6.))
                     .justify_end()
                     .border_t_1()
                     .border_color(palette.line)
@@ -1010,8 +1013,8 @@ impl QueryTab {
             .id("error")
             .size_full()
             .overflow_y_scroll()
-            .p(px(12.))
-            .gap(px(6.))
+            .p(px(20.))
+            .gap(px(8.))
             .font_family(cx.theme().mono_font_family.clone())
             .text_size(cx.theme().mono_font_size)
             .child(
@@ -1027,8 +1030,8 @@ impl QueryTab {
             )
             .when(is_refused_write, |content| {
                 content.child(
-                    h_flex().pt(px(6.)).child(
-                        Button::new("allow-writes")
+                    h_flex().font_family(cx.theme().font_family.clone()).child(
+                        normal(Button::new("allow-writes"))
                             .outline()
                             .icon(Lucide::LockOpen)
                             .label("Allow writes…")
@@ -1084,7 +1087,12 @@ impl Render for QueryTab {
                             resizable_panel()
                                 .size(px(EDITOR_HEIGHT))
                                 .size_range(px(EDITOR_MIN)..Pixels::MAX)
-                                .child(Editor::new(&self.editor).appearance(false).h(relative(1.))),
+                                .child(
+                                    Editor::new(&self.editor)
+                                        .appearance(false)
+                                        .h(relative(1.))
+                                        .line_height(px(22.)),
+                                ),
                         )
                         .child(
                             resizable_panel()

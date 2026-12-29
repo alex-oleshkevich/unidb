@@ -1,0 +1,82 @@
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{Selectable as _, Sizable as _, h_flex};
+use gpui_kit::{
+    App, Context, Div, Entity, FontWeight, IntoElement, ParentElement as _, SharedString,
+    Styled as _, div, px,
+};
+use rever_ui::Palette;
+
+// The kit draws an icon at three quarters of this, so icons come out at 14 px
+const BUTTON_SIZE: f32 = 18.7;
+const LABEL_WIDTH: f32 = 116.;
+
+pub fn small(button: Button) -> Button {
+    button
+        .with_size(px(BUTTON_SIZE))
+        .h(px(24.))
+        .px(px(8.))
+        .rounded(px(5.))
+}
+
+pub fn normal(button: Button) -> Button {
+    small(button).h(px(28.)).px(px(10.))
+}
+
+pub fn text_input(state: &Entity<InputState>) -> Input {
+    Input::new(state).h(px(28.)).text_size(px(14.))
+}
+
+pub fn heading(text: impl Into<SharedString>) -> Div {
+    div()
+        .px(px(4.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+pub fn segments<V: 'static>(
+    id: &'static str,
+    labels: impl IntoIterator<Item = impl Into<SharedString>>,
+    selected: usize,
+    cx: &mut Context<V>,
+    choose: impl Fn(&mut V, usize, &mut Context<V>) + Copy + 'static,
+) -> Div {
+    let palette = *cx.global::<Palette>();
+    let buttons = labels.into_iter().enumerate().map(|(index, label)| {
+        let is_selected = index == selected;
+        let variant = ButtonCustomVariant::new(cx)
+            .foreground(if is_selected {
+                palette.text
+            } else {
+                palette.muted
+            })
+            .hover_foreground(palette.text)
+            .hover(palette.hover)
+            .active(palette.active);
+        let button = Button::new((id, index))
+            .custom(variant)
+            .label(label)
+            .selected(is_selected)
+            .on_click(cx.listener(move |this, _, _, cx| choose(this, index, cx)));
+
+        small(button)
+    });
+    let buttons: Vec<Button> = buttons.collect();
+
+    h_flex().flex_none().gap(px(2.)).children(buttons)
+}
+
+pub fn form_row(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
+    h_flex()
+        .w_full()
+        .min_h(px(28.))
+        .gap(px(10.))
+        .child(
+            div()
+                .w(px(LABEL_WIDTH))
+                .flex_none()
+                .text_color(cx.global::<Palette>().muted)
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().child(control))
+}

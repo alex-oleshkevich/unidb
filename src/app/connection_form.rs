@@ -2,20 +2,20 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::form::{Field, field, h_form};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Task,
-    Window, div, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    SharedString, Styled as _, Task, Window, div, px,
 };
 use rever_ui::{Palette, icon_button};
 use secrecy::ExposeSecret as _;
 
+use super::controls::{form_row, normal, segments, small, text_input};
+use super::dialogs::{dialog_foot, dialog_frame};
 use super::query_tab::open;
 use super::{CloseForm, Runtime};
 use crate::completion::quoted;
@@ -24,11 +24,12 @@ use crate::db::{
 };
 use crate::project::{Connection, ConnectionKind};
 
-const WIDTH: f32 = 560.;
-const LABEL_WIDTH: f32 = 100.;
+const WIDTH: f32 = 680.;
 const MESSAGE_CHARS: usize = 300;
 const VERSION_CHARS: usize = 60;
 
+// The mode decides who can read the password, so it shows without opening the page
+const TLS_PAGES: [&str; 3] = ["TLS off", "TLS not verified", "TLS"];
 const ENGINES: [Engine; 3] = [Engine::Postgres, Engine::MySql, Engine::Sqlite];
 const KINDS: [ConnectionKind; 3] = [
     ConnectionKind::Local,
@@ -71,6 +72,7 @@ pub struct ConnectionForm {
     tls: usize,
     access: Access,
     inputs: Inputs,
+    shows_tls: bool,
     check: Check,
     _task: Option<Task<()>>,
 }
@@ -161,6 +163,7 @@ impl ConnectionForm {
             },
             access,
             inputs,
+            shows_tls: false,
             check: Check::None,
             _task: None,
         }
@@ -307,105 +310,101 @@ impl ConnectionForm {
         selected: usize,
         cx: &mut Context<Self>,
         choose: fn(&mut Self, usize),
-    ) -> impl IntoElement {
-        h_flex().child(
-            TabBar::new(id)
-                .segmented()
-                .small()
-                .children(labels)
-                .selected_index(selected)
-                .on_click(cx.listener(move |this, index: &usize, _, cx| {
-                    choose(this, *index);
-                    this.check = Check::None;
-                    cx.notify();
-                })),
+    ) -> Div {
+        segments(
+            id,
+            labels,
+            selected,
+            cx,
+            move |this: &mut Self, index, cx| {
+                choose(this, index);
+                this.check = Check::None;
+                cx.notify();
+            },
         )
     }
 
-    fn fields(&self, cx: &mut Context<Self>) -> Vec<Field> {
-        let palette = *cx.global::<Palette>();
-        let engine = place(&ENGINES, &self.engine);
-        let kind = place(&KINDS, &self.kind);
-        let mut fields = vec![
-            field().label("Database").child(self.choice(
-                "engine",
-                ["PostgreSQL", "MySQL", "SQLite"],
-                engine,
-                cx,
-                |this, index| this.engine = ENGINES[index],
-            )),
-            field().label("Name").child(Input::new(&self.inputs.name)),
-            field().label("Kind").child(self.choice(
-                "kind",
-                ["Local", "Staging", "Production"],
-                kind,
-                cx,
-                |this, index| {
-                    this.kind = KINDS[index];
-                    this.access = this.kind.default_access();
-                },
-            )),
-        ];
-        if self.engine == Engine::Sqlite {
-            fields.push(
-                field().label("File").child(
-                    h_flex()
-                        .gap(px(8.))
-                        .child(Input::new(&self.inputs.path))
-                        .child(
-                            Button::new("choose-file")
-                                .outline()
-                                .label("Choose…")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose_file(window, cx);
-                                })),
-                        ),
-                ),
-            );
-            fields.push(self.read_only(cx));
-            return fields;
-        }
-
-        fields.extend([
-            field().label("Host").child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(Input::new(&self.inputs.host))
-                    .child(
-                        div()
-                            .w(px(84.))
-                            .flex_none()
-                            .child(Input::new(&self.inputs.port).aria_label("Port")),
-                    ),
-            ),
-            field()
-                .label("Database")
-                .child(Input::new(&self.inputs.database)),
-            field().label("User").child(Input::new(&self.inputs.user)),
-            field().label("Password").child(
-                Input::new(&self.inputs.password)
-                    .mask_toggle()
-                    .suffix(div().text_color(palette.muted).child("Keyring")),
-            ),
-            field().label("TLS").child(self.choice(
-                "tls",
-                ["Off", "Not verified", "Verified"],
-                self.tls,
-                cx,
-                |this, index| this.tls = index,
-            )),
-        ]);
+    fn tls_fields(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mode = self.choice(
+            "tls",
+            ["Off", "Not verified", "Verified"],
+            self.tls,
+            cx,
+            |this, index| this.tls = index,
+        );
+        let mut fields = vec![form_row("TLS", mode, cx).into_any_element()];
         if self.tls == 2 {
-            fields.push(field().label("CA file").child(Input::new(&self.inputs.ca)));
+            fields.push(form_row("CA file", text_input(&self.inputs.ca), cx).into_any_element());
         }
-        fields.push(self.read_only(cx));
 
         fields
     }
 
-    fn read_only(&self, cx: &mut Context<Self>) -> Field {
+    fn fields(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let palette = *cx.global::<Palette>();
+        let engine = self.choice(
+            "engine",
+            ["PostgreSQL", "MySQL", "SQLite"],
+            place(&ENGINES, &self.engine),
+            cx,
+            |this, index| this.engine = ENGINES[index],
+        );
+        let kind = self.choice(
+            "kind",
+            ["Local", "Staging", "Production"],
+            place(&KINDS, &self.kind),
+            cx,
+            |this, index| {
+                this.kind = KINDS[index];
+                this.access = this.kind.default_access();
+            },
+        );
+        let mut fields = vec![
+            form_row("Database", engine, cx),
+            form_row("Name", text_input(&self.inputs.name), cx),
+            form_row("Kind", kind, cx),
+        ];
+
+        if self.engine == Engine::Sqlite {
+            let file = h_flex()
+                .gap(px(8.))
+                .child(text_input(&self.inputs.path))
+                .child(
+                    normal(Button::new("choose-file"))
+                        .outline()
+                        .label("Choose…")
+                        .on_click(cx.listener(|this, _, window, cx| this.choose_file(window, cx))),
+                );
+            fields.push(form_row("File", file, cx));
+        } else {
+            let host = h_flex()
+                .gap(px(8.))
+                .child(text_input(&self.inputs.host))
+                .child(
+                    div()
+                        .w(px(84.))
+                        .flex_none()
+                        .child(text_input(&self.inputs.port).aria_label("Port")),
+                );
+            let password = text_input(&self.inputs.password)
+                .suffix(div().text_color(palette.muted).child("Keyring"));
+            fields.extend([
+                form_row("Host", host, cx),
+                form_row("Database", text_input(&self.inputs.database), cx),
+                form_row("User", text_input(&self.inputs.user), cx),
+                form_row("Password", password, cx),
+            ]);
+        }
+        fields.push(div().h(px(1.)).w_full().my(px(4.)).bg(palette.line));
+        fields.push(self.read_only(cx));
+
+        fields.into_iter().map(Div::into_any_element).collect()
+    }
+
+    fn read_only(&self, cx: &mut Context<Self>) -> Div {
         let is_server = self.engine != Engine::Sqlite;
         let switch = Switch::new("read-only")
+            .small()
             .checked(self.access == Access::ReadOnly)
             .accessibility_label("Read-only")
             .on_click(cx.listener(|this, is_on: &bool, _, cx| {
@@ -416,27 +415,24 @@ impl ConnectionForm {
                 };
                 cx.notify();
             }));
+        let copy = is_server.then(|| {
+            small(Button::new("copy-role"))
+                .ghost()
+                .icon(IconName::Copy)
+                .label("Copy SQL for a read-only role")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let database = this.inputs.database.read(cx).value();
+                    let sql = read_only_role(this.engine, database.trim());
+                    cx.write_to_clipboard(ClipboardItem::new_string(sql));
+                }))
+        });
+        let control = h_flex()
+            .gap(px(8.))
+            .child(switch)
+            .child(div().flex_1())
+            .children(copy);
 
-        field().label("Read-only").child(
-            h_flex()
-                .gap(px(8.))
-                .child(switch)
-                .child(div().flex_1())
-                .when(is_server, |row| {
-                    row.child(
-                        Button::new("copy-role")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Copy)
-                            .label("Copy SQL for a read-only role")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let database = this.inputs.database.read(cx).value();
-                                let sql = read_only_role(this.engine, database.trim());
-                                cx.write_to_clipboard(ClipboardItem::new_string(sql));
-                            })),
-                    )
-                }),
-        )
+        form_row("Read-only", control, cx)
     }
 }
 
@@ -450,47 +446,56 @@ impl Render for ConnectionForm {
             Check::Failed(message) => (message.clone(), palette.error),
         };
         let is_running = matches!(self.check, Check::Running);
+        let has_tls = self.engine != Engine::Sqlite;
+        let shows_tls = self.shows_tls && has_tls;
+        let pages = if has_tls {
+            vec!["Connection", TLS_PAGES[self.tls]]
+        } else {
+            vec!["Connection"]
+        };
 
-        v_flex()
+        dialog_frame(WIDTH, cx)
             .key_context("ConnectionForm")
             .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(FormEvent::Closed)))
-            .w(px(WIDTH))
-            .max_w_full()
-            .bg(palette.panel)
-            .text_color(palette.text)
-            .border_1()
-            .border_color(palette.line)
-            .rounded(px(8.))
-            .shadow_lg()
             .child(
                 h_flex()
                     .h(px(36.))
                     .flex_none()
-                    .px(px(12.))
+                    .pl(px(8.))
+                    .pr(px(6.))
                     .border_b_1()
                     .border_color(palette.line)
-                    .child(div().flex_1().child("Connection"))
+                    .child(segments(
+                        "form-page",
+                        pages,
+                        usize::from(shows_tls),
+                        cx,
+                        |this: &mut Self, index, cx| {
+                            this.shows_tls = index == 1;
+                            cx.notify();
+                        },
+                    ))
+                    .child(div().flex_1())
                     .child(
                         icon_button("close-form", IconName::Close, false, cx)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(FormEvent::Closed))),
                     ),
             )
             .child(
-                div().p(px(16.)).child(
-                    h_form()
-                        .label_width(px(LABEL_WIDTH))
-                        .children(self.fields(cx)),
-                ),
+                v_flex()
+                    .px(px(16.))
+                    .py(px(14.))
+                    .gap(px(10.))
+                    .children(if shows_tls {
+                        self.tls_fields(cx)
+                    } else {
+                        self.fields(cx)
+                    }),
             )
             .child(
-                h_flex()
-                    .flex_none()
-                    .p(px(12.))
-                    .gap(px(8.))
-                    .border_t_1()
-                    .border_color(palette.line)
+                dialog_foot(palette)
                     .child(
-                        Button::new("test")
+                        normal(Button::new("test"))
                             .outline()
                             .label("Test")
                             .disabled(is_running)
@@ -504,13 +509,13 @@ impl Render for ConnectionForm {
                             .when(!message.is_empty(), |text| text.child(message)),
                     )
                     .child(
-                        Button::new("cancel")
+                        normal(Button::new("cancel"))
                             .ghost()
                             .label("Cancel")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(FormEvent::Closed))),
                     )
                     .child(
-                        Button::new("save")
+                        normal(Button::new("save"))
                             .primary()
                             .label("Save and connect")
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
