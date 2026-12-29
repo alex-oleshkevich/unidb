@@ -16,7 +16,7 @@ use secrecy::ExposeSecret as _;
 
 use super::controls::{form_row, normal, segments, small, text_input};
 use super::dialogs::{dialog_foot, dialog_frame};
-use super::query_tab::open;
+use super::query_tab::{file_title, open};
 use super::{CloseForm, Runtime};
 use crate::completion::quoted;
 use crate::db::{
@@ -303,6 +303,11 @@ impl ConnectionForm {
             this.update_in(cx, |this, window, cx| {
                 this.inputs.path.update(cx, |input, cx| {
                     input.set_value(path.display().to_string(), window, cx);
+                });
+                this.inputs.name.update(cx, |input, cx| {
+                    if input.value().is_empty() {
+                        input.set_value(file_title(&path), window, cx);
+                    }
                 });
             })
             .ok();
