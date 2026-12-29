@@ -1521,11 +1521,14 @@ impl Shell {
         let menu_shell = cx.weak_entity();
         let has_project = self.home.is_some();
 
-        kit_tree(tree, move |index, entry, _, _, cx| {
+        let focus = tree.focus_handle(cx);
+        kit_tree(tree, move |index, entry, is_selected, window, cx| {
             let Some(row) = rows.get(&entry.item().id) else {
                 return ListItem::new(index);
             };
-            let item = tree::row(index, entry, row, cx);
+            let has_focus =
+                is_selected && focus.is_focused(window) && window.last_input_was_keyboard();
+            let item = tree::row(index, entry, row, has_focus, cx);
             if entry.is_folder() {
                 return item;
             }

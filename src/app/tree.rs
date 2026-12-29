@@ -10,7 +10,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div, px, transparent_black,
 };
 use rever_ui::Palette;
 
@@ -294,7 +294,7 @@ impl Builder<'_> {
     }
 }
 
-pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, cx: &App) -> ListItem {
+pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, has_focus: bool, cx: &App) -> ListItem {
     let palette = *cx.global::<Palette>();
     let chevron = entry.is_folder().then(|| {
         Icon::new(if entry.is_expanded() {
@@ -311,8 +311,14 @@ pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, cx: &App) -> ListItem
     ListItem::new(index)
         .h(px(ROW_HEIGHT))
         .py_0()
-        .pl(px(6. + entry.depth() as f32 * INDENT))
-        .pr(px(8.))
+        .pl(px(5. + entry.depth() as f32 * INDENT))
+        .pr(px(7.))
+        .border_1()
+        .border_color(if has_focus {
+            palette.accent
+        } else {
+            transparent_black()
+        })
         .child(
             h_flex()
                 .w_full()
