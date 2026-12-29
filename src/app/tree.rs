@@ -4,12 +4,13 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::{TreeEntry, TreeItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, FontWeight, IntoElement as _, ParentElement as _, SharedString, Styled as _,
-    div, px,
+    AnyElement, App, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use rever_ui::Palette;
 
@@ -160,8 +161,12 @@ impl Builder<'_> {
             Schema::Closed | Schema::Loading => item.child(self.note(index, "Connecting…")),
             Schema::Changed => item.child(self.note(index, "Target changed")),
             Schema::Failed(error) => {
-                let message: String = error.message.chars().take(NOTE_CHARS).collect();
-                item.child(self.note(index, &message))
+                let text = match &error.hint {
+                    Some(hint) => format!("{}\n{hint}", error.message),
+                    None => error.message.clone(),
+                };
+                let text: String = text.chars().take(NOTE_CHARS).collect();
+                item.child(self.note(index, &text))
             }
             Schema::Loaded { catalog, .. } => {
                 let children = if engine == Engine::Sqlite {
@@ -300,6 +305,8 @@ pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, cx: &App) -> ListItem
         .size(px(12.))
         .text_color(palette.faint)
     });
+    let text = entry.item().label.clone();
+    let first_line = SharedString::from(text.lines().next().unwrap_or_default().to_string());
 
     ListItem::new(index)
         .h(px(ROW_HEIGHT))
@@ -325,12 +332,16 @@ pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, cx: &App) -> ListItem
                 )
                 .child(
                     div()
+                        .id(("label", index))
                         .min_w_0()
                         .truncate()
                         .when(matches!(row.node, Node::Note(_)), |label| {
-                            label.text_color(palette.muted)
+                            let text = text.clone();
+                            label.text_color(palette.muted).tooltip(move |window, cx| {
+                                Tooltip::new(text.clone()).max_w(px(420.)).build(window, cx)
+                            })
                         })
-                        .child(entry.item().label.clone()),
+                        .child(first_line),
                 )
                 .when(row.is_production, |row| row.child(production_dot(palette)))
                 .child(div().flex_1())

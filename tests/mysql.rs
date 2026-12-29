@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::{all, finish, open, server, to_limit};
-use unidb::db::{Access, Cell, End};
+use unidb::db::{Access, Cell, End, Password, Session, Target};
 
 const ADDRESS: &str = "UNIDB_TEST_MYSQL";
 
@@ -128,4 +128,22 @@ async fn places_an_error() {
         all(&session, "select 1 frm t").await.error().position,
         Some(13)
     );
+}
+
+// A refused password is told apart from a server that does not answer.
+// GIVEN a server that wants a password
+// WHEN a session opens with none and with a wrong one
+// THEN both errors say that the login was refused
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn names_a_refused_password() {
+    let (target, _) = Target::parse(&server(ADDRESS)).unwrap();
+
+    for password in [None, Some(Password::from("wrong"))] {
+        let error = Session::open(target.clone(), password, Access::ReadOnly)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.is_login_refused(), "{error:?}");
+    }
 }

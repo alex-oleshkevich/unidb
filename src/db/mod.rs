@@ -48,6 +48,10 @@ impl DbError {
             ..Self::new(message)
         }
     }
+
+    pub fn is_login_refused(&self) -> bool {
+        matches!(self.code.as_deref(), Some("28P01" | "28000" | "1045"))
+    }
 }
 
 enum Db {

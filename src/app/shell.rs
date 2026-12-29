@@ -874,14 +874,13 @@ impl Shell {
     fn pick(&mut self, node: Node, window: &mut Window, cx: &mut Context<Self>) {
         match node {
             Node::Connection(_) | Node::Schema | Node::Group | Node::Object => {}
-            Node::Note(index) => {
-                if matches!(
-                    self.entries[index].schema,
-                    Schema::Failed(_) | Schema::Changed
-                ) {
-                    self.refresh(index, window, cx);
+            Node::Note(index) => match &self.entries[index].schema {
+                Schema::Failed(error) if error.is_login_refused() && self.home.is_some() => {
+                    self.open_form(Some(index), window, cx);
                 }
-            }
+                Schema::Failed(_) | Schema::Changed => self.refresh(index, window, cx),
+                Schema::Closed | Schema::Loading | Schema::Loaded { .. } => {}
+            },
             Node::Scratchpad => self.open_scratchpad(window, cx),
             Node::Table {
                 entry: index,

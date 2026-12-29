@@ -12,8 +12,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SecretError {
-    #[error("no system keyring: {0}")]
-    NoService(String),
+    #[error("no system keyring")]
+    NoService,
     #[error("the keyring refused: {0}")]
     Refused(String),
     #[error("the keyring did not answer in time")]
@@ -76,9 +76,7 @@ fn bounded<T: Send + 'static>(
 // BadEncoding and BadDataFormat carry the stored bytes, so they are never formatted
 fn secret_error(error: Error) -> SecretError {
     match error {
-        Error::NoDefaultStore | Error::PlatformFailure(_) => {
-            SecretError::NoService(error.to_string())
-        }
+        Error::NoDefaultStore => SecretError::NoService,
         Error::BadEncoding(_) | Error::BadDataFormat(..) => {
             SecretError::Refused("the stored value is not text".to_string())
         }

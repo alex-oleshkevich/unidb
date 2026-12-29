@@ -164,6 +164,13 @@ impl Postgres {
 fn db_error(error: &Error, sql: &str) -> DbError {
     let Some(server) = error.as_db_error() else {
         let source = std::error::Error::source(error);
+        if source.is_some_and(|source| source.to_string() == "password missing") {
+            return DbError {
+                code: Some("28P01".to_string()),
+                ..DbError::lost("the server asks for a password")
+            };
+        }
+
         let message = match source {
             Some(source) => format!("{error}: {source}"),
             None => error.to_string(),
