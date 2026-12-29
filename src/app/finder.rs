@@ -3,14 +3,15 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
-    HighlightStyle, IntoElement, ParentElement as _, Render, SharedString, Styled as _, StyledText,
-    Window, div, px,
+    HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, StyledText, Window, div, px,
 };
 use rever_ui::{Palette, key_text, palette, palette_layer};
 
@@ -93,7 +94,6 @@ impl Render for Finder {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
         let searched = this.clone();
-        let cancelled = this.clone();
         let dismissed = this.clone();
         let items = self.shown.iter().map(|index| {
             let all = self.all.clone();
@@ -117,11 +117,6 @@ impl Render for Finder {
                     }
                 })
                 .ok();
-            })
-            .on_cancel(move |_, cx| {
-                cancelled
-                    .update(cx, |_, cx| cx.emit(FinderEvent::Closed))
-                    .ok();
             });
 
         let open = cx.weak_entity();
@@ -176,15 +171,22 @@ impl Render for Finder {
                 )
         });
 
-        div().size_full().child(palette_layer(
-            list,
-            move |_, cx| {
-                dismissed
-                    .update(cx, |_, cx| cx.emit(FinderEvent::Closed))
-                    .ok();
-            },
-            cx,
-        ))
+        div()
+            .size_full()
+            // The kit clears the search on the first Escape and closes on the second
+            .capture_action(cx.listener(|_, _: &Cancel, _, cx| {
+                cx.stop_propagation();
+                cx.emit(FinderEvent::Closed);
+            }))
+            .child(palette_layer(
+                list,
+                move |_, cx| {
+                    dismissed
+                        .update(cx, |_, cx| cx.emit(FinderEvent::Closed))
+                        .ok();
+                },
+                cx,
+            ))
     }
 }
 

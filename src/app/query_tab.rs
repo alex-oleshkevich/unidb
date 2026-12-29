@@ -109,7 +109,7 @@ impl QueryTab {
             let lsp = state.lsp_mut();
             lsp.completion_provider = Some(Rc::new(provider));
             lsp.set_completion_highlighter(Rc::new(|typed, item| {
-                matched(typed.trim_start_matches('.'), &item.label)
+                matched(typed.rsplit('.').next().unwrap_or(typed), &item.label)
             }));
             state
         });
