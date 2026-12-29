@@ -113,6 +113,8 @@ fn apply(mode: ThemeMode, cx: &mut App) {
         theme.colors.button_active = palette.active;
         theme.colors.button_foreground = palette.text;
         theme.colors.popover = colors.raised;
+        // Stronger than the active line it lies on
+        theme.colors.selection = palette.accent.alpha(0.3);
         theme.colors.tab_active = palette.editor;
         theme.colors.list_active = colors.soft;
         // The grid draws its own lines and selection, so both end at the last column
