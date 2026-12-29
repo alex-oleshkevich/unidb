@@ -10,6 +10,9 @@ default:
 [doc("install the skills pinned in apm.yml and vendored in .apm/skills")]
 install-skills:
     uvx --from apm-cli==0.34.0 apm install --target claude,codex
+    for dir in .claude/skills .agents/skills; do \
+        mkdir -p $dir/denrei && curl -fsSL https://denrei.dev/.well-known/agent-skills/denrei.tar.gz | tar xz -C $dir/denrei; \
+    done
 
 [doc("build the app; pass --release for frame times")]
 build *args:

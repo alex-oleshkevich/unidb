@@ -9,6 +9,10 @@
       "type": "stdio",
       "command": "codebase-memory-mcp",
       "args": []
+    },
+    "denrei": {
+      "type": "http",
+      "url": "https://denrei.dev/mcp/UNI"
     }
   }
 }

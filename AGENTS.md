@@ -22,6 +22,14 @@ the app, `tokio-patterns` for async code, `rust-review` and `sharp-edges` for se
 `work-loop` skill for every task.** UI work also loads `ui-rules`, `gpui-kit` and
 `gpui-kit-design-guides`.
 
+## Task tracking
+
+Track all work in Denrei, project `UNI`, with the `denrei` MCP tools and the `denrei` skill: no
+markdown task lists. `docs/plan.md` and `docs/features.md` say what the product does; Denrei says
+what is being done. Record a decision that later work must respect with `memory_record`, and read
+`memory_list UNI` when context is missing. The API key stays in your own agent config, never in
+this public repository.
+
 ## Before writing code
 
 Search in this order and stop at the first hit:

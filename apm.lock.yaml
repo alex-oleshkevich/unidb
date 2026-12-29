@@ -3003,6 +3003,15 @@ deployments:
   content_hash: null
 - kind: uri
   target: mcp
+  value: denrei
+  runtime: codex
+  scope: project
+  owners:
+  - .
+  active_owner: .
+  content_hash: null
+- kind: uri
+  target: mcp
   value: wayland-mcp
   runtime: codex
   scope: project
@@ -3012,6 +3021,7 @@ deployments:
   content_hash: null
 mcp_servers:
 - codebase-memory-mcp
+- denrei
 - wayland-mcp
 mcp_configs:
   codebase-memory-mcp:
@@ -3019,6 +3029,11 @@ mcp_configs:
     transport: stdio
     registry: false
     command: codebase-memory-mcp
+  denrei:
+    name: denrei
+    transport: http
+    registry: false
+    url: https://denrei.dev/mcp/UNI
   wayland-mcp:
     name: wayland-mcp
     transport: stdio
@@ -3027,6 +3042,7 @@ mcp_configs:
 mcp_target_servers:
   codex:
   - codebase-memory-mcp
+  - denrei
   - wayland-mcp
 local_deployed_files:
 - .agents/skills/code-style
