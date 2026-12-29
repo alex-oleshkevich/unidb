@@ -25,6 +25,7 @@ const SHOWN_BYTES: usize = 32;
 #[derive(Default)]
 pub struct Grid {
     pub selected: Option<(usize, usize)>,
+    pub is_done: bool,
     columns: Vec<db::Column>,
     // The column shown at each place, changed by dragging a header
     order: Vec<usize>,
@@ -42,6 +43,7 @@ impl Grid {
         self.columns = columns;
         self.rows.clear();
         self.selected = None;
+        self.is_done = false;
     }
 
     // True when a column became wider
@@ -265,7 +267,7 @@ impl TableDelegate for Grid {
         div()
             .p(px(12.))
             .text_color(cx.global::<Palette>().muted)
-            .child("No rows")
+            .when(self.is_done, |text| text.child("No rows"))
     }
 
     fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {

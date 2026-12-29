@@ -198,3 +198,13 @@ fn marks_the_letters_that_matched() {
     let letters: Vec<&str> = marks.into_iter().map(|mark| &name[mark]).collect();
     assert_eq!(letters, ["o", "i", "t"]);
 }
+
+// GIVEN keywords that hold a "p" in the middle, such as group by and update
+// WHEN "p" is typed
+// THEN only the keywords that start with it are offered
+#[test]
+fn offers_keywords_by_their_beginning() {
+    let found = offered("select p|");
+    assert!(found.contains(&"primary key".to_string()));
+    assert!(found.iter().all(|word| word.starts_with('p')), "{found:?}");
+}

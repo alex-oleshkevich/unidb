@@ -77,7 +77,7 @@ impl ResultPane {
                         affected: Some(affected),
                     } => format!("{} changed, {millis}", count(*affected as usize)),
                     End::Complete { affected: None } => format!("{}, {millis}", count(rows)),
-                    End::Stopped => format!("first {}", count(rows)),
+                    End::Stopped => format!("first {}, {millis}", count(rows)),
                     End::Cancelled => format!("Stopped, {}", count(rows)),
                     End::Failed(_) => millis,
                 }

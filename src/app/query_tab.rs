@@ -33,6 +33,7 @@ use super::shell::{Entry, Shell};
 use super::suggest::{SharedCatalog, SqlCompletion};
 use super::tree::engine_badge;
 use super::{CopyCell, RunAll, RunStatement, Runtime, SaveQuery};
+use crate::completion::matched;
 use crate::db::{Access, DbError, End, Engine, Event, Password, Session};
 use crate::project::{Connection, ConnectionKind, replace_file};
 use crate::secrets::{Keyring as _, SystemKeyring};
@@ -104,7 +105,9 @@ impl QueryTab {
                 .language("sql")
                 .indent_guides(false)
                 .default_value(text.to_string());
-            state.lsp_mut().completion_provider = Some(Rc::new(provider));
+            let lsp = state.lsp_mut();
+            lsp.completion_provider = Some(Rc::new(provider));
+            lsp.set_completion_highlighter(Rc::new(|typed, item| matched(typed, &item.label)));
             state
         });
         cx.observe(&editor, |this, editor, cx| {
@@ -625,6 +628,8 @@ impl QueryTab {
     fn finished(&mut self, index: usize, end: End, cx: &mut Context<Self>) {
         let pane = &mut self.results[index];
         pane.control = None;
+        pane.grid
+            .update(cx, |grid, _| grid.delegate_mut().is_done = true);
         let millis = elapsed(&pane.state);
         if let End::Failed(error) = &end {
             if error.connection_lost {

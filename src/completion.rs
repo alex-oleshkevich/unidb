@@ -768,10 +768,16 @@ fn matcher(typed: &str) -> (Pattern, Matcher) {
     (pattern, Matcher::new(config))
 }
 
+fn starts_with(name: &str, typed: &str) -> bool {
+    name.get(..typed.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(typed))
+}
+
 fn rank(items: &mut Vec<Item>, typed: &str) {
     let mut score = fuzzy(typed);
     let mut scored: Vec<(u32, Item)> = items
         .drain(..)
+        .filter(|item| item.kind != ItemKind::Keyword || starts_with(&item.label, typed))
         .filter_map(|item| score(&item.label).map(|score| (score, item)))
         .collect();
     scored.sort_by_key(|(score, _)| Reverse(*score));
