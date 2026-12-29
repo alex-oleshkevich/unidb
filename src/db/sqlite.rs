@@ -1,0 +1,145 @@
+use std::path::Path;
+
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, Error, ErrorCode, InterruptHandle, OpenFlags};
+use tokio::runtime::Handle;
+use tokio::task::block_in_place;
+
+use super::run::{Cell, Column, Sink};
+use super::{Access, DbError};
+
+const READING_PRAGMAS: [&str; 9] = [
+    "table_info",
+    "table_xinfo",
+    "index_list",
+    "index_info",
+    "index_xinfo",
+    "foreign_key_list",
+    "foreign_key_check",
+    "integrity_check",
+    "quick_check",
+];
+
+pub struct Sqlite {
+    conn: Connection,
+}
+
+pub struct Canceller(InterruptHandle);
+
+impl Canceller {
+    pub fn cancel(self) {
+        self.0.interrupt();
+    }
+}
+
+impl Sqlite {
+    pub fn open(path: &Path, access: Access) -> Result<Self, DbError> {
+        let mode = match access {
+            Access::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY,
+            // No CREATE: a mistyped path must not leave an empty database behind
+            Access::Write => OpenFlags::SQLITE_OPEN_READ_WRITE,
+        };
+
+        block_in_place(|| {
+            let mut conn =
+                Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                    .map_err(db_error)?;
+            // SQLite opens any file; only reading the schema tells whether it is a database
+            conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+                .map_err(db_error)?;
+            if access == Access::ReadOnly {
+                conn.authorizer(Some(authorize)).map_err(db_error)?;
+            }
+
+            Ok(Self { conn })
+        })
+    }
+
+    pub fn canceller(&self) -> Canceller {
+        Canceller(self.conn.get_interrupt_handle())
+    }
+
+    pub fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
+        block_in_place(|| {
+            let runtime = Handle::current();
+            let mut statement = self.conn.prepare(sql).map_err(db_error)?;
+            let writes = !statement.readonly();
+            let columns: Vec<Column> = statement
+                .columns()
+                .map(|column| Column {
+                    name: column.name().to_string(),
+                    type_name: column.decl_type().unwrap_or_default().to_lowercase(),
+                })
+                .collect();
+            let width = columns.len();
+            if width > 0 {
+                runtime.block_on(sink.columns(columns));
+            }
+
+            let mut rows = statement.raw_query();
+            while let Some(row) = rows.next().map_err(db_error)? {
+                let cells = (0..width)
+                    .map(|index| row.get_ref(index).map(cell))
+                    .collect::<Result<_, _>>()
+                    .map_err(db_error)?;
+                if !runtime.block_on(sink.row(cells)) && !writes {
+                    break;
+                }
+            }
+            drop(rows);
+            drop(statement);
+
+            Ok((width == 0 && writes).then(|| self.conn.changes()))
+        })
+    }
+}
+
+fn cell(value: ValueRef<'_>) -> Cell {
+    match value {
+        ValueRef::Null => Cell::Null,
+        ValueRef::Integer(value) => Cell::text(&value.to_string()),
+        ValueRef::Real(value) => Cell::text(&format!("{value:?}")),
+        ValueRef::Text(value) => Cell::text(&String::from_utf8_lossy(value)),
+        ValueRef::Blob(value) => Cell::bytes(value),
+    }
+}
+
+fn authorize(context: AuthContext<'_>) -> Authorization {
+    match context.action {
+        // An ATTACH whose file name is an expression arrives as Unknown
+        AuthAction::Attach { .. } | AuthAction::Unknown { .. } => Authorization::Deny,
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value: Some(_),
+        } if !READING_PRAGMAS
+            .iter()
+            .any(|name| pragma_name.eq_ignore_ascii_case(name)) =>
+        {
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }
+}
+
+fn db_error(error: Error) -> DbError {
+    let (message, code, position) = match error {
+        Error::SqlInputError {
+            error, msg, offset, ..
+        } => (msg, Some(error), usize::try_from(offset).ok()),
+        Error::SqliteFailure(error, message) => (
+            message.unwrap_or_else(|| error.to_string()),
+            Some(error),
+            None,
+        ),
+        error => (error.to_string(), None, None),
+    };
+
+    DbError {
+        message,
+        position,
+        connection_lost: code.is_some_and(|error| error.code == ErrorCode::NotADatabase),
+        code: code.map(|error| error.extended_code.to_string()),
+        ..DbError::default()
+    }
+}

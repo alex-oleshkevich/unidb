@@ -1,0 +1,138 @@
+use std::sync::Arc;
+
+use gpui_kit::component::highlighter::ThemeStyle;
+use gpui_kit::component::{Theme, ThemeMode, oklch};
+use gpui_kit::{App, Global, Hsla, SharedString, Window, WindowAppearance, px};
+use rever_ui::{Palette, apply_theme};
+
+const UI_FONTS: [&str; 5] = [
+    "Inter",
+    "Adwaita Sans",
+    "Cantarell",
+    "Noto Sans",
+    "DejaVu Sans",
+];
+const CODE_FONTS: [&str; 4] = [
+    "JetBrains Mono",
+    "Adwaita Mono",
+    "DejaVu Sans Mono",
+    "Noto Sans Mono",
+];
+
+#[derive(Clone, Copy)]
+pub struct Colors {
+    pub keyword: Hsla,
+    pub string: Hsla,
+    pub number: Hsla,
+    pub type_name: Hsla,
+    pub function: Hsla,
+}
+
+impl Global for Colors {}
+
+impl Colors {
+    fn of(mode: ThemeMode) -> Self {
+        if mode.is_dark() {
+            Self {
+                keyword: oklch(0.8, 0.09, 300.),
+                string: oklch(0.81, 0.08, 140.),
+                number: oklch(0.81, 0.08, 60.),
+                type_name: oklch(0.81, 0.07, 210.),
+                function: oklch(0.8, 0.08, 255.),
+            }
+        } else {
+            Self {
+                keyword: oklch(0.45, 0.16, 300.),
+                string: oklch(0.43, 0.1, 140.),
+                number: oklch(0.45, 0.11, 60.),
+                type_name: oklch(0.44, 0.09, 210.),
+                function: oklch(0.44, 0.14, 255.),
+            }
+        }
+    }
+}
+
+pub fn follow(window: &mut Window, cx: &mut App) {
+    apply(mode_of(window.appearance()), cx);
+    window
+        .observe_window_appearance(|window, cx| apply(mode_of(window.appearance()), cx))
+        .detach();
+}
+
+pub fn toggle(cx: &mut App) {
+    let next = if Theme::global(cx).mode.is_dark() {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    };
+    apply(next, cx);
+}
+
+fn mode_of(appearance: WindowAppearance) -> ThemeMode {
+    match appearance {
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+        WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
+    }
+}
+
+fn apply(mode: ThemeMode, cx: &mut App) {
+    let palette = if mode.is_dark() {
+        Palette::dark()
+    } else {
+        Palette::light()
+    };
+    let colors = Colors::of(mode);
+    let installed = cx.text_system().all_font_names();
+    let first = |wanted: &[&str]| {
+        wanted
+            .iter()
+            .find(|name| installed.iter().any(|font| font == *name))
+            .map(|name| SharedString::from(name.to_string()))
+    };
+    let ui_font = first(&UI_FONTS);
+    let code_font = first(&CODE_FONTS);
+
+    apply_theme(mode, palette, px(14.), px(13.), cx);
+
+    // Theme::change inside apply_theme reloads every colour, so these go in a second update
+    Theme::update(cx, |theme| {
+        theme.colors.popover = palette.panel;
+        let style = &mut Arc::make_mut(&mut theme.highlight_theme).style;
+        style.editor_background = Some(palette.editor);
+        style.editor_gutter_background = Some(palette.editor);
+        style.editor_active_line = None;
+
+        let syntax = &mut style.syntax;
+        syntax.string = syntax_style(colors.string, false);
+        syntax.number = syntax_style(colors.number, false);
+        syntax.boolean = syntax_style(colors.keyword, false);
+        syntax.constant = syntax_style(colors.keyword, false);
+        syntax.keyword = syntax_style(colors.keyword, false);
+        syntax.type_ = syntax_style(colors.type_name, false);
+        syntax.attribute = syntax_style(colors.type_name, false);
+        syntax.function = syntax_style(colors.function, false);
+        syntax.comment = syntax_style(palette.faint, true);
+
+        if let Some(font) = ui_font {
+            theme.font_family = font;
+        }
+        if let Some(font) = code_font {
+            theme.mono_font_family = font;
+        }
+    });
+    cx.set_global(colors);
+}
+
+fn syntax_style(color: Hsla, italic: bool) -> Option<ThemeStyle> {
+    let rgb = color.to_rgb();
+    let channel = |value: f32| (value * 255.).round() as u8;
+    let hex = format!(
+        "#{:02x}{:02x}{:02x}",
+        channel(rgb.r),
+        channel(rgb.g),
+        channel(rgb.b)
+    );
+    let font_style = italic.then_some("italic");
+
+    serde_json::from_value(serde_json::json!({ "color": hex, "font_style": font_style })).ok()
+}

@@ -1,0 +1,178 @@
+use unidb::catalog::{Catalog, ForeignKey, ObjectKind, Table, TableColumn};
+use unidb::completion::{complete, quoted};
+use unidb::db::Engine;
+
+fn table(schema: &str, name: &str, columns: &[&str]) -> Table {
+    Table {
+        schema: schema.into(),
+        name: name.into(),
+        kind: ObjectKind::Table,
+        estimated_rows: None,
+        columns: columns
+            .iter()
+            .map(|column| TableColumn {
+                name: column.to_string(),
+                type_name: "bigint".into(),
+                nullable: false,
+                primary_key: *column == "id",
+            })
+            .collect(),
+    }
+}
+
+fn shop() -> Catalog {
+    Catalog {
+        current_schema: "public".into(),
+        tables: vec![
+            table("audit", "entries", &["at"]),
+            table("public", "customers", &["id", "name"]),
+            table("public", "orders", &["id", "customer_id", "total"]),
+            table("public", "stock", &["Unit"]),
+        ],
+        foreign_keys: vec![ForeignKey {
+            schema: "public".into(),
+            table: "orders".into(),
+            column: "customer_id".into(),
+            target_schema: "public".into(),
+            target_table: "customers".into(),
+            target_column: "id".into(),
+        }],
+        ..Catalog::default()
+    }
+}
+
+// "|" marks the caret
+fn offered(text: &str) -> Vec<String> {
+    let caret = text.find('|').unwrap();
+    let sql = text.replacen('|', "", 1);
+
+    complete(&sql, caret, Engine::Postgres, &shop())
+        .map(|found| found.items.into_iter().map(|item| item.insert).collect())
+        .unwrap_or_default()
+}
+
+// Behind an alias or a table name stand exactly its columns, however unfinished the text is.
+// GIVEN the tables customers, orders and stock
+// WHEN the caret stands behind a dot in queries that do not parse
+// THEN the list holds the columns of the table the name refers to, and nothing else
+#[test]
+fn offers_columns_behind_a_name() {
+    let orders = ["id", "customer_id", "total"];
+    for (text, expected) in [
+        ("select o.| from orders o", &orders[..]),
+        ("select o.| from orders o join customers c on ", &orders),
+        (
+            "select o. from orders o join customers as c on c.|",
+            &["id", "name"],
+        ),
+        ("select orders.| from public.orders", &orders),
+        ("select * from orders o where o.tot|", &["total"]),
+        ("update orders set total = orders.|", &orders),
+        ("select 1; select o.| from orders o; select 2", &orders),
+        (
+            "select * from orders o where exists (select 1 from customers c where c.id = o.|",
+            &orders,
+        ),
+        (
+            "select * from orders t where id in (select t.| from customers t)",
+            &["id", "name"],
+        ),
+        ("select public.orders.|", &orders),
+        ("select s.| from stock s", &["\"Unit\""]),
+    ] {
+        assert_eq!(offered(text), expected, "{text}");
+    }
+}
+
+// Without a dot the list starts with the columns of the tables in the query.
+// GIVEN "insert into orders (" and "select | from orders"
+// WHEN the caret stands where a column goes
+// THEN the first three offers are the columns of orders
+#[test]
+fn offers_columns_of_the_tables_in_the_query() {
+    for text in [
+        "insert into orders (|",
+        "select | from orders",
+        "delete from orders where |",
+    ] {
+        assert_eq!(offered(text)[..3], ["id", "customer_id", "total"], "{text}");
+    }
+}
+
+// Where a table goes, tables are offered, with the linked ones first.
+// GIVEN orders with a foreign key to customers
+// WHEN the caret stands behind "from orders o join"
+// THEN customers comes first
+// AND a table of another schema is written with its schema
+#[test]
+fn offers_tables() {
+    let found = offered("select * from orders o join |");
+
+    assert_eq!(found[0], "customers");
+    assert!(found.contains(&"audit.entries".to_string()), "{found:?}");
+    assert_eq!(offered("select * from orders, cu|"), ["customers"]);
+    assert_eq!(offered("select * from audit.|"), ["entries"]);
+    assert_eq!(
+        offered("with late as (select 1) select * from la|"),
+        ["late"]
+    );
+}
+
+// A join is completed from the foreign key.
+// GIVEN orders with a foreign key to customers
+// WHEN the caret stands behind "on"
+// THEN the first offer is the whole condition with both aliases
+#[test]
+fn offers_the_join_condition() {
+    assert_eq!(
+        offered("select * from orders o join customers c on |")[0],
+        "o.customer_id = c.id"
+    );
+}
+
+// Nothing pops up inside a string or a comment.
+#[test]
+fn stays_quiet_in_strings_and_comments() {
+    for text in [
+        "select 'fr|om' from orders",
+        "select 'fr|",
+        "select 1 -- fr|",
+        "select 1 /* fr| */",
+        "select 1 /* fr|",
+    ] {
+        assert!(offered(text).is_empty(), "{text}");
+    }
+}
+
+// Only what is typed gets replaced.
+// GIVEN "select tot| from orders"
+// WHEN the list opens
+// THEN accepting an offer replaces "tot"
+#[test]
+fn replaces_the_typed_part() {
+    let found = complete("select tot from orders", 10, Engine::Postgres, &shop()).unwrap();
+
+    assert_eq!(found.replace, 7..10);
+}
+
+// A name that would read as something else is quoted, and a quote inside it is doubled.
+#[test]
+fn quotes_names() {
+    assert_eq!(quoted("orders", Engine::Postgres), "orders");
+    assert_eq!(quoted("Orders", Engine::Postgres), "\"Orders\"");
+    assert_eq!(quoted("Orders", Engine::MySql), "Orders");
+    assert_eq!(quoted("order", Engine::MySql), "`order`");
+    assert_eq!(quoted("a\"b", Engine::Sqlite), "\"a\"\"b\"");
+    assert_eq!(quoted("a`; drop", Engine::MySql), "`a``; drop`");
+}
+
+// No text, caret or engine makes the completion fail.
+#[test]
+fn survives_any_caret() {
+    let sql = "with é as (select '”' , $x$ ü $x$) , select (((o.  from \"ö\". , [ü] ) join `é";
+    for engine in [Engine::Postgres, Engine::MySql, Engine::Sqlite] {
+        for caret in (0..=sql.len()).filter(|caret| sql.is_char_boundary(*caret)) {
+            complete(sql, caret, engine, &shop());
+        }
+    }
+}

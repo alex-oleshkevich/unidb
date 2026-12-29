@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "wayland-mcp": {
+      "type": "stdio",
+      "command": "wayland-mcp",
+      "args": []
+    },
+    "codebase-memory-mcp": {
+      "type": "stdio",
+      "command": "codebase-memory-mcp",
+      "args": []
+    }
+  }
+}

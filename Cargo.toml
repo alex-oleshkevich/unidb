@@ -1,0 +1,39 @@
+[package]
+name = "unidb"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", default-features = false, features = ["derive", "std", "help", "usage"] }
+directories = "6.0.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "tree-sitter", "tree-sitter-sql"] }
+keyring = "4.2.0"
+lsp-types = "0.97.0"
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
+nucleo-matcher = "0.3.1"
+rever-ui = { git = "https://github.com/alex-oleshkevich/rever", rev = "8e397c9b1597ec37d1ab5a24e4a4c6cfe63a018d" }
+rusqlite = { version = "0.44.0", features = ["bundled", "hooks", "column_decltype"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-postgres = "0.7.19"
+tokio-postgres-rustls = "0.14.0"
+toml_edit = { version = "0.25.21", features = ["serde"] }
+tree-sitter = "=0.27.2"
+tree-sitter-sequel = "0.3.13"
+url = "2.5.9"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["test-support"] }
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false

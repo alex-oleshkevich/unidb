@@ -1,0 +1,181 @@
+mod common;
+
+use common::{all, finish, to_limit};
+use tempfile::TempDir;
+use unidb::db::{Access, Cell, End, Session, Target};
+
+async fn shop(access: Access) -> (TempDir, Session) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shop.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "create table orders (id integer primary key, total numeric, note text, scan blob);
+         insert into orders values (1, 9.5, null, x'00ff'), (2, 20, '', null);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let session = Session::open(Target::Sqlite(path), None, access)
+        .await
+        .unwrap();
+
+    (dir, session)
+}
+
+// NULL, an empty string and bytes stay different from each other.
+// GIVEN two orders, one with a NULL note and a scan, one with an empty note
+// WHEN all columns are selected
+// THEN the first note is NULL and the second is an empty text
+// AND the scan is two bytes
+#[tokio::test(flavor = "multi_thread")]
+async fn tells_null_empty_and_bytes_apart() {
+    let (_dir, session) = shop(Access::ReadOnly).await;
+
+    let seen = all(&session, "select note, scan from orders order by id").await;
+
+    assert_eq!(
+        seen.rows,
+        [
+            vec![
+                Cell::Null,
+                Cell::Bytes {
+                    head: vec![0, 255],
+                    len: 2
+                }
+            ],
+            vec![Cell::Text(String::new()), Cell::Null],
+        ]
+    );
+    assert_eq!(seen.columns[0].type_name, "text");
+}
+
+// Nothing typed on a read-only connection changes a file.
+// GIVEN a read-only connection to shop.db
+// WHEN each statement that writes, attaches a file or lifts the mode is run
+// THEN every one is refused
+// AND no new file appears next to shop.db
+// AND the orders are still there
+#[tokio::test(flavor = "multi_thread")]
+async fn read_only_refuses_every_way_to_write() {
+    let (dir, session) = shop(Access::ReadOnly).await;
+    let other = dir.path().join("other.db");
+    let other = other.display();
+
+    for sql in [
+        "delete from orders".to_string(),
+        "drop table orders".to_string(),
+        "create table t (a)".to_string(),
+        format!("attach '{other}' as other"),
+        format!("attach '{other}' || '' as other"),
+        format!("vacuum into '{other}'"),
+        "pragma query_only = off".to_string(),
+        "pragma journal_mode = wal".to_string(),
+        "pragma user_version = 7".to_string(),
+        "select 1; delete from orders".to_string(),
+    ] {
+        let seen = all(&session, &sql).await;
+        assert!(matches!(seen.end, Some(End::Failed(_))), "{sql}: {seen:?}");
+    }
+
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    let seen = all(&session, "select count(*) from orders").await;
+    assert_eq!(seen.texts(), [["2"]]);
+}
+
+// Reading the structure still works on a read-only connection.
+// GIVEN a read-only connection
+// WHEN "pragma table_info(orders)" is run
+// THEN it lists the four columns
+#[tokio::test(flavor = "multi_thread")]
+async fn read_only_allows_reading_pragmas() {
+    let (_dir, session) = shop(Access::ReadOnly).await;
+
+    assert_eq!(
+        all(&session, "pragma table_info(orders)").await.rows.len(),
+        4
+    );
+}
+
+// A write says how many rows it changed.
+// GIVEN a connection that may write
+// WHEN "update orders set note = 'x'" is run on two orders
+// THEN it reports 2 rows
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_changed_rows() {
+    let (_dir, session) = shop(Access::Write).await;
+
+    let seen = all(&session, "update orders set note = 'x'").await;
+
+    assert_eq!(seen.end, Some(End::Complete { affected: Some(2) }));
+}
+
+const ENDLESS: &str =
+    "with recursive n(i) as (select 1 union all select i + 1 from n) select i from n";
+
+// A long result stops at the limit, goes on when asked and can be left.
+// GIVEN a query without end and a limit of 500 rows
+// WHEN the first page is in and more is asked for
+// THEN the second page has 500 rows too
+// AND after a cancel the same connection runs the next query
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_through_a_result_and_stops() {
+    let (_dir, session) = shop(Access::ReadOnly).await;
+    let mut run = session.run(ENDLESS, 500);
+
+    assert_eq!(to_limit(&mut run).await, 500);
+    run.more();
+    assert_eq!(to_limit(&mut run).await, 500);
+    run.cancel();
+    assert_eq!(finish(&mut run).await.end, Some(End::Cancelled));
+
+    assert_eq!(all(&session, "select 1").await.texts(), [["1"]]);
+}
+
+// A query that returns nothing for a long time can be cancelled.
+// GIVEN a count over an endless query
+// WHEN it is cancelled
+// THEN it ends as cancelled and the connection stays usable
+#[tokio::test(flavor = "multi_thread")]
+async fn cancels_a_busy_query() {
+    let (_dir, session) = shop(Access::ReadOnly).await;
+    let sql = ENDLESS.replace("select i from n", "select count(*) from n");
+    let mut run = session.run(sql, 10);
+
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    run.cancel();
+    assert_eq!(finish(&mut run).await.end, Some(End::Cancelled));
+
+    assert!(all(&session, "select 1").await.is_complete());
+}
+
+// An error points at the place in the text.
+// GIVEN "select totl from orders"
+// WHEN it is run
+// THEN the error is at byte 7
+#[tokio::test(flavor = "multi_thread")]
+async fn places_an_error() {
+    let (_dir, session) = shop(Access::ReadOnly).await;
+
+    assert_eq!(
+        all(&session, "select totl from orders")
+            .await
+            .error()
+            .position,
+        Some(7)
+    );
+}
+
+// A mistyped path is an error, not a new empty database.
+// GIVEN no file at "typo.db"
+// WHEN it is opened for writing
+// THEN opening fails and the file still does not exist
+#[tokio::test(flavor = "multi_thread")]
+async fn does_not_create_a_missing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("typo.db");
+
+    let opened = Session::open(Target::Sqlite(path.clone()), None, Access::Write).await;
+
+    assert!(opened.is_err());
+    assert!(!path.exists());
+}
