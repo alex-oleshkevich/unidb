@@ -74,7 +74,9 @@ impl Finder {
             .enumerate()
             .filter_map(|(index, found)| score(&found.label).map(|score| (score, index)))
             .collect();
-        scored.sort_by_key(|(score, index)| (Reverse(*score), self.all[*index].label.len()));
+        if !query.is_empty() {
+            scored.sort_by_key(|(score, index)| (Reverse(*score), self.all[*index].label.len()));
+        }
         self.shown = scored
             .into_iter()
             .map(|(_, index)| index)
