@@ -42,7 +42,7 @@ async fn reads_a_sqlite_schema() {
     let [id, note, customer_id] = &catalog.tables[1].columns[..] else {
         panic!("{:?}", catalog.tables[1]);
     };
-    assert!(id.primary_key && !id.nullable);
+    assert!(id.key_place == Some(1) && !id.nullable);
     assert!(note.nullable && !customer_id.nullable);
     let [link] = &catalog.foreign_keys[..] else {
         panic!("{:?}", catalog.foreign_keys);
@@ -55,4 +55,25 @@ async fn reads_a_sqlite_schema() {
         (link.target_table.as_str(), link.target_column.as_str()),
         ("customers", "id")
     );
+}
+
+// A page of a table follows its key, so the columns of the key keep the order the key gives them.
+// GIVEN a table whose key names its second column first
+// WHEN the catalog is read
+// THEN the key lists the columns in that order
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_a_key_in_its_own_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shop.db");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("create table lines (line integer, order_id integer, note text, primary key (order_id, line));")
+        .unwrap();
+    let session = Session::open(Target::Sqlite(path), None, Access::ReadOnly)
+        .await
+        .unwrap();
+
+    let catalog = Catalog::load(&session, Engine::Sqlite).await.unwrap();
+
+    assert_eq!(catalog.tables[0].key(), ["order_id", "line"]);
 }

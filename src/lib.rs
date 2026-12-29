@@ -1,4 +1,5 @@
 pub mod app;
+pub mod browse;
 pub mod catalog;
 pub mod completion;
 pub mod db;

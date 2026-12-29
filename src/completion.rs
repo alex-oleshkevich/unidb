@@ -444,7 +444,7 @@ impl Query<'_> {
                 label: column.name.clone(),
                 detail: column.type_name.clone(),
                 insert: quoted(&column.name, self.engine),
-                kind: if column.primary_key {
+                kind: if column.key_place.is_some() {
                     ItemKind::Key
                 } else {
                     ItemKind::Column

@@ -14,7 +14,7 @@ fn table(schema: &str, name: &str, columns: &[&str]) -> Table {
                 name: column.to_string(),
                 type_name: "bigint".into(),
                 nullable: false,
-                primary_key: *column == "id",
+                key_place: (*column == "id").then_some(1),
             })
             .collect(),
     }
