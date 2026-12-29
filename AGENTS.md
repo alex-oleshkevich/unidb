@@ -50,7 +50,9 @@ Search in this order and stop at the first hit:
 
 **Skills install for this project only**, through `apm`: pin them in `apm.yml` or vendor them into
 `.apm/skills/`, then run `just install-skills`. `.claude/skills` and `.agents/skills` are
-generated; edit the sources.
+generated; edit the sources. Only `denrei` comes from outside `apm`: the same recipe runs
+`scripts/install-denrei-skill.sh`, which pins its archive by SHA-256. Read a new archive before you
+change that hash.
 
 ## Performance
 
