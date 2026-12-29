@@ -44,7 +44,7 @@ impl Render for ThemedPrompt {
             } else if index == cancel {
                 button.ghost()
             } else {
-                button.outline()
+                button
             }
         });
 

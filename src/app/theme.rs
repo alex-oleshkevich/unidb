@@ -108,6 +108,10 @@ fn apply(mode: ThemeMode, cx: &mut App) {
     Theme::update(cx, |theme| {
         // The kit fills its inputs with this one
         theme.colors.background = palette.editor;
+        theme.colors.button = transparent_black();
+        theme.colors.button_hover = palette.hover;
+        theme.colors.button_active = palette.active;
+        theme.colors.button_foreground = palette.text;
         theme.colors.popover = colors.raised;
         theme.colors.tab_active = palette.editor;
         theme.colors.list_active = colors.soft;

@@ -19,10 +19,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, AppContext as _, ClipboardItem, Context, DismissEvent, Entity, Focusable as _,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity,
-    Window, anchored, deferred, div, px, relative,
+    Anchor, App, AppContext as _, ClipboardItem, Context, DismissEvent, Entity, FocusHandle,
+    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, anchored, deferred, div, px, relative,
 };
 use rever_ui::{Palette, icon_button, menu_entry, picker};
 
@@ -83,6 +83,7 @@ pub struct QueryTab {
     menu: Option<CellMenu>,
     unlock_open: bool,
     unlock_name: Entity<InputState>,
+    allow_focus: FocusHandle,
     _run: Option<Task<()>>,
     _clock: Option<Task<()>>,
     _autosave: Option<Task<()>>,
@@ -157,6 +158,7 @@ impl QueryTab {
             menu: None,
             unlock_open: false,
             unlock_name,
+            allow_focus: cx.focus_handle(),
             _run: None,
             _clock: None,
             _autosave: None,
@@ -685,7 +687,6 @@ impl QueryTab {
             .any(|pane| matches!(pane.state, RunState::Running { stopping: true, .. }));
         let button = if self.is_running() {
             small(Button::new("stop"))
-                .outline()
                 .icon(Lucide::Square)
                 .label(if is_stopping { "Stopping…" } else { "Stop" })
                 .disabled(is_stopping)
@@ -796,7 +797,6 @@ impl QueryTab {
         if self.access == Access::Write {
             return Some(
                 small(Button::new("lock"))
-                    .outline()
                     .icon(Lucide::LockOpen)
                     .label("Writes allowed")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -812,7 +812,12 @@ impl QueryTab {
         let may_allow = self.may_allow(cx);
         let name = self.unlock_name.clone();
         let label = format!("Type {}", self.connection.name);
-        let focus = name.read(cx).focus_handle(cx);
+        let allow_focus = self.allow_focus.clone();
+        let focus = if asks_name {
+            name.read(cx).focus_handle(cx)
+        } else {
+            allow_focus.clone()
+        };
         let unlock = Popover::new("unlock")
             .anchor(Anchor::TopRight)
             .trigger(
@@ -825,7 +830,7 @@ impl QueryTab {
             .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                 this.open_unlock(*open, window, cx);
             }))
-            .when(asks_name, |popover| popover.track_focus(&focus))
+            .track_focus(&focus)
             .content(move |_, _, _| {
                 let allow = tab.clone();
                 let cancel = tab.clone();
@@ -858,6 +863,7 @@ impl QueryTab {
                             )
                             .child(
                                 normal(Button::new("allow"))
+                                    .track_focus(&allow_focus)
                                     .primary()
                                     .label("Allow")
                                     .disabled(!may_allow)
@@ -896,7 +902,6 @@ impl QueryTab {
                     .gap(px(8.))
                     .child(
                         normal(Button::new("more"))
-                            .outline()
                             .label("Load 1,000 more")
                             .on_click(cx.listener(|this, _, _, cx| this.more(false, cx))),
                     )
@@ -921,7 +926,6 @@ impl QueryTab {
                     )
                     .child(
                         normal(Button::new("again"))
-                            .outline()
                             .icon(Lucide::Play)
                             .label("Run again")
                             .on_click(
@@ -1037,7 +1041,6 @@ impl QueryTab {
                 content.child(
                     h_flex().font_family(cx.theme().font_family.clone()).child(
                         normal(Button::new("allow-writes"))
-                            .outline()
                             .icon(Lucide::LockOpen)
                             .label("Allow writes…")
                             .on_click(cx.listener(|this, _, window, cx| {

@@ -371,7 +371,6 @@ impl ConnectionForm {
                 .child(text_input(&self.inputs.path))
                 .child(
                     normal(Button::new("choose-file"))
-                        .outline()
                         .label("Choose…")
                         .on_click(cx.listener(|this, _, window, cx| this.choose_file(window, cx))),
                 );
@@ -498,7 +497,6 @@ impl Render for ConnectionForm {
                 dialog_foot(palette)
                     .child(
                         normal(Button::new("test"))
-                            .outline()
                             .label("Test")
                             .disabled(is_running)
                             .on_click(cx.listener(|this, _, _, cx| this.test(cx))),
