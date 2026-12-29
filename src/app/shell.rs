@@ -1227,6 +1227,11 @@ impl Shell {
                     .iter()
                     .position(|entry| entry.connection.connection_id == *connection_id)
             })
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .position(|entry| matches!(entry.schema, Schema::Loaded { .. }))
+            })
             .unwrap_or(0)
     }
 
