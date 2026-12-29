@@ -21,8 +21,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, App, AppContext as _, ClipboardItem, Context, DismissEvent, Entity, FocusHandle,
     Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    WeakEntity, Window, anchored, deferred, div, px, relative,
+    Point, PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, WeakEntity, Window, anchored, deferred, div, px, relative,
 };
 use rever_ui::{Palette, icon_button, menu_entry, picker};
 
@@ -121,11 +121,15 @@ impl QueryTab {
             }
         })
         .detach();
-        cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.changed(cx);
-            }
-        })
+        cx.subscribe_in(
+            &editor,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.changed(window, cx);
+                }
+            },
+        )
         .detach();
         let unlock_name = cx.new(|cx| InputState::new(window, cx));
         cx.observe(&unlock_name, |_, _, cx| cx.notify()).detach();
@@ -174,7 +178,7 @@ impl QueryTab {
         cx.notify();
     }
 
-    fn changed(&mut self, cx: &mut Context<Self>) {
+    fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, _| {
             if let Some(diagnostics) = editor.diagnostics_mut() {
                 diagnostics.clear();
@@ -186,15 +190,16 @@ impl QueryTab {
             cx.notify();
         }
         if is_dirty && matches!(self.source, Source::Scratchpad(_)) {
-            self._autosave = Some(cx.spawn(async move |this, cx| {
+            self._autosave = Some(cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(AUTOSAVE).await;
-                this.update(cx, |this, cx| this.save(cx)).ok();
+                this.update_in(cx, |this, window, cx| this.save(window, cx))
+                    .ok();
             }));
         }
     }
 
     // False for a tab that has no file yet
-    pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let (path, checks_disk) = match &self.source {
             Source::Untitled => return false,
             Source::File(path) => (path.clone(), true),
@@ -205,16 +210,16 @@ impl QueryTab {
         let before = self.saved.clone();
         let written = text.clone();
         let work = cx.background_spawn(async move {
-            if checks_disk {
-                replace_unchanged(&path, &before, &written)
-            } else {
-                replace_file(&path, &written)
+            if checks_disk && has_changed(&path, &before) {
+                return Ok(false);
             }
+            replace_file(&path, &written).map(|()| true)
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            this.update(cx, |this, cx| match result {
-                Ok(()) => {
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(false) => this.ask_overwrite(window, cx),
+                Ok(true) => {
                     this.is_dirty = this.editor.read(cx).value() != text;
                     this.saved = text;
                     this.notice = None;
@@ -227,6 +232,50 @@ impl QueryTab {
         .detach();
 
         true
+    }
+
+    fn ask_overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Source::File(path) = &self.source else {
+            return;
+        };
+
+        let path = path.clone();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("{} changed on disk", self.title),
+            None,
+            &[
+                PromptButton::ok("Overwrite"),
+                PromptButton::new("Reload"),
+                PromptButton::cancel("Cancel"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            if !matches!(answer, Ok(0 | 1)) {
+                return;
+            }
+
+            let disk = cx
+                .background_spawn(async move { std::fs::read_to_string(path) })
+                .await;
+            this.update_in(cx, |this, window, cx| match disk {
+                Ok(disk) => {
+                    this.saved = disk.clone().into();
+                    if answer == Ok(0) {
+                        this.save(window, cx);
+                    } else {
+                        this.editor
+                            .update(cx, |editor, cx| editor.set_value(disk, window, cx));
+                        this.changed(window, cx);
+                    }
+                }
+                Err(error) => this.notify_error(error.to_string(), cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // Before the tab goes away: a late background write would be lost with the program
@@ -1130,11 +1179,15 @@ pub fn file_title(path: &Path) -> SharedString {
 }
 
 fn replace_unchanged(path: &Path, before: &str, text: &str) -> anyhow::Result<()> {
-    if std::fs::read_to_string(path).is_ok_and(|now| now != before) {
-        anyhow::bail!("{} changed on disk", path.display());
+    if has_changed(path, before) {
+        anyhow::bail!("{} changed on disk", file_title(path));
     }
 
     replace_file(path, text)
+}
+
+fn has_changed(path: &Path, before: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|now| now != before)
 }
 
 fn cut(text: &str, ranges: Vec<Range<usize>>) -> Vec<Statement> {

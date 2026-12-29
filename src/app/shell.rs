@@ -964,7 +964,7 @@ impl Shell {
         let Some(tab) = self.tabs.get(self.active).cloned() else {
             return;
         };
-        if !tab.update(cx, |tab, cx| tab.save(cx)) {
+        if !tab.update(cx, |tab, cx| tab.save(window, cx)) {
             self.name_query(tab, false, window, cx);
         }
     }
