@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use secrecy::ExposeSecret as _;
-use unidb::db::{Server, Target, TargetError, Tls};
+use unidb::db::{CaFile, Server, Target, TargetError, Tls};
 
 // A pasted address fills in the whole connection, with the escaped password decoded.
 // GIVEN "postgres://ann:p%40ss@db.acme.dev:6432/shop?sslmode=verify-full"
@@ -56,7 +56,7 @@ fn a_ca_file_turns_verification_on() {
             panic!("{address}");
         };
 
-        let ca = Some(PathBuf::from("ca.pem"));
+        let ca = Some(CaFile::new(PathBuf::from("ca.pem")));
         assert_eq!(server.tls, Tls::Verified { ca }, "{mode}");
     }
 }

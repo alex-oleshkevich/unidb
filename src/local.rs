@@ -38,7 +38,7 @@ impl Approval {
         self.target == connection.details()
     }
 
-    pub fn access(&self) -> Access {
+    fn access(&self) -> Access {
         if self.can_write {
             Access::Write
         } else {
@@ -58,6 +58,13 @@ pub struct State {
 impl State {
     pub fn approval(&self, project_id: &str, connection_id: &str) -> Option<&Approval> {
         self.approvals.get(&key(project_id, connection_id))
+    }
+
+    // Never from the project file: it comes from git, and its "kind" is only what it claims
+    pub fn access(&self, project_id: &str, connection: &Connection) -> Access {
+        self.approval(project_id, &connection.connection_id)
+            .filter(|approval| approval.covers(connection))
+            .map_or(Access::ReadOnly, Approval::access)
     }
 
     pub fn approve(&mut self, project_id: &str, connection_id: &str, approval: Approval) {

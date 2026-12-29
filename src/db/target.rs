@@ -5,6 +5,8 @@ use percent_encoding::percent_decode_str;
 use secrecy::SecretString;
 use url::Url;
 
+use super::tls::CaFile;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     ReadOnly,
@@ -24,7 +26,7 @@ pub type Password = SecretString;
 pub enum Tls {
     Off,
     Unverified,
-    Verified { ca: Option<PathBuf> },
+    Verified { ca: Option<CaFile> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,7 +123,7 @@ fn tls_mode(url: &Url, host: &str) -> Result<Tls, TargetError> {
             .find(|(name, _)| names.contains(&name.as_ref()))
             .map(|(_, value)| value.into_owned())
     };
-    let ca = option(["sslrootcert", "ssl-ca"]).map(PathBuf::from);
+    let ca = option(["sslrootcert", "ssl-ca"]).map(|path| CaFile::new(path.into()));
 
     let Some(mode) = option(["sslmode", "ssl-mode"]) else {
         return Ok(if is_loopback(host) && ca.is_none() {

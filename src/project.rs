@@ -7,7 +7,7 @@ use atomic_write_file::AtomicWriteFile;
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
-use crate::db::{Access, Engine, Server, Target, Tls};
+use crate::db::{Access, CaFile, Engine, Server, Target, Tls};
 
 pub const FILE: &str = "unidb.toml";
 const QUERIES: &str = "queries";
@@ -70,10 +70,19 @@ impl Connection {
                         Tls::Off => "Off".to_string(),
                         Tls::Unverified => "Not verified".to_string(),
                         Tls::Verified { ca: None } => "Verified".to_string(),
-                        Tls::Verified { ca: Some(ca) } => format!("Verified by {}", ca.display()),
+                        Tls::Verified { ca: Some(ca) } => {
+                            format!("Verified by {}", ca.path.display())
+                        }
                     },
                 ),
             ]),
+        }
+        if let Target::Postgres(Server { tls, .. }) | Target::MySql(Server { tls, .. }) =
+            &self.target
+            && let Tls::Verified { ca: Some(ca) } = tls
+        {
+            let sha256 = ca.sha256.clone().unwrap_or_else(|| "–".to_string());
+            details.push(("CA SHA-256", sha256));
         }
 
         details
@@ -311,7 +320,7 @@ fn connection(stored: StoredConnection, root: &Path) -> Result<Connection> {
     let target = match stored.engine.as_str() {
         "sqlite" => Target::Sqlite(root.join(stored.path.with_context(|| missing("path"))?)),
         engine @ ("postgres" | "mysql") => {
-            let ca = stored.ca.map(|ca| root.join(ca));
+            let ca = stored.ca.map(|ca| CaFile::new(root.join(ca)));
             let tls = match stored.tls.as_deref() {
                 Some("off") => Tls::Off,
                 Some("unverified") => Tls::Unverified,
@@ -386,7 +395,7 @@ fn write_connection(table: &mut Table, connection: &Connection, root: &Path) -> 
         }),
     );
     let ca = match server.map(|server| &server.tls) {
-        Some(Tls::Verified { ca: Some(ca) }) => Some(relative(ca, root)?),
+        Some(Tls::Verified { ca: Some(ca) }) => Some(relative(&ca.path, root)?),
         _ => None,
     };
     set(table, "ca", ca);

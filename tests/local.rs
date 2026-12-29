@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use unidb::db::{Access, Target};
-use unidb::local::{Approval, Local};
+use unidb::local::{Approval, Local, State};
 use unidb::project::{Connection, ConnectionKind};
 
 fn connection(path: &str) -> Connection {
@@ -47,9 +47,21 @@ fn an_approval_ends_when_the_target_changes() {
     let state = local.read().unwrap();
     let approval = state.approval("shop", "till").unwrap();
     assert!(approval.covers(&connection("/a.db")));
-    assert_eq!(approval.access(), Access::Write);
+    assert_eq!(state.access("shop", &connection("/a.db")), Access::Write);
     assert!(!approval.covers(&connection("/b.db")));
+    assert_eq!(state.access("shop", &connection("/b.db")), Access::ReadOnly);
     assert!(state.approval("clinic", "till").is_none());
+}
+
+// A project file can not give itself the right to write.
+// GIVEN a connection that calls itself local, never approved on this computer
+// WHEN its access is asked for
+// THEN it is read-only
+#[test]
+fn an_unknown_connection_is_read_only() {
+    let access = State::default().access("shop", &connection("/a.db"));
+
+    assert_eq!(access, Access::ReadOnly);
 }
 
 #[test]

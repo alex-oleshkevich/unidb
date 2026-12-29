@@ -44,10 +44,10 @@ impl MySql {
                     .with_danger_skip_domain_validation(true),
             ),
             Tls::Verified { ca: None } => Some(SslOpts::default()),
-            Tls::Verified { ca: Some(path) } => Some(
+            Tls::Verified { ca: Some(ca) } => Some(
                 SslOpts::default()
                     .with_disable_built_in_roots(true)
-                    .with_root_certs(vec![path.clone().into()]),
+                    .with_root_certs(vec![ca.read()?.into()]),
             ),
         };
         let opts = OptsBuilder::default()

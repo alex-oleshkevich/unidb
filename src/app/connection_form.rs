@@ -20,7 +20,7 @@ use super::query_tab::open;
 use super::{CloseForm, Runtime};
 use crate::completion::quoted;
 use crate::db::{
-    Access, Cell, DbError, End, Engine, Event, Password, Server, Session, Target, Tls,
+    Access, CaFile, Cell, DbError, End, Engine, Event, Password, Server, Session, Target, Tls,
 };
 use crate::project::{Connection, ConnectionKind};
 
@@ -108,7 +108,7 @@ impl ConnectionForm {
         };
         let tls = server.as_ref().map_or(&Tls::Off, |server| &server.tls);
         let ca = match tls {
-            Tls::Verified { ca: Some(ca) } => ca.display().to_string(),
+            Tls::Verified { ca: Some(ca) } => ca.path.display().to_string(),
             _ => String::new(),
         };
         let mut input = |value: String| {
@@ -182,7 +182,7 @@ impl ConnectionForm {
         } else {
             let ca = Some(text(&self.inputs.ca))
                 .filter(|ca| !ca.is_empty())
-                .map(|ca| self.root.join(ca));
+                .map(|ca| CaFile::new(self.root.join(ca)));
             let port = text(&self.inputs.port);
             let server = Server {
                 host: required(&self.inputs.host, "Enter a host")?,

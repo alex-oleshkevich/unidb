@@ -78,12 +78,12 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn new(connection: Connection, password: Option<Password>, approval: Option<Approval>) -> Self {
-        let access = match &approval {
-            Some(approval) if approval.covers(&connection) => approval.access(),
-            _ => connection.kind.default_access(),
-        };
-
+    fn new(
+        connection: Connection,
+        password: Option<Password>,
+        approval: Option<Approval>,
+        access: Access,
+    ) -> Self {
         Self {
             connection,
             password,
@@ -219,7 +219,11 @@ impl Shell {
                         .approval(&home.known.project_id, &connection.connection_id)
                         .cloned()
                 });
-                Entry::new(connection, opened.password.clone(), approval)
+                let access = match &home {
+                    Some(home) => state.access(&home.known.project_id, &connection),
+                    None => connection.kind.default_access(),
+                };
+                Entry::new(connection, opened.password.clone(), approval, access)
             })
             .collect();
 
@@ -389,9 +393,8 @@ impl Shell {
                 let index = dialog.read(cx).index;
                 this.close_overlay(window, cx);
                 if let DialogEvent::Done(password) = event {
-                    let access = this.entries[index].connection.kind.default_access();
                     this.entries[index].password = password.clone();
-                    this.approve(index, access, cx);
+                    this.approve(index, Access::ReadOnly, cx);
                     this.store_password(index, password.clone(), cx);
                     this.sync_tabs(index, cx);
                     this.refresh(index, window, cx);
@@ -697,7 +700,7 @@ impl Shell {
                     return;
                 }
 
-                let entry = Entry::new(connection, password.clone(), None);
+                let entry = Entry::new(connection, password.clone(), None, access);
                 let connection_id = &entry.connection.connection_id;
                 let existing = this
                     .entries

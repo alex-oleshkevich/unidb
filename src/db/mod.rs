@@ -13,6 +13,7 @@ use tokio::task::AbortHandle;
 
 pub use run::{Cell, Column, Control, End, Event, Row, Run};
 pub use target::{Access, Engine, Password, Server, Target, TargetError, Tls};
+pub use tls::CaFile;
 
 use run::Sink;
 
