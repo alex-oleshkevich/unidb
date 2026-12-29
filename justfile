@@ -20,12 +20,12 @@ run *args:
     cargo run "$@"
 
 [doc("clippy, warnings are errors")]
-lint:
-    scripts/cargo.sh clippy --all-targets -- -D warnings
+lint *args:
+    scripts/cargo.sh clippy --all-targets "$@" -- -D warnings
 
-[doc("format the code")]
-fmt:
-    scripts/cargo.sh fmt
+[doc("format the code; --check only reports")]
+fmt *args:
+    scripts/cargo.sh fmt "$@"
 
 [doc("run the tests, e.g. just test --test read_only")]
 test *args:
