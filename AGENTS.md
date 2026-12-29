@@ -16,8 +16,8 @@ Read the document for the area you touch before changing anything:
 
 Skills for the rest: `testing` for tests, `locks` for shared files, `logging` for log lines,
 `window-management` for windows, `mockup` for the UI spec, `work-in-team` before handing work to
-workers, `live-run` for running and dogfooding
-the app, `tokio-patterns` for async code, `rust-review` and `sharp-edges` for security reviews.
+workers, `live-run` for running and dogfooding the app, `tokio-patterns` for async code,
+`rust-review` and `sharp-edges` for security reviews.
 
 **Load the `karpathy-guidelines` and `code-style` skills before any code change, and follow the
 `work-loop` skill for every task.** UI work also loads `ui-rules`, `gpui-kit` and
@@ -49,7 +49,7 @@ generated; edit the sources.
 
 - Work on a `t3/<name>` branch off `master`. CI (`.github/workflows/ci.yml`) checks Linux and
   macOS on every pull request.
-- A release is the `version` in `Cargo.toml`, tagged `v<version>` on `master`: the same workflow
+- A release is the `version` in `Cargo.toml` and `Cargo.lock`, tagged `v<version>` on `master`: the same workflow
   builds both archives and publishes the GitHub release. A `-` in the tag marks a prerelease.
 
 ## Performance
