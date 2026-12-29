@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use unidb::db::{Server, Target, TargetError, Tls};
+use secrecy::ExposeSecret as _;
+use unidb::db::{CaFile, Server, Target, TargetError, Tls};
 
 // A pasted address fills in the whole connection, with the escaped password decoded.
 // GIVEN "postgres://ann:p%40ss@db.acme.dev:6432/shop?sslmode=verify-full"
@@ -22,7 +23,7 @@ fn reads_a_server_address() {
             tls: Tls::Verified { ca: None },
         })
     );
-    assert_eq!(password.unwrap().expose(), "p@ss");
+    assert_eq!(password.unwrap().expose_secret(), "p@ss");
 }
 
 // A remote server is checked unless the address says otherwise; a local one needs no TLS.
@@ -55,7 +56,7 @@ fn a_ca_file_turns_verification_on() {
             panic!("{address}");
         };
 
-        let ca = Some(PathBuf::from("ca.pem"));
+        let ca = Some(CaFile::new(PathBuf::from("ca.pem")));
         assert_eq!(server.tls, Tls::Verified { ca }, "{mode}");
     }
 }

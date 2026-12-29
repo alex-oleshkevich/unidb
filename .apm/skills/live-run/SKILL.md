@@ -12,6 +12,8 @@ does not start, so everything goes through `scripts/live.sh`.
 ## Steps
 
 1. **Build first** with `just build`, so the wait for a build slot is not inside the launch.
+   A pull request run in CI also uploads its Linux build:
+   `gh run download RUN -n unidb-debug -D var/bin/NAME`.
 2. **Start**: `scripts/live.sh start 1280 800`. `-s NAME` before the command names a second sandbox.
 3. **Give it data** under `var/live`: a scratch SQLite file, or a throwaway server in a container
    named `unidb-test-*`. Never a database the user runs. The container uses the host network.
@@ -20,11 +22,15 @@ does not start, so everything goes through `scripts/live.sh`.
 5. **Drive**: `click X Y [2 middle | 3 right]`, `double`, `drag X1 Y1 X2 Y2`, `scroll down 5`,
    `type TEXT`, `key ctrl shift p`, `size 800 600`.
 6. **Look**: `shot NAME` writes `var/live/shots/NAME.png`. Read every screenshot you take.
+   Each `type` and `key` call is a new keyboard, so the window has no focus between them: caret,
+   selection and focus rings show only while one `wtype` process still runs.
 7. **Compare with the mockup.** Render the same state of `docs/mockups/index.html` with the
    `mockup` skill and compare layout, sizes, spacing, colours, type, icons and copy. Dark and
    light, 800x600 and wide, and one pass with the keyboard only.
 8. **Measure** a release build with `UNIDB_FRAME_STATS=1`: p99 at most 8.3 ms.
-9. **Keyring checks** run the app under `dbus-run-session` with an empty `gnome-keyring`.
+9. **Keyring and file dialogs** need a session bus:
+   `scripts/live.sh run WAYLAND_DISPLAY=wayland-1 BIN=/unidb/target/debug/unidb dbus-run-session /unidb/scripts/live-session.sh ARGS`.
+   The keyring under `var/live/home` stays between runs; delete it to start empty.
 10. **Tear down**: `scripts/live.sh stop`, remove the servers and the screenshots.
 
 ## Dogfood

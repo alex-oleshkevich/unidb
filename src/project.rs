@@ -3,13 +3,13 @@ use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
+use atomic_write_file::AtomicWriteFile;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
-use crate::db::{Access, Engine, Server, Target, Tls};
+use crate::db::{Access, CaFile, Engine, Server, Target, Tls};
 
-const FILE: &str = "unidb.toml";
+pub const FILE: &str = "unidb.toml";
 const QUERIES: &str = "queries";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -40,6 +40,57 @@ pub struct Connection {
 }
 
 impl Connection {
+    // What a person reads when the target changes, so every part that decides it is here
+    pub fn details(&self) -> Vec<(String, String)> {
+        let kind = match self.kind {
+            ConnectionKind::Local => "Local",
+            ConnectionKind::Staging => "Staging",
+            ConnectionKind::Production => "Production",
+        };
+        let mut details = vec![("Kind", kind.to_string())];
+        match &self.target {
+            Target::Sqlite(path) => details.push(("File", path.display().to_string())),
+            Target::Postgres(server) | Target::MySql(server) => details.extend([
+                (
+                    "Database",
+                    match self.target.engine() {
+                        Engine::MySql => "MySQL".to_string(),
+                        _ => "PostgreSQL".to_string(),
+                    },
+                ),
+                ("Host", format!("{}:{}", server.host, server.port)),
+                (
+                    "Database name",
+                    server.database.clone().unwrap_or_else(|| "–".to_string()),
+                ),
+                ("User", server.user.clone()),
+                (
+                    "TLS",
+                    match &server.tls {
+                        Tls::Off => "Off".to_string(),
+                        Tls::Unverified => "Not verified".to_string(),
+                        Tls::Verified { ca: None } => "Verified".to_string(),
+                        Tls::Verified { ca: Some(ca) } => {
+                            format!("Verified by {}", ca.path.display())
+                        }
+                    },
+                ),
+            ]),
+        }
+        if let Target::Postgres(Server { tls, .. }) | Target::MySql(Server { tls, .. }) =
+            &self.target
+            && let Tls::Verified { ca: Some(ca) } = tls
+        {
+            let sha256 = ca.sha256.clone().unwrap_or_else(|| "–".to_string());
+            details.push(("CA SHA-256", sha256));
+        }
+
+        details
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect()
+    }
+
     // Every part that decides who receives the password: change one, and the stored one is not found
     pub fn keyring_account(&self) -> String {
         let kind = match self.kind {
@@ -183,6 +234,22 @@ impl Project {
         Ok(())
     }
 
+    // Refuses to replace a query that is there already
+    pub fn new_query(&self, name: &str, text: &str) -> Result<PathBuf> {
+        let name = name.trim().trim_end_matches(".sql");
+        if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', '\0']) {
+            bail!("{name:?} can not be a file name");
+        }
+
+        let path = self.root.join(QUERIES).join(format!("{name}.sql"));
+        if path.exists() {
+            bail!("{name}.sql exists");
+        }
+        replace_file(&path, text)?;
+
+        Ok(path)
+    }
+
     pub fn queries(&self) -> Result<Vec<PathBuf>> {
         let entries = match fs::read_dir(self.root.join(QUERIES)) {
             Ok(entries) => entries,
@@ -224,18 +291,9 @@ pub fn replace_file(path: &Path, text: &str) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
 
     let save = || -> std::io::Result<()> {
-        let mut file = NamedTempFile::new_in(dir)?;
+        let mut file = AtomicWriteFile::open(&path)?;
         file.write_all(text.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(&path).map_or(0o644, |old| old.permissions().mode());
-            file.as_file()
-                .set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        file.as_file().sync_all()?;
-        file.persist(&path)?;
-        Ok(())
+        file.commit()
     };
 
     save().with_context(|| format!("cannot save {}", path.display()))
@@ -262,7 +320,7 @@ fn connection(stored: StoredConnection, root: &Path) -> Result<Connection> {
     let target = match stored.engine.as_str() {
         "sqlite" => Target::Sqlite(root.join(stored.path.with_context(|| missing("path"))?)),
         engine @ ("postgres" | "mysql") => {
-            let ca = stored.ca.map(|ca| root.join(ca));
+            let ca = stored.ca.map(|ca| CaFile::new(root.join(ca)));
             let tls = match stored.tls.as_deref() {
                 Some("off") => Tls::Off,
                 Some("unverified") => Tls::Unverified,
@@ -337,7 +395,7 @@ fn write_connection(table: &mut Table, connection: &Connection, root: &Path) -> 
         }),
     );
     let ca = match server.map(|server| &server.tls) {
-        Some(Tls::Verified { ca: Some(ca) }) => Some(relative(ca, root)?),
+        Some(Tls::Verified { ca: Some(ca) }) => Some(relative(&ca.path, root)?),
         _ => None,
     };
     set(table, "ca", ca);

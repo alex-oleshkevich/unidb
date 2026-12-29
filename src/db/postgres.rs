@@ -1,6 +1,7 @@
 use std::pin::pin;
 
 use futures_util::StreamExt as _;
+use secrecy::ExposeSecret as _;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::ErrorPosition;
 use tokio_postgres::{CancelToken, Client, Config, Error, SimpleQueryMessage};
@@ -31,6 +32,7 @@ impl Postgres {
         server: &Server,
         password: Option<&Password>,
         access: Access,
+        schema: Option<&str>,
     ) -> Result<Self, DbError> {
         let mut config = Config::new();
         config
@@ -46,7 +48,15 @@ impl Postgres {
             config.dbname(database);
         }
         if let Some(password) = password {
-            config.password(password.expose());
+            config.password(password.expose_secret());
+        }
+
+        if let Some(schema) = schema {
+            // Spaces split the options, so they and the backslash itself are escaped
+            let name = format!("\"{}\"", schema.replace('"', "\"\""))
+                .replace('\\', "\\\\")
+                .replace(' ', "\\ ");
+            config.options(format!("-c search_path={name}"));
         }
 
         let tls = MakeRustlsConnect::new(tls::client_config(&server.tls)?);
@@ -154,6 +164,13 @@ impl Postgres {
 fn db_error(error: &Error, sql: &str) -> DbError {
     let Some(server) = error.as_db_error() else {
         let source = std::error::Error::source(error);
+        if source.is_some_and(|source| source.to_string() == "password missing") {
+            return DbError {
+                code: Some("28P01".to_string()),
+                ..DbError::lost("password needed")
+            };
+        }
+
         let message = match source {
             Some(source) => format!("{error}: {source}"),
             None => error.to_string(),

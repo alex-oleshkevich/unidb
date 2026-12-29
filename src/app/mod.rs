@@ -1,18 +1,31 @@
+mod connection_form;
+mod controls;
+mod dialogs;
+mod finder;
+mod frame_stats;
 mod grid;
+mod project_menu;
+mod prompt;
 mod query_tab;
+mod result;
 mod shell;
 mod suggest;
 mod theme;
+mod tree;
+mod window_controls;
+mod windows;
 
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
-use gpui_kit::{App, AppContext as _, Global, KeyBinding, px, size};
+use gpui_kit::component::input::ShowCompletions;
+use gpui_kit::{Global, KeyBinding, px, size};
 use rever_ui::Metrics;
 
-use crate::db::{Access, Password, Target};
-use crate::project::{Connection, ConnectionKind, Project};
-use shell::Shell;
+use crate::db::{Password, Target};
+use crate::local::{KnownProject, Local, State};
+use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
+use windows::Windows;
 
 const APP_ID: &str = "me.aresa.unidb";
 
@@ -30,10 +43,22 @@ gpui_kit::actions!(
     unidb,
     [
         RunStatement,
+        RunAll,
         StopStatement,
         NewQuery,
+        SaveQuery,
+        OpenFinder,
+        NewConnection,
+        NewProject,
+        OpenFolder,
+        CloseWindow,
+        CloseForm,
         CloseTab,
+        CopyCell,
+        OpenRow,
+        FilterTree,
         ToggleTree,
+        NextPane,
         ToggleTheme,
         Quit
     ]
@@ -48,6 +73,15 @@ pub struct Opened {
     pub connections: Vec<Connection>,
     pub queries: Vec<PathBuf>,
     pub password: Option<Password>,
+    // None for a database opened by its address
+    pub project: Option<OpenedProject>,
+}
+
+pub struct OpenedProject {
+    pub project: Project,
+    pub known: KnownProject,
+    pub local: Local,
+    pub state: State,
 }
 
 impl Opened {
@@ -57,47 +91,88 @@ impl Opened {
             || "unidb".into(),
             |name| name.to_string_lossy().into_owned(),
         );
+        let local = Local::system()?;
+        let known = local.opened(&root)?;
 
         Ok(Self {
             name,
             connections: project.connections().to_vec(),
             queries: project.queries()?,
             password: None,
+            project: Some(OpenedProject {
+                state: local.read()?,
+                project,
+                known,
+                local,
+            }),
         })
+    }
+
+    // This folder if it is a project, else the project opened last, else a new one
+    pub fn last() -> Result<Self> {
+        let here = std::env::current_dir().context("no current folder")?;
+        if here.join(PROJECT_FILE).is_file() {
+            return Self::project(here);
+        }
+
+        let local = Local::system()?;
+        let last = local
+            .read()?
+            .projects
+            .into_iter()
+            .find(|known| known.root.is_dir());
+        match last {
+            Some(known) => Self::project(known.root),
+            None => Self::project(local.new_project()?),
+        }
     }
 
     pub fn quick(address: &str) -> Result<Self> {
-        let (mut target, password) = Target::parse(address)?;
-        if let Target::Sqlite(path) = &mut target {
-            *path = std::path::absolute(&*path)?;
-        }
-        let name = match &target {
-            Target::Sqlite(path) => path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned()),
-            Target::Postgres(server) | Target::MySql(server) => {
-                Some(server.database.clone().unwrap_or(server.host.clone()))
-            }
-        }
-        .context("the address names no database")?;
-        let kind = if target.is_local() {
-            ConnectionKind::Local
-        } else {
-            ConnectionKind::Production
-        };
+        let (connection, password) = connection_at(address)?;
 
         Ok(Self {
-            name: name.clone(),
-            connections: vec![Connection {
-                connection_id: "quick".to_string(),
-                name,
-                kind,
-                target,
-            }],
+            name: connection.name.clone(),
+            connections: vec![connection],
             queries: Vec::new(),
             password,
+            project: None,
         })
     }
+
+    fn root(&self) -> Option<PathBuf> {
+        self.project
+            .as_ref()
+            .map(|opened| opened.project.root().to_path_buf())
+    }
+}
+
+fn connection_at(address: &str) -> Result<(Connection, Option<Password>)> {
+    let (mut target, password) = Target::parse(address)?;
+    if let Target::Sqlite(path) = &mut target {
+        *path = std::path::absolute(&*path)?;
+    }
+    let name = match &target {
+        Target::Sqlite(path) => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+        Target::Postgres(server) | Target::MySql(server) => {
+            Some(server.database.clone().unwrap_or(server.host.clone()))
+        }
+    }
+    .context("the address names no database")?;
+    let kind = if target.is_local() {
+        ConnectionKind::Local
+    } else {
+        ConnectionKind::Production
+    };
+
+    let connection = Connection {
+        connection_id: uuid::Uuid::new_v4().to_string(),
+        name,
+        kind,
+        target,
+    };
+    Ok((connection, password))
 }
 
 pub fn run(opened: Opened) -> Result<()> {
@@ -108,13 +183,15 @@ pub fn run(opened: Opened) -> Result<()> {
     let handle = runtime.handle().clone();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             rever_ui::init(METRICS, cx);
             cx.set_global(Runtime(handle));
-            bind_keys(cx);
-            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.bind_keys(key_bindings());
+            cx.set_global(Windows::default());
+            cx.set_prompt_builder(prompt::themed_prompt);
+            cx.on_action(|_: &Quit, cx| cx.defer(windows::quit));
             cx.on_action(|_: &ToggleTheme, cx| theme::toggle(cx));
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -123,30 +200,49 @@ pub fn run(opened: Opened) -> Result<()> {
             })
             .detach();
 
-            let options = rever_ui::window_options(APP_ID, &opened.name, cx);
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                theme::follow(window, cx);
-                cx.new(|cx| Shell::new(opened, window, cx))
-            })
-            .detach();
+            windows::open(opened, cx);
         });
 
     Ok(())
 }
 
-fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("secondary-enter", RunStatement, Some("Query")),
-        // The editor binds the same chord to a new line, so its own context has to win
-        KeyBinding::new("secondary-enter", RunStatement, Some("Query > Input")),
-        KeyBinding::new("secondary-.", StopStatement, None),
-        KeyBinding::new("secondary-t", NewQuery, None),
-        KeyBinding::new("secondary-w", CloseTab, None),
-        KeyBinding::new("secondary-b", ToggleTree, None),
-        KeyBinding::new("secondary-q", Quit, None),
-    ]);
+// KeyBinding::new panics on GPUI's own "secondary-" alias
+#[cfg(target_os = "macos")]
+macro_rules! main_key {
+    ($rest:literal) => {
+        concat!("cmd-", $rest)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! main_key {
+    ($rest:literal) => {
+        concat!("ctrl-", $rest)
+    };
 }
 
-fn starting_access(connection: &Connection) -> Access {
-    connection.kind.default_access()
+pub fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new(main_key!("enter"), RunStatement, Some("Query")),
+        // The editor binds the same chord to a new line, so its own context has to win
+        KeyBinding::new(main_key!("enter"), RunStatement, Some("Query > Input")),
+        KeyBinding::new(main_key!("shift-enter"), RunAll, Some("Query")),
+        KeyBinding::new(main_key!("shift-enter"), RunAll, Some("Query > Input")),
+        // Ctrl on macOS too: Cmd+Space opens Spotlight
+        KeyBinding::new("ctrl-space", ShowCompletions, Some("Query > Input")),
+        KeyBinding::new(main_key!("c"), CopyCell, Some("Query > DataTable")),
+        KeyBinding::new("enter", OpenRow, Some("Tree")),
+        KeyBinding::new(main_key!("shift-f"), FilterTree, None),
+        KeyBinding::new("escape", FilterTree, Some("TreeFilter")),
+        KeyBinding::new("escape", CloseForm, Some("ConnectionForm")),
+        KeyBinding::new(main_key!("."), StopStatement, None),
+        KeyBinding::new(main_key!("s"), SaveQuery, None),
+        KeyBinding::new(main_key!("p"), OpenFinder, None),
+        KeyBinding::new(main_key!("shift-p"), OpenFinder, None),
+        KeyBinding::new(main_key!("o"), OpenFolder, None),
+        KeyBinding::new(main_key!("t"), NewQuery, None),
+        KeyBinding::new(main_key!("w"), CloseTab, None),
+        KeyBinding::new(main_key!("b"), ToggleTree, None),
+        KeyBinding::new("f6", NextPane, None),
+        KeyBinding::new(main_key!("q"), Quit, None),
+    ]
 }

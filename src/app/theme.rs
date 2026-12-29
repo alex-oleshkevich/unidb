@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::highlighter::ThemeStyle;
 use gpui_kit::component::{Theme, ThemeMode, oklch};
-use gpui_kit::{App, Global, Hsla, SharedString, Window, WindowAppearance, px};
+use gpui_kit::{App, Global, Hsla, SharedString, Window, WindowAppearance, px, transparent_black};
 use rever_ui::{Palette, apply_theme};
 
 const UI_FONTS: [&str; 5] = [
@@ -26,6 +26,10 @@ pub struct Colors {
     pub number: Hsla,
     pub type_name: Hsla,
     pub function: Hsla,
+    pub raised: Hsla,
+    pub draft: Hsla,
+    // The accent at 16 %: a selected row
+    pub soft: Hsla,
 }
 
 impl Global for Colors {}
@@ -39,6 +43,9 @@ impl Colors {
                 number: oklch(0.81, 0.08, 60.),
                 type_name: oklch(0.81, 0.07, 210.),
                 function: oklch(0.8, 0.08, 255.),
+                raised: oklch(0.25, 0.008, 255.),
+                draft: oklch(0.82, 0.1, 80.),
+                soft: oklch(0.77, 0.1, 255.).alpha(0.16),
             }
         } else {
             Self {
@@ -47,6 +54,9 @@ impl Colors {
                 number: oklch(0.45, 0.11, 60.),
                 type_name: oklch(0.44, 0.09, 210.),
                 function: oklch(0.44, 0.14, 255.),
+                raised: oklch(0.995, 0.003, 255.),
+                draft: oklch(0.47, 0.1, 70.),
+                soft: oklch(0.46, 0.15, 255.).alpha(0.16),
             }
         }
     }
@@ -96,11 +106,29 @@ fn apply(mode: ThemeMode, cx: &mut App) {
 
     // Theme::change inside apply_theme reloads every colour, so these go in a second update
     Theme::update(cx, |theme| {
-        theme.colors.popover = palette.panel;
+        // The kit fills its inputs with this one
+        theme.colors.background = palette.editor;
+        theme.colors.button = transparent_black();
+        theme.colors.button_hover = palette.hover;
+        theme.colors.button_active = palette.active;
+        theme.colors.button_foreground = palette.text;
+        theme.colors.popover = colors.raised;
+        // Stronger than the active line it lies on
+        theme.colors.selection = palette.accent.alpha(0.3);
+        theme.colors.tab_active = palette.editor;
+        theme.colors.list_active = colors.soft;
+        // The grid draws its own lines and selection, so both end at the last column
+        theme.colors.table = palette.editor;
+        theme.colors.table_head = palette.editor;
+        theme.colors.table_head_foreground = palette.text;
+        theme.colors.table_row_border = transparent_black();
+        theme.colors.table_hover = transparent_black();
+        theme.colors.table_active = transparent_black();
+        theme.colors.table_active_border = transparent_black();
         let style = &mut Arc::make_mut(&mut theme.highlight_theme).style;
         style.editor_background = Some(palette.editor);
         style.editor_gutter_background = Some(palette.editor);
-        style.editor_active_line = None;
+        style.editor_active_line = Some(palette.hover);
 
         let syntax = &mut style.syntax;
         syntax.string = syntax_style(colors.string, false);

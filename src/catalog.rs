@@ -51,6 +51,24 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    // The current one comes first
+    pub fn schemas(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .tables
+            .iter()
+            .map(|table| &table.schema)
+            .chain(self.functions.iter().map(|named| &named.schema))
+            .chain(self.types.iter().map(|named| &named.schema))
+            .chain([&self.current_schema])
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .collect();
+        names.sort_by_key(|name| (*name != self.current_schema, name.clone()));
+        names.dedup();
+
+        names
+    }
+
     pub async fn load(session: &Session, engine: Engine) -> Result<Self, DbError> {
         let queries = queries(engine);
 

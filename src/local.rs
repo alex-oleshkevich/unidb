@@ -1,0 +1,160 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+
+use crate::db::Access;
+use crate::project::{Connection, replace_file};
+
+const FILE: &str = "local.json";
+const LOCK: &str = "local.lock";
+const MAX_PROJECTS: usize = 50;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownProject {
+    pub project_id: String,
+    pub root: PathBuf,
+}
+
+// What the user agreed to on this computer. A project file from git can not change it
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    pub target: Vec<(String, String)>,
+    pub can_write: bool,
+}
+
+impl Approval {
+    pub fn new(connection: &Connection, access: Access) -> Self {
+        Self {
+            target: connection.details(),
+            can_write: access == Access::Write,
+        }
+    }
+
+    pub fn covers(&self, connection: &Connection) -> bool {
+        self.target == connection.details()
+    }
+
+    fn access(&self) -> Access {
+        if self.can_write {
+            Access::Write
+        } else {
+            Access::ReadOnly
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    // The one opened last comes first
+    pub projects: Vec<KnownProject>,
+    approvals: BTreeMap<String, Approval>,
+}
+
+impl State {
+    pub fn approval(&self, project_id: &str, connection_id: &str) -> Option<&Approval> {
+        self.approvals.get(&key(project_id, connection_id))
+    }
+
+    // Never from the project file: it comes from git, and its "kind" is only what it claims
+    pub fn access(&self, project_id: &str, connection: &Connection) -> Access {
+        self.approval(project_id, &connection.connection_id)
+            .filter(|approval| approval.covers(connection))
+            .map_or(Access::ReadOnly, Approval::access)
+    }
+
+    pub fn approve(&mut self, project_id: &str, connection_id: &str, approval: Approval) {
+        self.approvals
+            .insert(key(project_id, connection_id), approval);
+    }
+}
+
+#[derive(Clone)]
+pub struct Local {
+    dir: PathBuf,
+}
+
+impl Local {
+    pub fn system() -> Result<Self> {
+        let dirs = ProjectDirs::from("me", "aresa", "unidb").context("no home folder")?;
+        Ok(Self::at(dirs.data_dir()))
+    }
+
+    pub fn at(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    pub fn read(&self) -> Result<State> {
+        let path = self.dir.join(FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text)
+                .with_context(|| format!("cannot read {}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+            Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+        }
+    }
+
+    pub fn update<T>(&self, change: impl FnOnce(&mut State) -> T) -> Result<T> {
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("cannot create {}", self.dir.display()))?;
+        // Its own file: the state file is replaced on every write, and a lock stays on the old one
+        let lock = File::create(self.dir.join(LOCK)).context("cannot open the lock file")?;
+        lock.lock().context("cannot lock the state file")?;
+
+        let mut state = self.read()?;
+        let result = change(&mut state);
+        replace_file(&self.dir.join(FILE), &serde_json::to_string_pretty(&state)?)?;
+
+        Ok(result)
+    }
+
+    pub fn opened(&self, root: &Path) -> Result<KnownProject> {
+        self.update(|state| {
+            let place = state.projects.iter().position(|known| known.root == root);
+            let project = match place {
+                Some(index) => state.projects.remove(index),
+                None => KnownProject {
+                    project_id: uuid::Uuid::new_v4().to_string(),
+                    root: root.to_path_buf(),
+                },
+            };
+            state.projects.insert(0, project.clone());
+            state.projects.truncate(MAX_PROJECTS);
+
+            project
+        })
+    }
+
+    pub fn scratchpad(&self, project_id: &str) -> PathBuf {
+        self.dir
+            .join("scratchpads")
+            .join(format!("{project_id}.sql"))
+    }
+
+    pub fn new_project(&self) -> Result<PathBuf> {
+        let dir = self.dir.join("projects");
+        fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        for number in 1.. {
+            let name = match number {
+                1 => "untitled".to_string(),
+                number => format!("untitled {number}"),
+            };
+            let root = dir.join(name);
+            match fs::create_dir(&root) {
+                Ok(()) => return Ok(root),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error).context("cannot create the project folder"),
+            }
+        }
+
+        unreachable!("the numbers do not end")
+    }
+}
+
+fn key(project_id: &str, connection_id: &str) -> String {
+    format!("{project_id} {connection_id}")
+}

@@ -1,0 +1,95 @@
+use std::path::PathBuf;
+
+use unidb::db::{Access, Target};
+use unidb::local::{Approval, Local, State};
+use unidb::project::{Connection, ConnectionKind};
+
+fn connection(path: &str) -> Connection {
+    Connection {
+        connection_id: "till".into(),
+        name: "till".into(),
+        kind: ConnectionKind::Local,
+        target: Target::Sqlite(PathBuf::from(path)),
+    }
+}
+
+#[test]
+fn keeps_a_project_id_and_puts_the_last_one_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Local::at(dir.path());
+
+    let shop = local.opened("/work/shop".as_ref()).unwrap();
+    local.opened("/work/clinic".as_ref()).unwrap();
+    let again = local.opened("/work/shop".as_ref()).unwrap();
+
+    assert_eq!(shop, again);
+    let roots: Vec<_> = local
+        .read()
+        .unwrap()
+        .projects
+        .into_iter()
+        .map(|known| known.root)
+        .collect();
+    assert_eq!(roots, ["/work/shop", "/work/clinic"].map(PathBuf::from));
+}
+
+#[test]
+fn an_approval_ends_when_the_target_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Local::at(dir.path());
+    local
+        .update(|state| {
+            let approval = Approval::new(&connection("/a.db"), Access::Write);
+            state.approve("shop", "till", approval);
+        })
+        .unwrap();
+
+    let state = local.read().unwrap();
+    let approval = state.approval("shop", "till").unwrap();
+    assert!(approval.covers(&connection("/a.db")));
+    assert_eq!(state.access("shop", &connection("/a.db")), Access::Write);
+    assert!(!approval.covers(&connection("/b.db")));
+    assert_eq!(state.access("shop", &connection("/b.db")), Access::ReadOnly);
+    assert!(state.approval("clinic", "till").is_none());
+}
+
+// A project file can not give itself the right to write.
+// GIVEN a connection that calls itself local, never approved on this computer
+// WHEN its access is asked for
+// THEN it is read-only
+#[test]
+fn an_unknown_connection_is_read_only() {
+    let access = State::default().access("shop", &connection("/a.db"));
+
+    assert_eq!(access, Access::ReadOnly);
+}
+
+#[test]
+fn loses_nothing_when_two_windows_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let threads: Vec<_> = (0..8)
+        .map(|index| {
+            let local = Local::at(dir.path());
+            std::thread::spawn(move || {
+                local.opened(format!("/work/{index}").as_ref()).unwrap();
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+
+    assert_eq!(Local::at(dir.path()).read().unwrap().projects.len(), 8);
+}
+
+#[test]
+fn names_new_projects_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Local::at(dir.path());
+
+    let first = local.new_project().unwrap();
+    let second = local.new_project().unwrap();
+
+    assert!(first.ends_with("untitled"));
+    assert!(second.ends_with("untitled 2"));
+}

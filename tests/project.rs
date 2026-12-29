@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use unidb::db::{Access, Server, Target, Tls};
+use unidb::db::{Access, CaFile, Server, Target, Tls};
 use unidb::project::{Connection, ConnectionKind, Project};
 
 const FILE: &str = r#"# shared with the team
@@ -108,6 +108,37 @@ fn an_unmarked_connection_is_read_only() {
     assert_eq!(kind.default_access(), Access::ReadOnly);
 }
 
+// Another certificate at the same path is another server to trust.
+// GIVEN a connection with its CA in the project folder
+// WHEN the file gets other bytes and the project is opened again
+// THEN the approval and the stored password no longer fit
+// AND the connection that was read before refuses the new bytes
+#[test]
+fn a_replaced_ca_is_a_changed_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+    fs::write(&ca, "one").unwrap();
+    let mut connection = shop();
+    let Target::Postgres(server) = &mut connection.target else {
+        unreachable!();
+    };
+    let before = CaFile::new(ca.clone());
+    server.tls = Tls::Verified {
+        ca: Some(before.clone()),
+    };
+    let mut project = Project::open(dir.path()).unwrap();
+    project.save_connection(connection.clone()).unwrap();
+    assert_eq!(before.read().unwrap(), b"one");
+
+    fs::write(&ca, "two").unwrap();
+    let project = Project::open(dir.path()).unwrap();
+    let changed = &project.connections()[0];
+
+    assert_ne!(changed.details(), connection.details());
+    assert_ne!(changed.keyring_account(), connection.keyring_account());
+    assert!(before.read().is_err());
+}
+
 // A stored password is found only for the exact target it was saved for.
 // GIVEN the connection "shop"
 // WHEN the host, port, user, database, TLS mode or kind changes
@@ -124,7 +155,7 @@ fn a_changed_target_does_not_find_the_password() {
         |server| server.tls = Tls::Off,
         |server| {
             server.tls = Tls::Verified {
-                ca: Some(PathBuf::from("evil.pem")),
+                ca: Some(CaFile::new(PathBuf::from("evil.pem"))),
             }
         },
     ];
@@ -147,4 +178,18 @@ fn a_changed_target_does_not_find_the_password() {
         ..shop()
     };
     assert_eq!(renamed.keyring_account(), account);
+}
+
+#[test]
+fn saves_a_new_query_and_keeps_the_one_that_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = Project::open(dir.path()).unwrap();
+
+    let path = project.new_query("late", "select 1").unwrap();
+    assert_eq!(project.queries().unwrap(), std::slice::from_ref(&path));
+    assert!(project.new_query("late.sql", "select 2").is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "select 1");
+    for name in ["", " ", "../late", ".sql", ".hidden"] {
+        assert!(project.new_query(name, "").is_err(), "{name:?}");
+    }
 }

@@ -1,23 +1,34 @@
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, IntoElement, ParentElement as _, SharedString, Styled as _, Window, div, px,
+    App, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, SharedString, Stateful, Styled as _, Window, div, px,
 };
 use rever_ui::Palette;
+use serde_json::{Map, Value};
+
+use super::theme::Colors;
 
 use crate::db::{self, Cell, Row};
 
 const CHAR_WIDTH: f32 = 8.;
-const CELL_PADDING: f32 = 20.;
+const CELL_PADDING: f32 = 18.;
 const MIN_WIDTH: f32 = 72.;
 const MAX_WIDTH: f32 = 320.;
+pub const ROW_HEIGHT: f32 = 24.;
+pub const HEADER_HEIGHT: f32 = 28.;
 const MEASURED_ROWS: usize = 100;
 const SHOWN_CHARS: usize = 300;
 const SHOWN_BYTES: usize = 32;
 
 #[derive(Default)]
 pub struct Grid {
+    pub selected: Option<(usize, usize)>,
+    pub is_done: bool,
     columns: Vec<db::Column>,
+    // The column shown at each place, changed by dragging a header
+    order: Vec<usize>,
     widths: Vec<f32>,
     rows: Vec<Row>,
 }
@@ -28,18 +39,69 @@ impl Grid {
             .iter()
             .map(|column| width(column.name.chars().count()))
             .collect();
+        self.order = (0..columns.len()).collect();
         self.columns = columns;
         self.rows.clear();
+        self.selected = None;
+        self.is_done = false;
     }
 
-    pub fn push(&mut self, rows: Vec<Row>) {
+    // True when a column became wider
+    pub fn push(&mut self, rows: Vec<Row>) -> bool {
         let measured = MEASURED_ROWS.saturating_sub(self.rows.len());
+        let widths = self.widths.clone();
         for row in rows.iter().take(measured) {
             for (cell, current) in row.iter().zip(&mut self.widths) {
                 *current = current.max(width(shown(cell).chars().count()));
             }
         }
         self.rows.extend(rows);
+
+        widths != self.widths
+    }
+
+    pub fn resized(&mut self, shown: &[Pixels]) {
+        for (column, width) in self.order.iter().zip(shown.iter().skip(1)) {
+            self.widths[*column] = width.as_f32();
+        }
+    }
+
+    pub fn cell(&self, row: usize, shown_column: usize) -> Option<&Cell> {
+        let column = self.data_column(shown_column)?;
+        self.rows.get(row)?.get(column)
+    }
+
+    pub fn column_name(&self, shown_column: usize) -> Option<&str> {
+        let column = self.data_column(shown_column)?;
+        Some(&self.columns[column].name)
+    }
+
+    pub fn row_json(&self, row: usize) -> Option<String> {
+        let row = self.rows.get(row)?;
+        let mut object = Map::new();
+        for column in &self.order {
+            let value = match &row[*column] {
+                Cell::Null => Value::Null,
+                // A number JSON would round stays text
+                Cell::Text(text) if self.is_number(*column) => serde_json::from_str(text)
+                    .ok()
+                    .filter(|number: &Value| {
+                        serde_json::to_string(number).is_ok_and(|json| json == *text)
+                    })
+                    .unwrap_or_else(|| text.as_str().into()),
+                Cell::Text(text) => text.as_str().into(),
+                Cell::Bytes { head, len } if head.len() == *len => hex::encode(head).into(),
+                // Half a value must not pass for the whole one
+                Cell::CutText { .. } | Cell::Bytes { .. } => return None,
+            };
+            object.insert(self.columns[*column].name.clone(), value);
+        }
+
+        Some(Value::Object(object).to_string())
+    }
+
+    fn data_column(&self, shown_column: usize) -> Option<usize> {
+        self.order.get(shown_column.checked_sub(1)?).copied()
     }
 
     pub fn len(&self) -> usize {
@@ -77,9 +139,10 @@ impl TableDelegate for Grid {
     }
 
     fn column(&self, index: usize, _: &App) -> Column {
-        let Some(index) = index.checked_sub(1) else {
+        let Some(index) = self.data_column(index) else {
             return Column::new("row", "")
-                .width(px(56.))
+                .width(px(52.))
+                .p_0()
                 .text_right()
                 .fixed_left()
                 .movable(false)
@@ -88,13 +151,72 @@ impl TableDelegate for Grid {
         };
 
         let column = Column::new(index.to_string(), self.columns[index].name.clone())
-            .width(px(self.widths[index]))
-            .movable(false);
+            .p_0()
+            .width(px(self.widths[index]));
         if self.is_number(index) {
             column.text_right()
         } else {
             column
         }
+    }
+
+    fn move_column(
+        &mut self,
+        from: usize,
+        to: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) {
+        if let Some(from) = from.checked_sub(1)
+            && from < self.order.len()
+        {
+            let selected = self.selected.and_then(|(_, place)| self.data_column(place));
+            let column = self.order.remove(from);
+            let to = to.saturating_sub(1).min(self.order.len());
+            self.order.insert(to, column);
+
+            if let Some((_, place)) = &mut self.selected
+                && let Some(moved) = self.order.iter().position(|next| Some(*next) == selected)
+            {
+                *place = moved + 1;
+            }
+        }
+    }
+
+    fn render_tr(
+        &mut self,
+        row: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        // The kit's own line under a row cuts the lines between the cells
+        div().id(("row", row)).border_b_0()
+    }
+
+    fn render_th(
+        &mut self,
+        column: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let palette = *cx.global::<Palette>();
+
+        div()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            // The kit keeps 8 px for a sort icon that is never drawn
+            .mr(px(-8.))
+            .px(px(8.))
+            .line_height(px(HEADER_HEIGHT - 1.))
+            .truncate()
+            .text_left()
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .bg(palette.panel)
+            .border_r_1()
+            .border_color(palette.line)
+            .child(self.column_name(column).unwrap_or_default().to_string())
     }
 
     fn render_td(
@@ -105,22 +227,43 @@ impl TableDelegate for Grid {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let palette = *cx.global::<Palette>();
+        let line = palette.line.alpha(0.55);
+        let is_selected = self.selected.is_some_and(|(selected, _)| selected == row);
         let text = div()
+            .size_full()
+            .px(px(8.))
+            .line_height(px(ROW_HEIGHT - 1.))
             .truncate()
+            .border_r_1()
+            .border_b_1()
+            .border_color(line)
             .font_family(cx.theme().mono_font_family.clone())
-            .text_size(cx.theme().mono_font_size);
-        let Some(column) = column.checked_sub(1) else {
-            return text.text_color(palette.faint).child((row + 1).to_string());
-        };
+            .text_size(cx.theme().mono_font_size)
+            .when(is_selected, |text| text.bg(cx.global::<Colors>().soft));
+        if column == 0 {
+            return text
+                .when(!is_selected, |text| text.bg(palette.panel))
+                .text_size(px(12.))
+                .text_color(palette.faint)
+                .child((row + 1).to_string());
+        }
+        let text = text.when(self.selected == Some((row, column)), |text| {
+            text.border_2()
+                .px(px(6.))
+                .line_height(px(ROW_HEIGHT - 4.))
+                .border_color(palette.accent)
+        });
 
-        let Some(cell) = self.rows.get(row).and_then(|row| row.get(column)) else {
+        let Some(cell) = self.cell(row, column) else {
             return text;
         };
         let color = match cell {
             Cell::Null | Cell::Bytes { .. } => palette.faint,
             Cell::Text(_) | Cell::CutText { .. } => palette.text,
         };
-        text.text_color(color).child(shown(cell))
+        text.text_color(color)
+            .when(matches!(cell, Cell::Null), |text| text.italic())
+            .child(shown(cell))
     }
 
     fn render_empty(
@@ -131,23 +274,25 @@ impl TableDelegate for Grid {
         div()
             .p(px(12.))
             .text_color(cx.global::<Palette>().muted)
-            .child("No rows")
+            .when(self.is_done, |text| text.child("No rows"))
     }
 
     fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {
-        let cell = self.rows.get(row)?.get(column.checked_sub(1)?)?;
-        Some(shown(cell).into())
+        self.cell(row, column).map(|cell| shown(cell).into())
     }
 
     fn cell_text(&self, row: usize, column: usize, _: &App) -> String {
-        let cell = column
-            .checked_sub(1)
-            .and_then(|column| self.rows.get(row)?.get(column));
-        match cell {
-            Some(Cell::Text(text) | Cell::CutText { head: text, .. }) => text.clone(),
-            Some(cell @ Cell::Bytes { .. }) => shown(cell),
-            Some(Cell::Null) | None => String::new(),
-        }
+        self.cell(row, column).and_then(whole).unwrap_or_default()
+    }
+}
+
+// The value to copy; none when only its beginning was read
+pub fn whole(cell: &Cell) -> Option<String> {
+    match cell {
+        Cell::Null => Some(String::new()),
+        Cell::Text(text) => Some(text.clone()),
+        Cell::Bytes { head, len } if head.len() == *len => Some(hex::encode(head)),
+        Cell::CutText { .. } | Cell::Bytes { .. } => None,
     }
 }
 
@@ -168,11 +313,7 @@ fn shown(cell: &Cell) -> String {
         Cell::Text(text) => line(text),
         Cell::CutText { head, .. } => format!("{}…", line(head)),
         Cell::Bytes { head, len } => {
-            let hex: String = head
-                .iter()
-                .take(SHOWN_BYTES)
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
+            let hex = hex::encode(&head[..head.len().min(SHOWN_BYTES)]);
             let more = if *len > SHOWN_BYTES { "…" } else { "" };
             format!("0x{hex}{more}")
         }

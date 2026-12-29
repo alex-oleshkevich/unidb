@@ -11,8 +11,9 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
-pub use run::{Cell, Column, End, Event, Row, Run};
+pub use run::{Cell, Column, Control, End, Event, Row, Run};
 pub use target::{Access, Engine, Password, Server, Target, TargetError, Tls};
+pub use tls::CaFile;
 
 use run::Sink;
 
@@ -47,6 +48,10 @@ impl DbError {
             ..Self::new(message)
         }
     }
+
+    pub fn is_login_refused(&self) -> bool {
+        matches!(self.code.as_deref(), Some("28P01" | "28000" | "1045"))
+    }
 }
 
 enum Db {
@@ -66,12 +71,13 @@ impl Db {
         target: &Target,
         password: Option<&Password>,
         access: Access,
+        schema: Option<&str>,
     ) -> Result<Self, DbError> {
         match target {
-            Target::Postgres(server) => postgres::Postgres::open(server, password, access)
+            Target::Postgres(server) => postgres::Postgres::open(server, password, access, schema)
                 .await
                 .map(Self::Postgres),
-            Target::MySql(server) => mysql::MySql::open(server, password, access)
+            Target::MySql(server) => mysql::MySql::open(server, password, access, schema)
                 .await
                 .map(Self::MySql),
             Target::Sqlite(path) => sqlite::Sqlite::open(path, access).map(Self::Sqlite),
@@ -125,12 +131,22 @@ impl Session {
         password: Option<Password>,
         access: Access,
     ) -> Result<Self, DbError> {
+        Self::open_in(target, password, access, None).await
+    }
+
+    // The schema that names without one belong to; SQLite has no such choice
+    pub async fn open_in(
+        target: Target,
+        password: Option<Password>,
+        access: Access,
+        schema: Option<String>,
+    ) -> Result<Self, DbError> {
         install_crypto();
 
         let (opened, wait_opened) = oneshot::channel();
         let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
         let owner = tokio::spawn(async move {
-            let open = Db::open(&target, password.as_ref(), access);
+            let open = Db::open(&target, password.as_ref(), access, schema.as_deref());
             let mut db = match tokio::time::timeout(CONNECT_TIMEOUT, open).await {
                 Ok(Ok(db)) => db,
                 Ok(Err(error)) => {
@@ -160,9 +176,18 @@ impl Session {
     }
 
     pub fn run(&self, sql: impl Into<String>, limit: usize) -> Run {
-        let (run, sink, cancelled) = run::channel(limit);
+        self.start(sql.into(), limit, run::HOLD)
+    }
+
+    // Closes the result at the limit, so that the next statement does not wait
+    pub fn run_closed(&self, sql: impl Into<String>, limit: usize) -> Run {
+        self.start(sql.into(), limit, Duration::ZERO)
+    }
+
+    fn start(&self, sql: String, limit: usize, hold: Duration) -> Run {
+        let (run, sink, cancelled) = run::channel(limit, hold);
         let job = Job {
-            sql: sql.into(),
+            sql,
             sink,
             cancelled,
         };
