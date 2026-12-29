@@ -58,6 +58,7 @@ gpui_kit::actions!(
         OpenRow,
         FilterTree,
         ToggleTree,
+        NextPane,
         ToggleTheme,
         Quit
     ]
@@ -241,6 +242,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(main_key!("t"), NewQuery, None),
         KeyBinding::new(main_key!("w"), CloseTab, None),
         KeyBinding::new(main_key!("b"), ToggleTree, None),
+        KeyBinding::new("f6", NextPane, None),
         KeyBinding::new(main_key!("q"), Quit, None),
     ]
 }

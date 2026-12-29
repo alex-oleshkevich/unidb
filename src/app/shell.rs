@@ -16,9 +16,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyView, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
-    PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, canvas, div, px,
+    Focusable as _, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    PathPromptOptions, PromptButton, PromptLevel, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, px,
 };
 use rever_ui::{
     Palette, Panel, Panels, Side, WorkbenchState, empty_state, icon_button, panel_head, picker,
@@ -36,9 +36,9 @@ use super::suggest::SharedCatalog;
 use super::tree::{self, Node, TreeRows, connection_row, group_row, schema_row};
 use super::window_controls::window_controls;
 use super::{
-    CloseTab, CloseWindow, FilterTree, NewConnection, NewProject, NewQuery, OpenFinder, OpenFolder,
-    OpenRow, Opened, Quit, RunAll, RunStatement, Runtime, SaveQuery, StopStatement, ToggleTheme,
-    ToggleTree, connection_at, windows,
+    CloseTab, CloseWindow, FilterTree, NewConnection, NewProject, NewQuery, NextPane, OpenFinder,
+    OpenFolder, OpenRow, Opened, Quit, RunAll, RunStatement, Runtime, SaveQuery, StopStatement,
+    ToggleTheme, ToggleTree, connection_at, windows,
 };
 use crate::catalog::Catalog;
 use crate::completion::quoted;
@@ -1132,7 +1132,7 @@ impl Shell {
         if self.home.is_some() {
             all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
         }
-        let commands: [(&str, Box<dyn gpui_kit::Action>); 14] = [
+        let commands: [(&str, Box<dyn gpui_kit::Action>); 15] = [
             ("Query: Run", Box::new(RunStatement)),
             ("Query: Run all", Box::new(RunAll)),
             ("Query: Stop", Box::new(StopStatement)),
@@ -1143,6 +1143,7 @@ impl Shell {
             ("Project: New", Box::new(NewProject)),
             ("Project: Open folder…", Box::new(OpenFolder)),
             ("View: Databases", Box::new(ToggleTree)),
+            ("View: Next pane", Box::new(NextPane)),
             ("View: Switch theme", Box::new(ToggleTheme)),
             ("Window: Close", Box::new(CloseWindow)),
             ("Quit", Box::new(Quit)),
@@ -1186,6 +1187,35 @@ impl Shell {
             }
         });
         self.set_overlay(Overlay::Finder(finder), subscription, previous, cx);
+    }
+
+    // Tab indents in the editor, so the keyboard needs another way out of it
+    fn next_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            return;
+        }
+
+        let tab = self.tabs.get(self.active).cloned();
+        let in_tree = [&self.tree, &self.query_tree]
+            .iter()
+            .any(|tree| tree.focus_handle(cx).contains_focused(window, cx));
+        let tree_open = self.workbench.read(cx).panels().left.open;
+        match tab {
+            Some(tab) if in_tree || !tree_open => {
+                let moved = !in_tree && tab.update(cx, |tab, cx| tab.focus_result(window, cx));
+                if !moved {
+                    tab.update(cx, |tab, cx| tab.focus(window, cx));
+                }
+            }
+            Some(tab) if tab.update(cx, |tab, cx| tab.focus_result(window, cx)) => {}
+            _ if tree_open => self.tree.update(cx, |tree, cx| {
+                if tree.selected_entry().is_none() {
+                    tree.set_selected_index(Some(0), cx);
+                }
+                tree.focus(window, cx);
+            }),
+            _ => {}
+        }
     }
 
     fn current_entry(&self, cx: &Context<Self>) -> usize {
@@ -1931,6 +1961,7 @@ impl Render for Shell {
                     tab.update(cx, |tab, cx| tab.stop(cx));
                 }
             }))
+            .on_action(cx.listener(|this, _: &NextPane, window, cx| this.next_pane(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleTree, window, cx| {
                 this.workbench
                     .update(cx, |state, cx| state.toggle(Side::Left, window, cx))

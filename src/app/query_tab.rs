@@ -379,6 +379,37 @@ impl QueryTab {
             .update(cx, |editor, cx| editor.focus(window, cx));
     }
 
+    // False when no rows are shown, or when they have the focus already
+    pub fn focus_result(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(pane) = self.results.get(self.shown) else {
+            return false;
+        };
+        let has_failed = matches!(
+            pane.state,
+            RunState::Finished {
+                end: End::Failed(_),
+                ..
+            }
+        );
+        let focus = pane.grid.focus_handle(cx);
+        if has_failed
+            || pane.grid.read(cx).delegate().len() == 0
+            || focus.contains_focused(window, cx)
+        {
+            return false;
+        }
+
+        pane.grid.update(cx, |grid, cx| {
+            if grid.selected_cell().is_none() {
+                // The first column numbers the rows
+                grid.set_selected_cell(0, 1, cx);
+            }
+        });
+        focus.focus(window, cx);
+
+        true
+    }
+
     pub fn position(&self) -> String {
         format!(
             "Ln {}, Col {}",
