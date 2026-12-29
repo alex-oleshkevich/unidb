@@ -1,0 +1,812 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
+use gpui_kit::component::table::{DataTable, TableEvent, TableState};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window, div, px,
+    transparent_black,
+};
+use rever_ui::{Palette, icon_button};
+
+use super::cell_menu::{CellMenu, copies, copy_items, copy_selected, focus_rows};
+use super::controls::{menu_item, normal, segments, small};
+use super::grid::{Grid, GridEvent, HEADER_HEIGHT, Header, ROW_HEIGHT};
+use super::query_tab::{CLOCK, open};
+use super::result::{duration, grouped};
+use super::shell::{Entry, SharedReader, Shell};
+use super::suggest::SharedCatalog;
+use super::{CopyCell, NextPage, PreviousPage, ReloadRows, Runtime};
+use crate::browse::{PAGE_ROWS, Page, PageSql, next_order, sorted};
+use crate::catalog::Table;
+use crate::db::{Access, Column, DbError, End, Event, Password, Row, Session};
+use crate::project::Connection;
+
+const MESSAGE_CHARS: usize = 2_000;
+// A page that comes sooner shows no Stop button, which would only flash
+const STOP_AFTER: Duration = Duration::from_millis(300);
+
+enum Load {
+    Idle,
+    Running { since: Instant },
+    Ready,
+    Failed(SharedString),
+}
+
+struct Shown {
+    page: Page,
+    rows: usize,
+    has_next: bool,
+    millis: u128,
+}
+
+pub struct TableTab {
+    pub table: Table,
+    pub connection: Connection,
+    pub access: Access,
+    password: Option<Password>,
+    needs_approval: bool,
+    catalog: SharedCatalog,
+    reader: SharedReader,
+    shell: WeakEntity<Shell>,
+    grid: Entity<TableState<Grid>>,
+    filter: Entity<InputState>,
+    order: Entity<InputState>,
+    focus: FocusHandle,
+    load: Load,
+    shown: Option<Shown>,
+    menu: Option<CellMenu>,
+    _load: Option<Task<()>>,
+    _clock: Option<Task<()>>,
+}
+
+impl TableTab {
+    pub fn new(
+        table: Table,
+        entry: &Entry,
+        shell: WeakEntity<Shell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let grid = cx.new(|cx| {
+            TableState::new(Grid::for_table(), window, cx)
+                .cell_selectable(true)
+                .col_selectable(false)
+                .row_header(false)
+                .sortable(false)
+        });
+        cx.subscribe_in(&grid, window, Self::on_table_event)
+            .detach();
+        cx.subscribe_in(&grid, window, Self::on_grid_event).detach();
+        let [filter, order] = [(); 2].map(|()| {
+            let field = cx.new(|cx| InputState::new(window, cx));
+            cx.subscribe_in(&field, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.apply(window, cx);
+                }
+            })
+            .detach();
+            field
+        });
+
+        Self {
+            table,
+            connection: entry.connection.clone(),
+            access: entry.access,
+            password: entry.password.clone(),
+            needs_approval: entry.is_changed(),
+            catalog: entry.shared.clone(),
+            reader: entry.reader.clone(),
+            shell,
+            grid,
+            filter,
+            order,
+            focus: cx.focus_handle(),
+            load: Load::Idle,
+            shown: None,
+            menu: None,
+            _load: None,
+            _clock: None,
+        }
+    }
+
+    pub fn title(&self) -> SharedString {
+        self.table.name.clone().into()
+    }
+
+    pub fn shows(&self, connection_id: &str, table: &Table) -> bool {
+        self.connection.connection_id == connection_id
+            && self.table.schema == table.schema
+            && self.table.name == table.name
+    }
+
+    pub fn status(&self) -> Vec<String> {
+        if let Load::Running { since } = self.load {
+            return vec![format!("{:.1} s", since.elapsed().as_secs_f32())];
+        }
+
+        let Some(shown) = &self.shown else {
+            return Vec::new();
+        };
+        let first = shown.page.number * PAGE_ROWS;
+        let range = if shown.rows == 0 {
+            "0 rows".to_string()
+        } else {
+            format!("{}–{}", grouped(first + 1), grouped(first + shown.rows))
+        };
+
+        vec![range, duration(shown.millis)]
+    }
+
+    pub fn connect_to(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        self.connection = entry.connection.clone();
+        self.access = entry.access;
+        self.password = entry.password.clone();
+        self.needs_approval = entry.is_changed();
+        self.catalog = entry.shared.clone();
+        self.reader = entry.reader.clone();
+        // Rows of the old address must not stand under the new one
+        self._load = None;
+        self.load = Load::Idle;
+        self.shown = None;
+        self.grid.update(cx, |grid, cx| {
+            grid.delegate_mut().set_columns(Vec::new());
+            grid.refresh(cx);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    // The first look at a table is what loads it
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.load, Load::Idle) {
+            self.reload(window, cx);
+        }
+        if !self.focus_rows(window, cx) && !self.grid.focus_handle(cx).is_focused(window) {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub fn focus_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        focus_rows(&self.grid, window, cx)
+    }
+
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.load, Load::Running { .. }) {
+            return;
+        }
+
+        // Dropping the task drops its run, which cancels the query on the server
+        self._load = None;
+        self.load = if self.shown.is_some() {
+            Load::Ready
+        } else {
+            Load::Failed("Stopped".into())
+        };
+        cx.notify();
+    }
+
+    fn page(&self, number: usize, cx: &Context<Self>) -> Page {
+        Page {
+            filter: self.filter.read(cx).value().to_string(),
+            order: self.order.read(cx).value().to_string(),
+            number,
+        }
+    }
+
+    fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load(self.page(0, cx), window, cx);
+    }
+
+    // Shows the same page again; text typed since then waits for Enter
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = match &self.shown {
+            Some(shown) if !matches!(self.load, Load::Failed(_)) => shown.page.clone(),
+            _ => self.page(0, cx),
+        };
+        self.load(page, window, cx);
+    }
+
+    fn turn(&mut self, is_next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // The page on its way may answer a new filter, and this one would replace it
+        let is_running = matches!(self.load, Load::Running { .. });
+        let Some(shown) = self
+            .shown
+            .as_ref()
+            .filter(|_| self.can_turn(is_next) && !is_running)
+        else {
+            return;
+        };
+
+        let mut page = shown.page.clone();
+        if is_next {
+            page.number += 1;
+        } else {
+            page.number -= 1;
+        }
+        self.load(page, window, cx);
+    }
+
+    fn can_turn(&self, is_next: bool) -> bool {
+        self.shown.as_ref().is_some_and(|shown| {
+            if is_next {
+                shown.has_next
+            } else {
+                shown.page.number > 0
+            }
+        })
+    }
+
+    fn sort(&mut self, shown_column: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .grid
+            .read(cx)
+            .delegate()
+            .column_name(shown_column)
+            .map(str::to_string)
+        else {
+            return;
+        };
+
+        let current = self.order.read(cx).value();
+        let order = next_order(&current, &name, self.connection.target.engine());
+        self.set_order(order, shown_column, window, cx);
+    }
+
+    fn set_order(
+        &mut self,
+        order: String,
+        shown_column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.order
+            .update(cx, |field, cx| field.set_value(order, window, cx));
+        // Keeps the sorted column in view
+        self.grid.update(cx, |grid, _| {
+            grid.delegate_mut().selected = Some((0, shown_column))
+        });
+        self.apply(window, cx);
+    }
+
+    fn load(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.needs_approval {
+            let shell = self.shell.clone();
+            let connection_id = self.connection.connection_id.clone();
+            window.defer(cx, move |window, cx| {
+                shell
+                    .update(cx, |shell, cx| {
+                        shell.ask_approval(&connection_id, window, cx)
+                    })
+                    .ok();
+            });
+            return;
+        }
+
+        if let Some((_, catalog)) = &*self.catalog.borrow()
+            && let Some(table) = catalog
+                .tables
+                .iter()
+                .find(|table| table.schema == self.table.schema && table.name == self.table.name)
+        {
+            self.table = table.clone();
+        }
+        let sql = match PageSql::new(&self.table, self.connection.target.engine(), &page) {
+            Ok(sql) => sql,
+            Err(error) => {
+                self.fail(error.to_string(), cx);
+                return;
+            }
+        };
+
+        let since = Instant::now();
+        self.load = Load::Running { since };
+        self._clock = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CLOCK).await;
+                let is_running = this.update(cx, |this, cx| {
+                    cx.notify();
+                    matches!(this.load, Load::Running { .. })
+                });
+                if !matches!(is_running, Ok(true)) {
+                    return;
+                }
+            }
+        }));
+        let runtime = cx.global::<Runtime>().0.clone();
+        let reader = self.reader.clone();
+        let connection = self.connection.clone();
+        let password = self.password.clone();
+        self._load = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = read(reader, runtime, connection, password, sql.text).await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok((columns, rows)) => {
+                    this.show(page, columns, rows, since.elapsed().as_millis(), window, cx);
+                }
+                Err(error) => this.fail(error.message, cx),
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        let message: String = message.chars().take(MESSAGE_CHARS).collect();
+        self.load = Load::Failed(message.into());
+        cx.notify();
+    }
+
+    fn show(
+        &mut self,
+        page: Page,
+        columns: Vec<Column>,
+        mut rows: Vec<Row>,
+        millis: u128,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let has_next = rows.len() > PAGE_ROWS;
+        rows.truncate(PAGE_ROWS);
+        let count = rows.len();
+        let is_same_page = self.shown.as_ref().is_some_and(|shown| shown.page == page);
+        let headers = self.headers();
+        let sorted = sorted(&page.order, self.connection.target.engine());
+
+        self.grid.update(cx, |grid, cx| {
+            let selected = grid.delegate().selected;
+            let delegate = grid.delegate_mut();
+            delegate.headers = headers;
+            delegate.sorted = sorted;
+            delegate.first_row = page.number * PAGE_ROWS;
+            delegate.set_columns(columns);
+            delegate.push(rows);
+            delegate.is_done = true;
+            grid.refresh(cx);
+            if count == 0 {
+                grid.clear_selection(cx);
+            } else {
+                let (row, column) = selected.unwrap_or((0, 1));
+                let row = if is_same_page { row.min(count - 1) } else { 0 };
+                grid.set_selected_cell(row, column, cx);
+                if !is_same_page {
+                    grid.scroll_to_row(0, cx);
+                }
+            }
+            cx.notify();
+        });
+        self.load = Load::Ready;
+        self.shown = Some(Shown {
+            page,
+            rows: count,
+            has_next,
+            millis,
+        });
+        if self.focus.is_focused(window) {
+            self.focus_rows(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn headers(&self) -> HashMap<String, Header> {
+        let catalog = self.catalog.borrow();
+        let links = catalog
+            .iter()
+            .flat_map(|(_, catalog)| &catalog.foreign_keys);
+        let linked: Vec<&str> = links
+            .filter(|link| link.schema == self.table.schema && link.table == self.table.name)
+            .map(|link| link.column.as_str())
+            .collect();
+
+        self.table
+            .columns
+            .iter()
+            .map(|column| {
+                let icon = if column.key_place.is_some() {
+                    Some(Lucide::KeyRound)
+                } else if linked.contains(&column.name.as_str()) {
+                    Some(Lucide::Link2)
+                } else {
+                    None
+                };
+                let header = Header {
+                    icon,
+                    type_name: column.type_name.clone(),
+                };
+                (column.name.clone(), header)
+            })
+            .collect()
+    }
+
+    fn on_table_event(
+        &mut self,
+        grid: &Entity<TableState<Grid>>,
+        event: &TableEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TableEvent::ColumnWidthsChanged(widths) => {
+                grid.update(cx, |grid, _| grid.delegate_mut().resized(widths));
+            }
+            TableEvent::SelectCell(row, column) => grid.update(cx, |grid, cx| {
+                grid.delegate_mut().selected = Some((*row, *column));
+                cx.notify();
+            }),
+            // The kit can drop a column before the row numbers, which stay first
+            TableEvent::MoveColumn(..) => grid.update(cx, |grid, cx| grid.refresh(cx)),
+            TableEvent::RightClickedCell(row, column) => {
+                self.open_menu(Some(*row), *column, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_grid_event(
+        &mut self,
+        _: &Entity<TableState<Grid>>,
+        event: &GridEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            GridEvent::Sort(column) => self.sort(*column, window, cx),
+            GridEvent::Menu(column) => self.open_menu(None, *column, window, cx),
+        }
+    }
+
+    // A header has no row
+    fn open_menu(
+        &mut self,
+        row: Option<usize>,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let table = self.grid.clone();
+        if let Some(row) = row {
+            table.update(cx, |grid, cx| grid.set_selected_cell(row, column, cx));
+        }
+        let grid = table.read(cx).delegate();
+        let Some(name) = grid.column_name(column).map(str::to_string) else {
+            return;
+        };
+        let copies = row.map(|row| copies(grid, row, column));
+        let is_pinned = grid.is_pinned(column);
+        let engine = self.connection.target.engine();
+        let this = cx.weak_entity();
+
+        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+            let act = |label: &'static str, run: Act| {
+                let this = this.clone();
+                menu_item(label).on_click(move |_, window, cx| {
+                    this.update(cx, |this, cx| run(this, column, window, cx))
+                        .ok();
+                })
+            };
+            let order = |label: &'static str, order: String| {
+                let this = this.clone();
+                menu_item(label).on_click(move |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        this.set_order(order.clone(), column, window, cx);
+                    })
+                    .ok();
+                })
+            };
+            let ascending = next_order("", &name, engine);
+            let descending = next_order(&ascending, &name, engine);
+            let menu = match copies {
+                Some(copies) => copy_items(menu, copies),
+                None => {
+                    let name = name.clone();
+                    menu.item(menu_item("Copy column name").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                    }))
+                }
+            };
+
+            menu.separator()
+                .item(order("Sort ascending", ascending))
+                .item(order("Sort descending", descending))
+                .separator()
+                .item(act(
+                    if is_pinned {
+                        "Unpin column"
+                    } else {
+                        "Pin column"
+                    },
+                    |this, column, _, cx| {
+                        this.change_columns(cx, |grid| grid.toggle_pin(column));
+                    },
+                ))
+                .item(act("Hide column", |this, column, _, cx| {
+                    this.change_columns(cx, |grid| {
+                        if let Some(column) = grid.data_column(column) {
+                            grid.toggle(column);
+                        }
+                    });
+                }))
+        });
+        self.set_menu_open(true, cx);
+        self.menu = Some(CellMenu::open(table, menu, window, cx, |this, cx| {
+            this.menu = None;
+            this.set_menu_open(false, cx);
+        }));
+    }
+
+    // The tooltip of a header would cover the menu
+    fn set_menu_open(&mut self, is_open: bool, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            grid.delegate_mut().hides_types = is_open;
+            cx.notify();
+        });
+    }
+
+    fn change_columns(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Grid)) {
+        self.grid.update(cx, |grid, cx| {
+            grid.clear_selection(cx);
+            change(grid.delegate_mut());
+            grid.refresh(cx);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn toolbar(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let is_slow = matches!(self.load, Load::Running { since } if since.elapsed() >= STOP_AFTER);
+        let columns = self.grid.read(cx).delegate().all_columns();
+        let this = cx.weak_entity();
+        let columns_menu = icon_button("columns", Lucide::Columns3, false, cx)
+            .tooltip("Columns")
+            .dropdown_menu(move |menu, _, _| {
+                columns.iter().enumerate().fold(
+                    menu.scrollable(true),
+                    |menu, (index, (name, is_shown))| {
+                        let this = this.clone();
+                        menu.item(menu_item(name.clone()).checked(*is_shown).on_click(
+                            move |_, _, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.change_columns(cx, |grid| grid.toggle(index));
+                                })
+                                .ok();
+                            },
+                        ))
+                    },
+                )
+            });
+
+        h_flex()
+            .h(px(36.))
+            .flex_none()
+            .px(px(8.))
+            .gap(px(4.))
+            .border_b_1()
+            .border_color(palette.line)
+            .child(segments("table-view", ["Data"], 0, cx, |_, _, _| {}))
+            .child(div().flex_1())
+            .when(is_slow, |bar| {
+                bar.child(
+                    small(Button::new("stop"))
+                        .icon(Lucide::Square)
+                        .label("Stop")
+                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                )
+            })
+            .child(
+                icon_button("previous-page", Lucide::ChevronLeft, false, cx)
+                    .tooltip_with_action("Previous page", &PreviousPage, Some("Table"))
+                    .disabled(!self.can_turn(false))
+                    .on_click(cx.listener(|this, _, window, cx| this.turn(false, window, cx))),
+            )
+            .child(
+                icon_button("next-page", Lucide::ChevronRight, false, cx)
+                    .tooltip_with_action("Next page", &NextPage, Some("Table"))
+                    .disabled(!self.can_turn(true))
+                    .on_click(cx.listener(|this, _, window, cx| this.turn(true, window, cx))),
+            )
+            .child(columns_menu)
+            .child(
+                icon_button("reload", Lucide::RefreshCw, false, cx)
+                    .tooltip_with_action("Reload", &ReloadRows, Some("Table"))
+                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+            )
+    }
+
+    fn fields(
+        &self,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let mono = cx.theme().mono_font_family.clone();
+        let size = cx.theme().mono_font_size;
+        let field = |label: &'static str, state: &Entity<InputState>| {
+            let has_focus = state.focus_handle(cx).is_focused(window);
+            h_flex()
+                .h(px(30.))
+                .min_w_0()
+                .pl(px(9.))
+                .gap(px(4.))
+                .font_family(mono.clone())
+                .border_1()
+                .border_color(if has_focus {
+                    palette.accent
+                } else {
+                    transparent_black()
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(palette.faint)
+                        .child(label),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(state)
+                            .appearance(false)
+                            .h(px(28.))
+                            .text_size(size)
+                            .aria_label(label),
+                    ),
+                )
+        };
+
+        h_flex()
+            .flex_none()
+            .border_b_1()
+            .border_color(palette.line)
+            .child(
+                field("WHERE", &self.filter)
+                    .flex_basis(px(0.))
+                    .flex_grow(3.),
+            )
+            .child(div().w(px(1.)).h(px(30.)).flex_none().bg(palette.line))
+            .child(
+                field("ORDER BY", &self.order)
+                    .flex_basis(px(0.))
+                    .flex_grow(2.),
+            )
+    }
+
+    fn body(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mono = cx.theme().mono_font_family.clone();
+        if self.grid.read(cx).delegate().has_columns() {
+            return DataTable::new(&self.grid)
+                .bordered(false)
+                .fixed_cols_border(false)
+                .header_row_height(px(HEADER_HEIGHT))
+                .with_size(px(ROW_HEIGHT))
+                .into_any_element();
+        }
+        let Load::Failed(message) = &self.load else {
+            return div().into_any_element();
+        };
+
+        v_flex()
+            .id("failed")
+            .size_full()
+            .overflow_y_scroll()
+            .items_center()
+            .justify_center()
+            .p(px(20.))
+            .gap(px(12.))
+            .child(
+                div()
+                    .max_w(px(560.))
+                    .font_family(mono)
+                    .text_color(palette.error)
+                    .child(message.clone()),
+            )
+            .child(
+                normal(Button::new("again"))
+                    .icon(Lucide::RefreshCw)
+                    .label("Reload")
+                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+            )
+            .into_any_element()
+    }
+}
+
+type Act = fn(&mut TableTab, usize, &mut Window, &mut Context<TableTab>);
+
+impl Render for TableTab {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *cx.global::<Palette>();
+        let mono = cx.theme().mono_font_family.clone();
+        let strip = match &self.load {
+            Load::Failed(message) if self.shown.is_some() => Some(message.clone()),
+            _ => None,
+        };
+
+        v_flex()
+            .size_full()
+            .key_context("Table")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &CopyCell, _, cx| copy_selected(&this.grid, cx)))
+            .on_action(cx.listener(|this, _: &NextPage, window, cx| this.turn(true, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousPage, window, cx| {
+                this.turn(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReloadRows, window, cx| this.reload(window, cx)))
+            .child(self.toolbar(palette, cx))
+            .child(self.fields(palette, window, cx))
+            .child(div().flex_1().min_h_0().child(self.body(palette, cx)))
+            .children(strip.map(|message| {
+                div()
+                    .id("table-error")
+                    .min_h(px(36.))
+                    .max_h(px(120.))
+                    .flex_none()
+                    .overflow_y_scroll()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(palette.line)
+                    .bg(palette.panel)
+                    .font_family(mono)
+                    .text_size(cx.theme().mono_font_size)
+                    .text_color(palette.error)
+                    .child(message)
+            }))
+            .children(self.menu.as_ref().map(CellMenu::layer))
+    }
+}
+
+async fn read(
+    reader: SharedReader,
+    runtime: tokio::runtime::Handle,
+    connection: Connection,
+    password: Option<Password>,
+    sql: String,
+) -> Result<(Vec<Column>, Vec<Row>), DbError> {
+    let existing = reader.borrow().clone();
+    let session = match existing {
+        Some(session) => session,
+        None => {
+            // A table is only read here, whatever the connection allows
+            let session = open(runtime, connection, password, Access::ReadOnly, None).await?;
+            let session = Rc::new(session);
+            reader.replace(Some(session.clone()));
+            session
+        }
+    };
+
+    let mut run = session.run_closed(sql, PAGE_ROWS + 1);
+    let mut columns = Vec::new();
+    let mut rows = Vec::new();
+    while let Some(event) = run.next().await {
+        match event {
+            Event::Columns(found) => columns = found,
+            Event::Rows(batch) => rows.extend(batch),
+            Event::LimitReached => {}
+            Event::Finished(End::Failed(error)) => {
+                if error.connection_lost {
+                    forget(&reader, &session);
+                }
+                return Err(error);
+            }
+            Event::Finished(_) => {}
+        }
+    }
+
+    Ok((columns, rows))
+}
+
+fn forget(reader: &RefCell<Option<Rc<Session>>>, lost: &Rc<Session>) {
+    let is_lost = reader
+        .borrow()
+        .as_ref()
+        .is_some_and(|session| Rc::ptr_eq(session, lost));
+    if is_lost {
+        reader.replace(None);
+    }
+}

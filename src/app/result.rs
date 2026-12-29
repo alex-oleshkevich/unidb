@@ -107,7 +107,7 @@ pub fn grouped(number: usize) -> String {
     text
 }
 
-fn duration(millis: u128) -> String {
+pub fn duration(millis: u128) -> String {
     if millis < 1_000 {
         format!("{millis} ms")
     } else {

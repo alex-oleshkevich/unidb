@@ -33,6 +33,8 @@ use super::frame_stats::FrameStats;
 use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popover};
 use super::query_tab::{QueryTab, Source, file_title, open};
 use super::suggest::SharedCatalog;
+use super::tab::OpenTab;
+use super::table_tab::TableTab;
 use super::tree::{self, Node, TreeRows, connection_row, group_row, schema_row};
 use super::window_controls::window_controls;
 use super::{
@@ -40,7 +42,7 @@ use super::{
     OpenFolder, OpenRow, Opened, Quit, RunAll, RunStatement, Runtime, SaveQuery, StopStatement,
     ToggleTheme, ToggleTree, connection_at, windows,
 };
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, Table};
 use crate::completion::quoted;
 use crate::db::{Access, DbError, Password, Session, Target};
 use crate::local::{Approval, KnownProject, Local, State};
@@ -55,14 +57,13 @@ const QUERIES_MAX_HEIGHT: f32 = 220.;
 type Act = fn(&mut Shell, Node, &mut Window, &mut Context<Shell>);
 type ActOnConnection = fn(&mut Shell, usize, &mut Window, &mut Context<Shell>);
 
+// The tree and the table tabs of a connection read through one session
+pub type SharedReader = Rc<RefCell<Option<Rc<Session>>>>;
+
 pub enum Schema {
     Closed,
     Loading,
-    // The session stays open for the tree's next refresh
-    Loaded {
-        catalog: Rc<Catalog>,
-        _session: Session,
-    },
+    Loaded { catalog: Rc<Catalog> },
     // The project file points somewhere the user has not agreed to
     Changed,
     Failed(DbError),
@@ -75,6 +76,7 @@ pub struct Entry {
     pub access: Access,
     pub schema: Schema,
     pub shared: SharedCatalog,
+    pub reader: SharedReader,
     approval: Option<Approval>,
 }
 
@@ -91,6 +93,7 @@ impl Entry {
             access,
             schema: Schema::Closed,
             shared: Rc::new(RefCell::new(None)),
+            reader: SharedReader::default(),
             approval,
         }
     }
@@ -153,7 +156,7 @@ pub struct Shell {
     query_rows: Rc<TreeRows>,
     query_tree: Entity<TreeState>,
     filter: Option<Entity<InputState>>,
-    tabs: Vec<Entity<QueryTab>>,
+    tabs: Vec<OpenTab>,
     active: usize,
     untitled: usize,
     workbench: Entity<WorkbenchState>,
@@ -306,10 +309,8 @@ impl Shell {
                         this.open.insert(schema_row(index, &catalog.current_schema));
                         this.open
                             .insert(group_row(index, &catalog.current_schema, "Tables"));
-                        Schema::Loaded {
-                            catalog,
-                            _session: session,
-                        }
+                        entry.reader.replace(Some(Rc::new(session)));
+                        Schema::Loaded { catalog }
                     }
                     Err(error) => Schema::Failed(error),
                 };
@@ -428,11 +429,9 @@ impl Shell {
     fn sync_tabs(&mut self, index: usize, cx: &mut Context<Self>) {
         let entry = &self.entries[index];
         for tab in &self.tabs {
-            tab.update(cx, |tab, cx| {
-                if tab.connection.connection_id == entry.connection.connection_id {
-                    tab.connect_to(entry, cx);
-                }
-            });
+            if tab.connection(cx).connection_id == entry.connection.connection_id {
+                tab.connect_to(entry, cx);
+            }
         }
     }
 
@@ -466,7 +465,7 @@ impl Shell {
     pub fn connect_tab(&mut self, tab_id: EntityId, index: usize, cx: &mut Context<Self>) {
         let tab = self.tabs.iter().find(|tab| tab.entity_id() == tab_id);
         if let (Some(tab), Some(entry)) = (tab, self.entries.get(index)) {
-            tab.update(cx, |tab, cx| tab.connect_to(entry, cx));
+            tab.connect_to(entry, cx);
         }
     }
 
@@ -889,26 +888,72 @@ impl Shell {
                 entry: index,
                 table: table_index,
             } => {
-                let entry = &self.entries[index];
-                let Schema::Loaded { catalog, .. } = &entry.schema else {
-                    return;
-                };
-                let table = &catalog.tables[table_index];
-                let engine = entry.connection.target.engine();
-                let sql = format!(
-                    "select * from {}.{};",
-                    quoted(&table.schema, engine),
-                    quoted(&table.name, engine)
-                );
-                let title = table.name.clone();
-                let tab = self.add_tab(index, title, Source::Untitled, &sql, window, cx);
-                tab.update(cx, |tab, cx| tab.run(window, cx));
+                self.open_table(index, table_index, window, cx);
             }
             Node::Query(index) => {
                 let path = self.queries[index].clone();
                 self.open_file(Source::File(path), window, cx);
             }
         }
+    }
+
+    fn table_at(&self, index: usize, table_index: usize) -> Option<&Table> {
+        match &self.entries.get(index)?.schema {
+            Schema::Loaded { catalog } => catalog.tables.get(table_index),
+            _ => None,
+        }
+    }
+
+    fn open_table(
+        &mut self,
+        index: usize,
+        table_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(table) = self.table_at(index, table_index).cloned() else {
+            return;
+        };
+
+        let entry = &self.entries[index];
+        let connection_id = &entry.connection.connection_id;
+        let open = self.tabs.iter().position(|tab| match tab {
+            OpenTab::Table(tab) => tab.read(cx).shows(connection_id, &table),
+            OpenTab::Query(_) => false,
+        });
+        if let Some(open) = open {
+            self.activate(open, window, cx);
+            return;
+        }
+
+        let shell = cx.weak_entity();
+        let tab = cx.new(|cx| TableTab::new(table, entry, shell, window, cx));
+        cx.observe(&tab, |_, _, cx| cx.notify()).detach();
+        self.tabs.push(OpenTab::Table(tab));
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    fn query_table(&mut self, node: Node, window: &mut Window, cx: &mut Context<Self>) {
+        let Node::Table {
+            entry: index,
+            table: table_index,
+        } = node
+        else {
+            return;
+        };
+        let Some(table) = self.table_at(index, table_index) else {
+            return;
+        };
+
+        let engine = self.entries[index].connection.target.engine();
+        let sql = format!(
+            "select * from {}.{};",
+            quoted(&table.schema, engine),
+            quoted(&table.name, engine)
+        );
+        self.untitled += 1;
+        let title = format!("Query {}", self.untitled);
+        self.add_tab(index, title, Source::Untitled, &sql, window, cx);
     }
 
     fn open_scratchpad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -927,9 +972,9 @@ impl Shell {
             return;
         }
 
-        let is_open = |tab: &Entity<QueryTab>| match &tab.read(cx).source {
-            Source::File(other) | Source::Scratchpad(other) => other == path,
-            Source::Untitled => false,
+        let is_open = |tab: &OpenTab| match tab.source(cx) {
+            Some(Source::File(other) | Source::Scratchpad(other)) => other == path,
+            Some(Source::Untitled) | None => false,
         };
         if let Some(index) = self.tabs.iter().position(is_open) {
             self.activate(index, window, cx);
@@ -964,7 +1009,7 @@ impl Shell {
     }
 
     fn save_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active).cloned() else {
+        let Some(tab) = self.tabs.get(self.active).and_then(OpenTab::query).cloned() else {
             return;
         };
         if !tab.update(cx, |tab, cx| tab.save(window, cx)) {
@@ -1033,7 +1078,10 @@ impl Shell {
                     this.mark_query(cx);
                     this.close_overlay(window, cx);
                     if closes {
-                        let place = this.tabs.iter().position(|other| *other == tab);
+                        let place = this
+                            .tabs
+                            .iter()
+                            .position(|other| other.query() == Some(&tab));
                         if let Some(index) = place {
                             this.remove_tab(index, window, cx);
                         }
@@ -1050,17 +1098,15 @@ impl Shell {
 
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         for tab in &self.tabs {
-            tab.update(cx, |tab, cx| {
-                if matches!(tab.source, Source::Scratchpad(_)) {
-                    tab.flush(cx).ok();
-                }
-            });
+            if matches!(tab.source(cx), Some(Source::Scratchpad(_))) {
+                tab.flush(cx).ok();
+            }
         }
         let unsaved: Vec<String> = self
             .tabs
             .iter()
-            .filter(|tab| tab.read(cx).is_dirty())
-            .map(|tab| tab.read(cx).title.to_string())
+            .filter(|tab| tab.is_dirty(cx))
+            .map(|tab| tab.title(cx).to_string())
             .collect();
         if unsaved.is_empty() {
             return true;
@@ -1202,12 +1248,12 @@ impl Shell {
         let tree_open = self.workbench.read(cx).panels().left.open;
         match tab {
             Some(tab) if in_tree || !tree_open => {
-                let moved = !in_tree && tab.update(cx, |tab, cx| tab.focus_result(window, cx));
+                let moved = !in_tree && tab.focus_result(window, cx);
                 if !moved {
-                    tab.update(cx, |tab, cx| tab.focus(window, cx));
+                    tab.focus(window, cx);
                 }
             }
-            Some(tab) if tab.update(cx, |tab, cx| tab.focus_result(window, cx)) => {}
+            Some(tab) if tab.focus_result(window, cx) => {}
             _ if tree_open => self.tree.update(cx, |tree, cx| {
                 if tree.selected_entry().is_none() {
                     tree.set_selected_index(Some(0), cx);
@@ -1222,7 +1268,7 @@ impl Shell {
         self.tabs
             .get(self.active)
             .and_then(|tab| {
-                let connection_id = &tab.read(cx).connection.connection_id;
+                let connection_id = &tab.connection(cx).connection_id;
                 self.entries
                     .iter()
                     .position(|entry| entry.connection.connection_id == *connection_id)
@@ -1253,21 +1299,19 @@ impl Shell {
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<QueryTab> {
+    ) {
         let entry = &self.entries[index];
         let shell = cx.weak_entity();
         let tab = cx.new(|cx| QueryTab::new(title, source, text, entry, shell, window, cx));
         cx.observe(&tab, |_, _, cx| cx.notify()).detach();
-        self.tabs.push(tab.clone());
+        self.tabs.push(OpenTab::Query(tab));
         self.activate(self.tabs.len() - 1, window, cx);
-
-        tab
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = index;
         if let Some(tab) = self.tabs.get(index) {
-            tab.update(cx, |tab, cx| tab.focus(window, cx));
+            tab.focus(window, cx);
         }
         self.mark_query(cx);
         cx.notify();
@@ -1277,21 +1321,42 @@ impl Shell {
         let row = self
             .tabs
             .get(self.active)
-            .and_then(|tab| match &tab.read(cx).source {
+            .and_then(|tab| match tab.source(cx)? {
                 Source::Scratchpad(_) => Some(0),
                 Source::File(path) => Some(1 + self.queries.iter().position(|it| it == path)?),
                 Source::Untitled => None,
             });
         self.query_tree
             .update(cx, |tree, cx| tree.set_selected_index(row, cx));
+        self.mark_table(cx);
+    }
+
+    fn mark_table(&mut self, cx: &mut Context<Self>) {
+        let Some(OpenTab::Table(tab)) = self.tabs.get(self.active) else {
+            return;
+        };
+
+        let tab = tab.read(cx);
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.connection.connection_id == tab.connection.connection_id);
+        let Some(row_id) = index.map(|index| tree::table_row(index, &tab.table)) else {
+            return;
+        };
+        self.tree.update(cx, |tree, cx| {
+            if let Some(row) = tree.index_of(&row_id) {
+                tree.set_selected_index(Some(row), cx);
+            }
+        });
     }
 
     fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(index).cloned() else {
             return;
         };
-        if !tab.read(cx).is_dirty() {
-            let flushed = tab.update(cx, |tab, cx| tab.flush(cx));
+        if !tab.is_dirty(cx) {
+            let flushed = tab.flush(cx);
             match flushed {
                 Ok(()) => self.remove_tab(index, window, cx),
                 Err(error) => self.show(format!("{error:#}"), cx),
@@ -1301,7 +1366,7 @@ impl Shell {
 
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("Save {}?", tab.read(cx).title),
+            &format!("Save {}?", tab.title(cx)),
             None,
             &[
                 PromptButton::ok("Save"),
@@ -1317,10 +1382,12 @@ impl Shell {
                     return;
                 };
                 match answer {
-                    Ok(0) if matches!(tab.read(cx).source, Source::Untitled) => {
-                        this.name_query(tab, true, window, cx);
+                    Ok(0) if matches!(tab.source(cx), Some(Source::Untitled)) => {
+                        if let Some(tab) = tab.query().cloned() {
+                            this.name_query(tab, true, window, cx);
+                        }
                     }
-                    Ok(0) => match tab.update(cx, |tab, cx| tab.flush(cx)) {
+                    Ok(0) => match tab.flush(cx) {
                         Ok(()) => this.remove_tab(index, window, cx),
                         Err(error) => this.show(format!("{error:#}"), cx),
                     },
@@ -1379,9 +1446,7 @@ impl Shell {
         };
         let mut place = 0;
         self.tabs.retain(|tab| {
-            let stays = range.contains(&place)
-                || tab.read(cx).is_dirty()
-                || tab.update(cx, |tab, cx| tab.flush(cx)).is_err();
+            let stays = range.contains(&place) || tab.is_dirty(cx) || tab.flush(cx).is_err();
             place += 1;
             stays
         });
@@ -1590,6 +1655,7 @@ impl Shell {
                     ),
                 Node::Table { .. } => menu
                     .item(item("Open rows", Self::pick))
+                    .item(item("Open as query", Self::query_table))
                     .separator()
                     .item(copy("Copy name")),
                 Node::Query(_) => menu
@@ -1676,7 +1742,7 @@ impl Shell {
 
     fn status(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tree_open = self.workbench.read(cx).panels().left.open;
-        let active = self.tabs.get(self.active).map(|tab| tab.read(cx));
+        let active = self.tabs.get(self.active);
 
         status_bar(cx)
             .child(
@@ -1688,19 +1754,20 @@ impl Shell {
                     })),
             )
             .children(active.map(|tab| {
-                let is_production = tab.connection.kind == ConnectionKind::Production;
+                let connection = tab.connection(cx);
+                let is_production = connection.kind == ConnectionKind::Production;
                 h_flex()
                     .px(px(6.))
                     .gap(px(6.))
                     .when(is_production, |row| {
                         row.child(tree::production_dot(palette))
                     })
-                    .child(tree::engine_badge(tab.connection.target.engine(), cx))
-                    .child(tab.connection.name.clone())
+                    .child(tree::engine_badge(connection.target.engine(), cx))
+                    .child(connection.name.clone())
             }))
             .children(
                 active
-                    .filter(|tab| tab.access == Access::ReadOnly)
+                    .filter(|tab| tab.access(cx) == Access::ReadOnly)
                     .map(|_| {
                         h_flex()
                             .px(px(6.))
@@ -1710,7 +1777,12 @@ impl Shell {
                     }),
             )
             .child(div().flex_1())
-            .children(active.map(|tab| div().px(px(6.)).child(tab.position())))
+            .children(
+                active
+                    .into_iter()
+                    .flat_map(|tab| tab.status(cx))
+                    .map(|text| div().px(px(6.)).child(text)),
+            )
     }
 
     fn tab_strip(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1721,14 +1793,11 @@ impl Shell {
             .map(|(index, tab)| {
                 let dragged = DraggedTab {
                     tab_id: tab.entity_id(),
-                    title: tab.read(cx).title.clone(),
+                    title: tab.title(cx),
                 };
-                let is_production = tab.read(cx).connection.kind == ConnectionKind::Production;
-                let is_dirty = tab.read(cx).is_dirty();
-                let icon = match tab.read(cx).source {
-                    Source::Scratchpad(_) => Lucide::Pencil,
-                    Source::File(_) | Source::Untitled => Lucide::FileCode,
-                };
+                let is_production = tab.connection(cx).kind == ConnectionKind::Production;
+                let is_dirty = tab.is_dirty(cx);
+                let icon = tab.icon(cx);
 
                 let is_active = index == self.active;
                 let group: SharedString = format!("tab-{index}").into();
@@ -1914,7 +1983,7 @@ impl Render for Shell {
                 Some(tab) => div()
                     .flex_1()
                     .min_h_0()
-                    .child(tab.clone())
+                    .child(tab.view())
                     .into_any_element(),
                 None if self.entries.is_empty() => self.start_screen(cx).into_any_element(),
                 None => empty_state("No open queries", cx).into_any_element(),
@@ -1966,7 +2035,7 @@ impl Render for Shell {
             )
             .on_action(cx.listener(|this, _: &StopStatement, _, cx| {
                 if let Some(tab) = this.tabs.get(this.active) {
-                    tab.update(cx, |tab, cx| tab.stop(cx));
+                    tab.stop(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NextPane, window, cx| this.next_pane(window, cx)))

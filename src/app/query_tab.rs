@@ -19,15 +19,16 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, AppContext as _, ClipboardItem, Context, DismissEvent, Entity, FocusHandle,
-    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Point, PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, WeakEntity, Window, anchored, deferred, div, px, relative,
+    Anchor, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, PromptButton, PromptLevel,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window,
+    div, px, relative,
 };
 use rever_ui::{Palette, icon_button, menu_entry, picker};
 
+use super::cell_menu::{CellMenu, copies, copy_items, copy_selected, focus_rows};
 use super::controls::{menu_item, normal, segments, small, text_input};
-use super::grid::{Grid, HEADER_HEIGHT, ROW_HEIGHT, whole};
+use super::grid::{Grid, HEADER_HEIGHT, ROW_HEIGHT};
 use super::result::{ResultPane, RunState, Statement};
 use super::shell::{Entry, Shell};
 use super::suggest::{SharedCatalog, SqlCompletion};
@@ -46,18 +47,12 @@ const EDITOR_HEIGHT: f32 = 230.;
 const EDITOR_MIN: f32 = 60.;
 const RESULT_MIN: f32 = 100.;
 const AUTOSAVE: Duration = Duration::from_millis(400);
-const CLOCK: Duration = Duration::from_millis(100);
+pub const CLOCK: Duration = Duration::from_millis(100);
 
 pub enum Source {
     Untitled,
     File(PathBuf),
     Scratchpad(PathBuf),
-}
-
-struct CellMenu {
-    menu: Entity<PopupMenu>,
-    position: Point<Pixels>,
-    _closed: Subscription,
 }
 
 pub struct QueryTab {
@@ -391,23 +386,8 @@ impl QueryTab {
                 ..
             }
         );
-        let focus = pane.grid.focus_handle(cx);
-        if has_failed
-            || pane.grid.read(cx).delegate().len() == 0
-            || focus.contains_focused(window, cx)
-        {
-            return false;
-        }
 
-        pane.grid.update(cx, |grid, cx| {
-            if grid.selected_cell().is_none() {
-                // The first column numbers the rows
-                grid.set_selected_cell(0, 1, cx);
-            }
-        });
-        focus.focus(window, cx);
-
-        true
+        !has_failed && focus_rows(&pane.grid, window, cx)
     }
 
     pub fn position(&self) -> String {
@@ -442,7 +422,6 @@ impl QueryTab {
         }
     }
 
-    // A table that selects cells keeps the right click to itself, so no menu around it opens
     fn open_menu(
         &mut self,
         row: usize,
@@ -455,58 +434,16 @@ impl QueryTab {
         };
         let table = pane.grid.clone();
         table.update(cx, |grid, cx| grid.set_selected_cell(row, column, cx));
-        let grid = table.read(cx).delegate();
-        let copies = [
-            ("Copy", grid.cell(row, column).and_then(whole)),
-            ("Copy row as JSON", grid.row_json(row)),
-            (
-                "Copy column name",
-                grid.column_name(column).map(str::to_string),
-            ),
-        ];
-
-        let menu = PopupMenu::build(window, cx, |menu, _, _| {
-            copies.into_iter().fold(menu, |menu, (label, text)| {
-                let is_disabled = text.is_none();
-                let text = text.unwrap_or_default();
-                menu.item(
-                    menu_item(label)
-                        .disabled(is_disabled)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                        }),
-                )
-            })
-        });
-        let closed = cx.subscribe_in(
-            &menu,
-            window,
-            move |this, _, _: &DismissEvent, window, cx| {
-                this.menu = None;
-                table.focus_handle(cx).focus(window, cx);
-                cx.notify();
-            },
-        );
-        menu.focus_handle(cx).focus(window, cx);
-        self.menu = Some(CellMenu {
-            menu,
-            position: window.mouse_position(),
-            _closed: closed,
-        });
-        cx.notify();
+        let copies = copies(table.read(cx).delegate(), row, column);
+        let menu = PopupMenu::build(window, cx, |menu, _, _| copy_items(menu, copies));
+        self.menu = Some(CellMenu::open(table, menu, window, cx, |this, _| {
+            this.menu = None;
+        }));
     }
 
     fn copy_cell(&mut self, cx: &mut Context<Self>) {
-        let Some(pane) = self.results.get(self.shown) else {
-            return;
-        };
-        let grid = pane.grid.read(cx);
-        let text = grid
-            .selected_cell()
-            .and_then(|(row, column)| grid.delegate().cell(row, column))
-            .and_then(whole);
-        if let Some(text) = text {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some(pane) = self.results.get(self.shown) {
+            copy_selected(&pane.grid, cx);
         }
     }
 
@@ -1189,15 +1126,7 @@ impl Render for QueryTab {
                         ),
                 ),
             )
-            .children(self.menu.as_ref().map(|open| {
-                deferred(
-                    anchored()
-                        .position(open.position)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(open.menu.clone()),
-                )
-                .with_priority(1)
-            }))
+            .children(self.menu.as_ref().map(CellMenu::layer))
     }
 }
 
