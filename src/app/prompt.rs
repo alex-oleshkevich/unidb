@@ -1,6 +1,6 @@
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement as _, PromptButton, PromptHandle, PromptLevel, PromptResponse,
@@ -97,6 +97,8 @@ impl Render for ThemedPrompt {
             .flex()
             .items_center()
             .justify_center()
+            // A prompt is drawn beside the view that sets the font
+            .font_family(cx.theme().font_family.clone())
             .child(card)
     }
 }
