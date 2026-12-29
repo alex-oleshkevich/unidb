@@ -51,8 +51,17 @@ dependencies:
       ref: 2be6433b39e009cd2b6fd3be1895f6b1faa5af9a
       path: plugins/sharp-edges/skills/sharp-edges
     - git: alex-oleshkevich/skills
-      ref: 255de540f0ab6a59a15b8894f490aad1ea6335a7
-      path: plan-precision
+      ref: c39c467babfd8a6555f38a8d538396c759506dd5
+      path: planning
+    - git: alex-oleshkevich/skills
+      ref: c39c467babfd8a6555f38a8d538396c759506dd5
+      path: spec-precision
+    - git: alex-oleshkevich/skills
+      ref: c39c467babfd8a6555f38a8d538396c759506dd5
+      path: adversarial-review
+    - git: alex-oleshkevich/skills
+      ref: c39c467babfd8a6555f38a8d538396c759506dd5
+      path: epic-orchestrator
     - git: alex-oleshkevich/skills
       ref: c39c467babfd8a6555f38a8d538396c759506dd5
       path: guided-code-steps
