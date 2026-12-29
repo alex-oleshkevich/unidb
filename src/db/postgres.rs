@@ -167,7 +167,7 @@ fn db_error(error: &Error, sql: &str) -> DbError {
         if source.is_some_and(|source| source.to_string() == "password missing") {
             return DbError {
                 code: Some("28P01".to_string()),
-                ..DbError::lost("the server asks for a password")
+                ..DbError::lost("password needed")
             };
         }
 

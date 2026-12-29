@@ -269,6 +269,12 @@ impl ConnectionForm {
         cx.notify();
     }
 
+    pub fn focus_password(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inputs
+            .password
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
     fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(connection) = self.checked(cx) {
             let password = self.password(cx);

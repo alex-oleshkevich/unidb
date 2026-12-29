@@ -877,6 +877,9 @@ impl Shell {
             Node::Note(index) => match &self.entries[index].schema {
                 Schema::Failed(error) if error.is_login_refused() && self.home.is_some() => {
                     self.open_form(Some(index), window, cx);
+                    if let Some((Overlay::Form(form), _)) = &self.overlay {
+                        form.update(cx, |form, cx| form.focus_password(window, cx));
+                    }
                 }
                 Schema::Failed(_) | Schema::Changed => self.refresh(index, window, cx),
                 Schema::Closed | Schema::Loading | Schema::Loaded { .. } => {}
