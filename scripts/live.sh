@@ -34,6 +34,8 @@ start) # [WIDTH HEIGHT]
                 "seat * hide_cursor 0" "xwayland disable" > /run/user/live/config
             exec sway -c /run/user/live/config 2>sway.log' >/dev/null
     for _ in $(seq 50); do docker exec "$name" swaymsg -t get_outputs >/dev/null 2>&1 && break; sleep .2; done
+    # dbus refuses to start for a user without a passwd entry
+    docker exec -u 0 "$name" sh -c "echo 'live:x:$(id -u):$(id -g)::/unidb/var/live/home:/bin/sh' >>/etc/passwd"
     docker exec -d "$name" python3 /unidb/scripts/live-pointer.py; sleep .5
     ;;
 run) # ENV=VALUE... BINARY ARGS...
