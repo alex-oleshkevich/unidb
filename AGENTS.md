@@ -63,7 +63,7 @@ slot, never work around it. Long commands run under `timeout`; wait on a saved P
 
 ## Hard rules
 
-- **Commit and push only when the user asks.**
+- **Commit only when the user asks. Always push after a deploy.**
 - **Read-only holds against a user's typo and against the assistant.** Follow the table in
   `docs/plan.md`; a change there needs a test that tries to write past it on a live server.
 - **A query runs once.** Nothing re-runs a user's SQL on its own.
