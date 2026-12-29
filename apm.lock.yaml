@@ -1946,7 +1946,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:2eb088d4b28cd1832d4b0918a4a2b20f0c1ccd08c9ad63d89544578f801acb53
+  content_hash: sha256:47f55f4d10a25729e351da87aed44bb38b740090c302032f93dec955f81da525
 - kind: project-relative
   target: claude
   value: .claude/skills/work-loop
@@ -3215,7 +3215,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:2eb088d4b28cd1832d4b0918a4a2b20f0c1ccd08c9ad63d89544578f801acb53
+  content_hash: sha256:47f55f4d10a25729e351da87aed44bb38b740090c302032f93dec955f81da525
 - kind: project-relative
   target: codex
   value: .agents/skills/work-loop
@@ -3320,7 +3320,7 @@ local_deployed_file_hashes:
   .agents/skills/testing/SKILL.md: sha256:15495aa2542d2824fa1507f64653045ba2a0383326fd08511e638670c28f2ad7
   .agents/skills/ui-rules/SKILL.md: sha256:f2c4536f3e418f8d22fa132f044d7dd0db22d122f2414737d23371516fb2f832
   .agents/skills/window-management/SKILL.md: sha256:000e18abe1c7cd49a7b21266e7989ee636d38826d2024a348c6cef490a5f5d22
-  .agents/skills/work-in-team/SKILL.md: sha256:2eb088d4b28cd1832d4b0918a4a2b20f0c1ccd08c9ad63d89544578f801acb53
+  .agents/skills/work-in-team/SKILL.md: sha256:47f55f4d10a25729e351da87aed44bb38b740090c302032f93dec955f81da525
   .agents/skills/work-loop/SKILL.md: sha256:488aa03ef14370383ddd72255fabdc826f210a0aef30540046065785ec893e4a
   .claude/skills/code-style/SKILL.md: sha256:5c4d836480b792f4e90df7a0ee124bd4af295324a1422e1397e2a519d168a666
   .claude/skills/live-run/SKILL.md: sha256:7a9bb83a791cc0d86e3d63532df15f9b8a2dcc8e247e815afc77442459ee58a0
@@ -3330,5 +3330,5 @@ local_deployed_file_hashes:
   .claude/skills/testing/SKILL.md: sha256:15495aa2542d2824fa1507f64653045ba2a0383326fd08511e638670c28f2ad7
   .claude/skills/ui-rules/SKILL.md: sha256:f2c4536f3e418f8d22fa132f044d7dd0db22d122f2414737d23371516fb2f832
   .claude/skills/window-management/SKILL.md: sha256:000e18abe1c7cd49a7b21266e7989ee636d38826d2024a348c6cef490a5f5d22
-  .claude/skills/work-in-team/SKILL.md: sha256:2eb088d4b28cd1832d4b0918a4a2b20f0c1ccd08c9ad63d89544578f801acb53
+  .claude/skills/work-in-team/SKILL.md: sha256:47f55f4d10a25729e351da87aed44bb38b740090c302032f93dec955f81da525
   .claude/skills/work-loop/SKILL.md: sha256:488aa03ef14370383ddd72255fabdc826f210a0aef30540046065785ec893e4a
