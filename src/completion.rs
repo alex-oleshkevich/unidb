@@ -1,4 +1,9 @@
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::ops::Range;
+
+use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::catalog::{Catalog, ObjectKind, Table};
 use crate::db::Engine;
@@ -722,22 +727,61 @@ fn is_open_string(literal: &str) -> bool {
     is_string && (literal.len() < 2 || !literal.ends_with(['\'', '"', '$']))
 }
 
-fn rank(items: &mut Vec<Item>, typed: &str) {
-    let typed = typed.to_lowercase();
-    let place = |item: &Item| {
-        let label = item.label.to_lowercase();
-        if label.starts_with(&typed) {
-            Some(0)
-        } else if label.contains(&typed) {
-            Some(1)
-        } else {
-            None
-        }
-    };
+// None for a name that does not match; an empty query matches every name
+pub fn fuzzy(typed: &str) -> impl FnMut(&str) -> Option<u32> {
+    let (pattern, mut matcher) = matcher(typed);
+    let mut buffer = Vec::new();
 
-    items.retain(|item| place(item).is_some());
-    items.sort_by_key(|item| place(item));
-    let mut seen = std::collections::HashSet::new();
-    items.retain(|item| seen.insert((item.insert.clone(), item.detail.clone())));
-    items.truncate(MAX_ITEMS);
+    move |name| pattern.score(Utf32Str::new(name, &mut buffer), &mut matcher)
+}
+
+// Byte ranges of the letters that matched
+pub fn matched(typed: &str, name: &str) -> Vec<Range<usize>> {
+    let (pattern, mut matcher) = matcher(typed);
+    let mut places = Vec::new();
+    pattern.indices(
+        Utf32Str::new(name, &mut Vec::new()),
+        &mut matcher,
+        &mut places,
+    );
+    places.sort_unstable();
+    places.dedup();
+
+    let letters: Vec<(usize, char)> = name.char_indices().collect();
+    places
+        .into_iter()
+        .filter_map(|place| letters.get(place as usize))
+        .map(|(start, letter)| *start..start + letter.len_utf8())
+        .collect()
+}
+
+fn matcher(typed: &str) -> (Pattern, Matcher) {
+    let mut config = Config::DEFAULT;
+    config.prefer_prefix = true;
+    let pattern = Pattern::new(
+        typed,
+        CaseMatching::Ignore,
+        Normalization::Smart,
+        AtomKind::Fuzzy,
+    );
+
+    (pattern, Matcher::new(config))
+}
+
+fn rank(items: &mut Vec<Item>, typed: &str) {
+    let mut score = fuzzy(typed);
+    let mut scored: Vec<(u32, Item)> = items
+        .drain(..)
+        .filter_map(|item| score(&item.label).map(|score| (score, item)))
+        .collect();
+    scored.sort_by_key(|(score, _)| Reverse(*score));
+
+    let mut seen = HashSet::new();
+    items.extend(
+        scored
+            .into_iter()
+            .map(|(_, item)| item)
+            .filter(|item| seen.insert((item.insert.clone(), item.detail.clone())))
+            .take(MAX_ITEMS),
+    );
 }

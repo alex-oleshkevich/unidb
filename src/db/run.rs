@@ -1,10 +1,11 @@
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
 use super::{DbError, MAX_CELL_BYTES};
 
-const HOLD: Duration = Duration::from_secs(30);
+pub(super) const HOLD: Duration = Duration::from_secs(30);
 const BATCH_ROWS: usize = 200;
 const BATCH_AGE: Duration = Duration::from_millis(50);
 const BATCHES_IN_FLIGHT: usize = 8;
@@ -64,8 +65,29 @@ pub enum Event {
 pub struct Run {
     events: mpsc::Receiver<Event>,
     more: mpsc::Sender<()>,
-    cancel: watch::Sender<bool>,
+    cancel: Arc<watch::Sender<bool>>,
     finished: bool,
+}
+
+// Weak, so that dropping the run still stops the query
+#[derive(Clone)]
+pub struct Control {
+    more: mpsc::WeakSender<()>,
+    cancel: Weak<watch::Sender<bool>>,
+}
+
+impl Control {
+    pub fn more(&self) {
+        if let Some(more) = self.more.upgrade() {
+            let _ = more.try_send(());
+        }
+    }
+
+    pub fn cancel(&self) {
+        if let Some(cancel) = self.cancel.upgrade() {
+            cancel.send_replace(true);
+        }
+    }
 }
 
 impl Run {
@@ -82,12 +104,19 @@ impl Run {
         Some(event)
     }
 
+    pub fn control(&self) -> Control {
+        Control {
+            more: self.more.downgrade(),
+            cancel: Arc::downgrade(&self.cancel),
+        }
+    }
+
     pub fn more(&self) {
-        let _ = self.more.try_send(());
+        self.control().more();
     }
 
     pub fn cancel(&self) {
-        self.cancel.send_replace(true);
+        self.control().cancel();
     }
 }
 
@@ -96,13 +125,14 @@ pub(super) struct Sink {
     more: mpsc::Receiver<()>,
     cancelled: watch::Receiver<bool>,
     limit: usize,
+    hold: Duration,
     sent: usize,
     batch: Vec<Row>,
     flushed: Instant,
     stopped: bool,
 }
 
-pub(super) fn channel(limit: usize) -> (Run, Sink, watch::Receiver<bool>) {
+pub(super) fn channel(limit: usize, hold: Duration) -> (Run, Sink, watch::Receiver<bool>) {
     let (events, receive_events) = mpsc::channel(BATCHES_IN_FLIGHT);
     let (more, wait_more) = mpsc::channel(1);
     let (cancel, cancelled) = watch::channel(false);
@@ -110,7 +140,7 @@ pub(super) fn channel(limit: usize) -> (Run, Sink, watch::Receiver<bool>) {
     let run = Run {
         events: receive_events,
         more,
-        cancel,
+        cancel: Arc::new(cancel),
         finished: false,
     };
     let sink = Sink {
@@ -118,6 +148,7 @@ pub(super) fn channel(limit: usize) -> (Run, Sink, watch::Receiver<bool>) {
         more: wait_more,
         cancelled: cancelled.clone(),
         limit: limit.max(1),
+        hold,
         sent: 0,
         batch: Vec::new(),
         flushed: Instant::now(),
@@ -151,7 +182,7 @@ impl Sink {
             let wanted = tokio::select! {
                 more = self.more.recv() => more.is_some(),
                 _ = self.cancelled.wait_for(|cancelled| *cancelled) => false,
-                _ = tokio::time::sleep(HOLD) => false,
+                _ = tokio::time::sleep(self.hold) => false,
             };
             if !wanted {
                 self.stopped = true;

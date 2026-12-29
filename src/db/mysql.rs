@@ -1,6 +1,7 @@
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable as _;
 use mysql_async::{Conn, Error, Opts, OptsBuilder, SslOpts, Value};
+use secrecy::ExposeSecret as _;
 
 use super::run::{Cell, Column, Sink};
 use super::{Access, DbError, Password, Server, Tls, only_reads};
@@ -33,6 +34,7 @@ impl MySql {
         server: &Server,
         password: Option<&Password>,
         access: Access,
+        schema: Option<&str>,
     ) -> Result<Self, DbError> {
         let ssl = match &server.tls {
             Tls::Off => None,
@@ -52,8 +54,8 @@ impl MySql {
             .ip_or_hostname(&server.host)
             .tcp_port(server.port)
             .user(Some(&server.user))
-            .pass(password.map(Password::expose))
-            .db_name(server.database.as_deref())
+            .pass(password.map(|password| password.expose_secret()))
+            .db_name(schema.or(server.database.as_deref()))
             .prefer_socket(false)
             .ssl_opts(ssl);
 

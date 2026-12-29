@@ -3,6 +3,7 @@ use std::thread;
 use std::time::Duration;
 
 use keyring::{Entry, Error};
+use secrecy::ExposeSecret as _;
 
 use crate::db::Password;
 
@@ -30,7 +31,7 @@ pub struct SystemKeyring;
 impl Keyring for SystemKeyring {
     fn get(&self, account: &str) -> Result<Option<Password>, SecretError> {
         bounded(account, |entry| match entry.get_password() {
-            Ok(password) => Ok(Some(Password::new(password))),
+            Ok(password) => Ok(Some(Password::from(password))),
             Err(Error::NoEntry) => Ok(None),
             Err(error) => Err(secret_error(error)),
         })
@@ -39,7 +40,9 @@ impl Keyring for SystemKeyring {
     fn set(&self, account: &str, password: &Password) -> Result<(), SecretError> {
         let password = password.clone();
         bounded(account, move |entry| {
-            entry.set_password(password.expose()).map_err(secret_error)
+            entry
+                .set_password(password.expose_secret())
+                .map_err(secret_error)
         })
     }
 

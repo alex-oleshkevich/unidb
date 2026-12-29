@@ -176,3 +176,25 @@ fn survives_any_caret() {
         }
     }
 }
+
+// A name is found by its letters in order, and a name that starts with them comes first.
+// GIVEN the table orders with the columns id, customer_id and total
+// WHEN "cuid" and "t" are typed behind its alias
+// THEN the first offers customer_id and the second offers total first
+#[test]
+fn finds_a_name_by_its_letters() {
+    assert_eq!(offered("select o.cuid| from orders o"), ["customer_id"]);
+    assert_eq!(offered("select o.t| from orders o")[0], "total");
+}
+
+// GIVEN a query that skips letters and a name with a letter of two bytes
+// WHEN the matched letters are marked
+// THEN every range holds one letter of the query
+#[test]
+fn marks_the_letters_that_matched() {
+    let name = "é_order_items";
+    let marks = unidb::completion::matched("oit", name);
+
+    let letters: Vec<&str> = marks.into_iter().map(|mark| &name[mark]).collect();
+    assert_eq!(letters, ["o", "i", "t"]);
+}

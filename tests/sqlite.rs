@@ -179,3 +179,23 @@ async fn does_not_create_a_missing_file() {
     assert!(opened.is_err());
     assert!(!path.exists());
 }
+
+// Closing a tab stops its query, even while something still holds the stop button's handle.
+// GIVEN a running count over an endless query and a control for it
+// WHEN the run is dropped and the control stays
+// THEN the connection runs the next query within five seconds
+#[tokio::test(flavor = "multi_thread")]
+async fn stops_a_query_nobody_reads() {
+    let (_dir, session) = shop(Access::ReadOnly).await;
+    let sql = ENDLESS.replace("select i from n", "select count(*) from n");
+    let run = session.run(sql, 10);
+    let control = run.control();
+
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    drop(run);
+
+    let next = all(&session, "select 1");
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), next).await;
+    assert!(next.unwrap().is_complete());
+    control.cancel();
+}

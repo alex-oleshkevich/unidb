@@ -1,8 +1,9 @@
-use std::fmt;
+use std::borrow::Cow;
 use std::path::PathBuf;
 
+use percent_encoding::percent_decode_str;
+use secrecy::SecretString;
 use url::Url;
-use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -17,24 +18,7 @@ pub enum Engine {
     Sqlite,
 }
 
-#[derive(Clone)]
-pub struct Password(Zeroizing<String>);
-
-impl Password {
-    pub fn new(value: String) -> Self {
-        Self(Zeroizing::new(value))
-    }
-
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Password {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Password(…)")
-    }
-}
+pub type Password = SecretString;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tls {
@@ -101,7 +85,7 @@ impl Target {
         }
         let database = Some(decode(url.path().trim_start_matches('/'))?)
             .filter(|database| !database.is_empty());
-        let password = url.password().map(decode).transpose()?.map(Password::new);
+        let password = url.password().map(decode).transpose()?.map(Password::from);
         let tls = tls_mode(&url, &host)?;
 
         let server = Server {
@@ -166,17 +150,8 @@ fn is_loopback(host: &str) -> bool {
 }
 
 fn decode(text: &str) -> Result<String, TargetError> {
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let escaped = (bytes[index] == b'%')
-            .then(|| text.get(index + 1..index + 3))
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        decoded.push(escaped.unwrap_or(bytes[index]));
-        index += if escaped.is_some() { 3 } else { 1 };
-    }
-
-    String::from_utf8(decoded).map_err(|_| TargetError::Invalid("it is not UTF-8".to_string()))
+    percent_decode_str(text)
+        .decode_utf8()
+        .map(Cow::into_owned)
+        .map_err(|_| TargetError::Invalid("it is not UTF-8".to_string()))
 }

@@ -148,3 +148,17 @@ fn a_changed_target_does_not_find_the_password() {
     };
     assert_eq!(renamed.keyring_account(), account);
 }
+
+#[test]
+fn saves_a_new_query_and_keeps_the_one_that_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = Project::open(dir.path()).unwrap();
+
+    let path = project.new_query("late", "select 1").unwrap();
+    assert_eq!(project.queries().unwrap(), std::slice::from_ref(&path));
+    assert!(project.new_query("late.sql", "select 2").is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "select 1");
+    for name in ["", " ", "../late", ".sql", ".hidden"] {
+        assert!(project.new_query(name, "").is_err(), "{name:?}");
+    }
+}

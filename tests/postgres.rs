@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::{all, finish, open, server, to_limit};
-use unidb::db::{Access, End};
+use unidb::db::{Access, End, Session, Target};
 
 const ADDRESS: &str = "UNIDB_TEST_POSTGRES";
 
@@ -196,4 +196,50 @@ fn resident_kb() -> usize {
         .find_map(|line| line.strip_prefix("VmRSS:"))
         .and_then(|value| value.trim().trim_end_matches(" kB").parse().ok())
         .unwrap()
+}
+
+// Bare names belong to the schema the tab chose.
+// GIVEN two schemas with a table of the same name, one schema with a space and a quote in its name
+// WHEN a session opens in that schema
+// THEN the bare name finds its table, on a read-only connection too
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn opens_in_a_schema() {
+    let writer = open(&server(ADDRESS), Access::Write).await;
+    for sql in [
+        "drop schema if exists \"my \"\"own\\\" cascade",
+        "create schema \"my \"\"own\\\"",
+        "create table \"my \"\"own\\\".placed as select 7 as n",
+    ] {
+        assert!(all(&writer, sql).await.is_complete(), "{sql}");
+    }
+
+    let (target, password) = Target::parse(&server(ADDRESS)).unwrap();
+    let schema = Some("my \"own\\".to_string());
+    let reader = Session::open_in(target, password, Access::ReadOnly, schema)
+        .await
+        .unwrap();
+    assert_eq!(all(&reader, "select n from placed").await.texts(), [["7"]]);
+}
+
+// A write that returns more rows than are shown is not rolled back.
+// GIVEN an empty table
+// WHEN an insert returns 5000 rows and the result closes at 10
+// THEN all 5000 rows are stored
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_closed_result_keeps_the_write() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    for sql in ["drop table if exists kept", "create table kept (n int)"] {
+        assert!(all(&session, sql).await.is_complete(), "{sql}");
+    }
+
+    let sql = "insert into kept select generate_series(1, 5000) returning n";
+    let seen = finish(&mut session.run_closed(sql, 10)).await;
+
+    assert_eq!((seen.rows.len(), seen.end), (10, Some(End::Stopped)));
+    assert_eq!(
+        all(&session, "select count(*) from kept").await.texts(),
+        [["5000"]]
+    );
 }

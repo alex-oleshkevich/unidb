@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use secrecy::ExposeSecret as _;
 use unidb::db::{Server, Target, TargetError, Tls};
 
 // A pasted address fills in the whole connection, with the escaped password decoded.
@@ -22,7 +23,7 @@ fn reads_a_server_address() {
             tls: Tls::Verified { ca: None },
         })
     );
-    assert_eq!(password.unwrap().expose(), "p@ss");
+    assert_eq!(password.unwrap().expose_secret(), "p@ss");
 }
 
 // A remote server is checked unless the address says otherwise; a local one needs no TLS.
