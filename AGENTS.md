@@ -1,0 +1,80 @@
+# unidb
+
+A desktop client for PostgreSQL, MySQL/MariaDB and SQLite in Rust on GPUI and gpui-kit, in the
+spirit of Zed: projects as folders, SQL tabs, tables, read-only connections, SSH tunnels, secrets
+in the system keyring, a read-only assistant. Linux is Wayland only.
+
+Read the document for the area you touch before changing anything:
+
+| Document | Holds |
+| --- | --- |
+| `docs/plan.md` | decisions, how read-only works per engine, the order of the stages, what is still unverified |
+| `docs/features.md` | features by stage, each linked to its screen |
+| `docs/mockups/index.html` | the interactive UI spec; the `mockup` skill says how to change and verify it |
+| `docs/grilling.md` | why the decisions are what they are |
+| `.impeccable.md` | design context shared with `rest-client`, `rever` and `debil` |
+
+Skills for the rest: `testing` for tests, `locks` for shared files, `logging` for log lines,
+`window-management` for windows, `mockup` for the UI spec, `live-run` for running and dogfooding
+the app, `tokio-patterns` for async code, `rust-review` and `sharp-edges` for security reviews.
+
+**Load the `karpathy-guidelines` and `code-style` skills before any code change, and follow the
+`work-loop` skill for every task.** UI work also loads `ui-rules`, `gpui-kit` and
+`gpui-kit-design-guides`.
+
+## Before writing code
+
+Search in this order and stop at the first hit:
+
+1. **This repo.**
+2. **`rever-ui`** (git, pinned): title and status bars, buttons, docks, menus, palette, pickers,
+   tree, theme tokens.
+3. **`~/workspace/rest-client`**, the closest app on the same stack: completion popup and
+   `CompletionProvider` adapters, tab strip, fuzzy pickers, settings window, keymap, keychain,
+   history. Copy what fits and cut what unidb does not need; never edit that repo from here.
+4. **std, gpui-kit and the crates already in `Cargo.toml`.**
+5. **A popular, maintained, secure crate**, in preference to code of our own. Read its source for the
+   edge cases we rely on, then add it to the crates row in `docs/plan.md`.
+6. **Only then write new code**, and only where no crate fits. `docs/plan.md` says why for the
+   parts written by hand.
+
+`gpui-kit` stays at the exact version `rever-ui` uses: two copies of GPUI break the types.
+
+**Skills install for this project only**, through `apm`: pin them in `apm.yml` or vendor them into
+`.apm/skills/`, then run `just install-skills`. `.claude/skills` and `.agents/skills` are
+generated; edit the sources.
+
+## Performance
+
+- Nothing slow runs on the GPUI main thread: queries, files, the keyring and `ssh` run in the
+  background.
+- Idle is free: nothing redraws, polls or wakes while nothing happens.
+- Memory is bounded: row limits, capped cell text, virtualized grids.
+- **The target is 120 Hz: a frame takes at most 8.3 ms at p99** while scrolling, resizing, dragging
+  and typing. `UNIDB_FRAME_STATS=1` prints the frame times; measure a release build.
+- A change on a hot path (render, row stream, completion) states its cost with a measurement.
+
+## Tooling
+
+**Use `just`, never raw `cargo`.** `just` alone lists recipes; fix a wrong recipe in the
+`justfile`. `cargo` on this machine is a queue that lets three builds run at once: wait for a
+slot, never work around it. Long commands run under `timeout`; wait on a saved PID, never on a
+`pgrep -f` pattern.
+
+## Hard rules
+
+- **Commit only when the user asks. Always push after a deploy.**
+- **Read-only holds against a user's typo and against the assistant.** Follow the table in
+  `docs/plan.md`; a change there needs a test that tries to write past it on a live server.
+- **A query runs once.** Nothing re-runs a user's SQL on its own.
+- **Passwords live only in the system keyring**: never in a file, a log, history, an error text or
+  a `Debug` output.
+- **The right to write and the assistant's access are stored on this computer** and never read
+  from the project file.
+- **Text from servers and files is hostile**: cap its length, never let it reach a shell.
+- No comments by default: one line, only for a fact the code cannot show. `GIVEN`/`WHEN`/`THEN`
+  blocks above tests and `///` help on CLI types stay.
+- `anyhow` in the app; `thiserror` where a caller branches on the error. No `unwrap`/`expect`
+  outside tests.
+- Tests and live runs use scratch directories, throwaway database servers and a scratch keyring,
+  never the user's own.

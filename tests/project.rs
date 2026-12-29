@@ -1,0 +1,150 @@
+use std::fs;
+use std::path::PathBuf;
+
+use unidb::db::{Access, Server, Target, Tls};
+use unidb::project::{Connection, ConnectionKind, Project};
+
+const FILE: &str = r#"# shared with the team
+[[connections]]
+id = "shop"
+name = "shop" # the main one
+kind = "local"
+engine = "postgres"
+host = "localhost"
+user = "ann"
+tls = "off"
+
+[[connections]]
+id = "till"
+name = "till"
+kind = "local"
+engine = "sqlite"
+path = "till.db"
+"#;
+
+fn shop() -> Connection {
+    Connection {
+        connection_id: "shop".into(),
+        name: "shop".into(),
+        kind: ConnectionKind::Production,
+        target: Target::Postgres(Server {
+            host: "db.acme.dev".into(),
+            port: 5432,
+            user: "ann".into(),
+            database: Some("shop".into()),
+            tls: Tls::Verified { ca: None },
+        }),
+    }
+}
+
+// Editing one connection leaves the rest of the file as the team wrote it.
+// GIVEN a project file with comments and two connections
+// WHEN the host of "shop" changes and the file is opened again
+// THEN "shop" has the new target
+// AND both comments and the connection "till" are still there
+#[test]
+fn an_edit_keeps_comments_and_other_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unidb.toml");
+    fs::write(&path, FILE).unwrap();
+    let mut project = Project::open(dir.path()).unwrap();
+
+    project.save_connection(shop()).unwrap();
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("# shared with the team"), "{text}");
+    assert!(text.contains("name = \"shop\" # the main one"), "{text}");
+    let reopened = Project::open(dir.path()).unwrap();
+    assert_eq!(reopened.connections()[0], shop());
+    assert_eq!(
+        reopened.connections()[1].target,
+        Target::Sqlite(dir.path().join("till.db"))
+    );
+}
+
+// A change made on disk meanwhile is not overwritten.
+// GIVEN an open project whose file then changed, as after "git pull"
+// WHEN a connection is saved
+// THEN saving fails and the file on disk is the changed one
+#[test]
+fn does_not_overwrite_a_change_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unidb.toml");
+    fs::write(&path, FILE).unwrap();
+    let mut project = Project::open(dir.path()).unwrap();
+    let pulled = FILE.replace("ann", "bob");
+    fs::write(&path, &pulled).unwrap();
+
+    assert!(project.save_connection(shop()).is_err());
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), pulled);
+}
+
+// The first connection creates the file, and removing it leaves none.
+#[test]
+fn starts_from_an_empty_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut project = Project::open(dir.path()).unwrap();
+
+    project.save_connection(shop()).unwrap();
+    assert_eq!(Project::open(dir.path()).unwrap().connections(), [shop()]);
+    project.remove_connection("shop").unwrap();
+    assert!(Project::open(dir.path()).unwrap().connections().is_empty());
+}
+
+// A connection that does not say what it is opens read-only.
+// GIVEN a connection without "kind"
+// WHEN the project is opened
+// THEN it counts as production, and its default access is read-only
+#[test]
+fn an_unmarked_connection_is_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = FILE.replace("kind = \"local\"\n", "");
+    fs::write(dir.path().join("unidb.toml"), text).unwrap();
+
+    let kind = Project::open(dir.path()).unwrap().connections()[0].kind;
+
+    assert_eq!(kind, ConnectionKind::Production);
+    assert_eq!(kind.default_access(), Access::ReadOnly);
+}
+
+// A stored password is found only for the exact target it was saved for.
+// GIVEN the connection "shop"
+// WHEN the host, port, user, database, TLS mode or kind changes
+// THEN the keyring entry is another one each time
+// AND a new name keeps the entry
+#[test]
+fn a_changed_target_does_not_find_the_password() {
+    let account = shop().keyring_account();
+    let changes: [fn(&mut Server); 6] = [
+        |server| server.host = "evil.dev".into(),
+        |server| server.port = 6432,
+        |server| server.user = "bob".into(),
+        |server| server.database = None,
+        |server| server.tls = Tls::Off,
+        |server| {
+            server.tls = Tls::Verified {
+                ca: Some(PathBuf::from("evil.pem")),
+            }
+        },
+    ];
+
+    for change in changes {
+        let mut changed = shop();
+        let Target::Postgres(server) = &mut changed.target else {
+            unreachable!();
+        };
+        change(server);
+        assert_ne!(changed.keyring_account(), account, "{changed:?}");
+    }
+    let staging = Connection {
+        kind: ConnectionKind::Staging,
+        ..shop()
+    };
+    assert_ne!(staging.keyring_account(), account);
+    let renamed = Connection {
+        name: "store".into(),
+        ..shop()
+    };
+    assert_eq!(renamed.keyring_account(), account);
+}

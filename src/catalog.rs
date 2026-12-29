@@ -1,0 +1,282 @@
+use crate::db::{Cell, DbError, End, Engine, Event, Session};
+
+const MAX_ROWS: usize = 200_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectKind {
+    Table,
+    View,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableColumn {
+    pub name: String,
+    pub type_name: String,
+    pub nullable: bool,
+    pub primary_key: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Table {
+    pub schema: String,
+    pub name: String,
+    pub kind: ObjectKind,
+    pub estimated_rows: Option<u64>,
+    pub columns: Vec<TableColumn>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub schema: String,
+    pub table: String,
+    pub column: String,
+    pub target_schema: String,
+    pub target_table: String,
+    pub target_column: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub schema: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Catalog {
+    pub current_schema: String,
+    pub tables: Vec<Table>,
+    pub foreign_keys: Vec<ForeignKey>,
+    pub functions: Vec<Named>,
+    pub types: Vec<Named>,
+}
+
+impl Catalog {
+    pub async fn load(session: &Session, engine: Engine) -> Result<Self, DbError> {
+        let queries = queries(engine);
+
+        let current_schema = read::<1>(session, queries.current_schema)
+            .await?
+            .into_iter()
+            .next()
+            .map(|[schema]| schema)
+            .unwrap_or_default();
+        let mut tables: Vec<Table> = Vec::new();
+        for [
+            schema,
+            name,
+            kind,
+            rows,
+            column,
+            type_name,
+            nullable,
+            primary_key,
+        ] in read(session, queries.columns).await?
+        {
+            let is_same = tables
+                .last()
+                .is_some_and(|table| table.schema == schema && table.name == name);
+            if !is_same {
+                tables.push(Table {
+                    schema,
+                    name,
+                    kind: if kind == "view" {
+                        ObjectKind::View
+                    } else {
+                        ObjectKind::Table
+                    },
+                    estimated_rows: rows.parse().ok(),
+                    columns: Vec::new(),
+                });
+            }
+            if let Some(table) = tables.last_mut().filter(|_| !column.is_empty()) {
+                table.columns.push(TableColumn {
+                    name: column,
+                    type_name,
+                    nullable: nullable == "1",
+                    primary_key: primary_key == "1",
+                });
+            }
+        }
+
+        let foreign_keys = read(session, queries.foreign_keys)
+            .await?
+            .into_iter()
+            .map(
+                |[
+                    schema,
+                    table,
+                    column,
+                    target_schema,
+                    target_table,
+                    target_column,
+                ]| ForeignKey {
+                    schema,
+                    table,
+                    column,
+                    target_schema,
+                    target_table,
+                    target_column,
+                },
+            )
+            .collect();
+        let functions = named(session, queries.functions).await?;
+        let types = named(session, queries.types).await?;
+
+        Ok(Self {
+            current_schema,
+            tables,
+            foreign_keys,
+            functions,
+            types,
+        })
+    }
+}
+
+async fn named(session: &Session, sql: Option<&str>) -> Result<Vec<Named>, DbError> {
+    let Some(sql) = sql else {
+        return Ok(Vec::new());
+    };
+
+    Ok(read(session, sql)
+        .await?
+        .into_iter()
+        .map(|[schema, name]| Named { schema, name })
+        .collect())
+}
+
+async fn read<const WIDTH: usize>(
+    session: &Session,
+    sql: &str,
+) -> Result<Vec<[String; WIDTH]>, DbError> {
+    let mut run = session.run(sql, MAX_ROWS);
+    let mut found = Vec::new();
+    while let Some(event) = run.next().await {
+        match event {
+            Event::Rows(rows) => {
+                found.extend(rows.into_iter().filter_map(|row| {
+                    let texts: Vec<String> = row.into_iter().map(text).collect();
+                    <[String; WIDTH]>::try_from(texts).ok()
+                }));
+            }
+            Event::LimitReached => run.cancel(),
+            Event::Finished(End::Failed(error)) => return Err(error),
+            Event::Columns(_) | Event::Finished(_) => {}
+        }
+    }
+
+    Ok(found)
+}
+
+fn text(cell: Cell) -> String {
+    match cell {
+        Cell::Null => String::new(),
+        Cell::Text(text) | Cell::CutText { head: text, .. } => text,
+        // information_schema returns some names as binary strings
+        Cell::Bytes { head, .. } => String::from_utf8_lossy(&head).into_owned(),
+    }
+}
+
+struct Queries {
+    current_schema: &'static str,
+    columns: &'static str,
+    foreign_keys: &'static str,
+    functions: Option<&'static str>,
+    types: Option<&'static str>,
+}
+
+fn queries(engine: Engine) -> Queries {
+    match engine {
+        Engine::Postgres => POSTGRES,
+        Engine::MySql => MYSQL,
+        Engine::Sqlite => SQLITE,
+    }
+}
+
+const POSTGRES: Queries = Queries {
+    current_schema: "select coalesce(current_schema(), 'public')",
+    columns: "select n.nspname, c.relname,
+       case when c.relkind in ('v', 'm') then 'view' else 'table' end,
+       case when c.relkind in ('v', 'f') or c.reltuples < 0 then null else c.reltuples::bigint end,
+       a.attname, format_type(a.atttypid, a.atttypmod),
+       case when a.attnotnull then 0 else 1 end,
+       case when exists (select 1 from pg_catalog.pg_index i
+                         where i.indrelid = c.oid and i.indisprimary and a.attnum = any (i.indkey))
+            then 1 else 0 end
+from pg_catalog.pg_class c
+join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+left join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition
+  and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_toast%'
+  and n.nspname not like 'pg\\_temp%'
+order by n.nspname, c.relname, c.oid, a.attnum",
+    foreign_keys: "select n.nspname, c.relname, a.attname, fn.nspname, fc.relname, fa.attname
+from pg_catalog.pg_constraint k
+join pg_catalog.pg_class c on c.oid = k.conrelid
+join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+join pg_catalog.pg_class fc on fc.oid = k.confrelid
+join pg_catalog.pg_namespace fn on fn.oid = fc.relnamespace
+cross join lateral unnest(k.conkey, k.confkey) with ordinality as u(own, target, place)
+join pg_catalog.pg_attribute a on a.attrelid = k.conrelid and a.attnum = u.own
+join pg_catalog.pg_attribute fa on fa.attrelid = k.confrelid and fa.attnum = u.target
+where k.contype = 'f' and k.conparentid = 0
+order by n.nspname, c.relname, k.conname, u.place",
+    functions: Some(
+        "select distinct n.nspname, p.proname
+from pg_catalog.pg_proc p
+join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+where n.nspname not in ('pg_catalog', 'information_schema')
+order by 1, 2",
+    ),
+    types: Some(
+        "select n.nspname, t.typname
+from pg_catalog.pg_type t
+join pg_catalog.pg_namespace n on n.oid = t.typnamespace
+left join pg_catalog.pg_class c on c.oid = t.typrelid
+where (t.typtype in ('e', 'd', 'r') or c.relkind = 'c')
+  and n.nspname not in ('pg_catalog', 'information_schema')
+order by 1, 2",
+    ),
+};
+
+const MYSQL: Queries = Queries {
+    current_schema: "select coalesce(database(), '')",
+    columns: "select t.table_schema, t.table_name,
+       case when t.table_type like '%VIEW' then 'view' else 'table' end,
+       t.table_rows, c.column_name, c.column_type,
+       case when c.is_nullable = 'YES' then 1 else 0 end,
+       case when c.column_key = 'PRI' then 1 else 0 end
+from information_schema.tables t
+left join information_schema.columns c
+  on c.table_schema = t.table_schema and c.table_name = t.table_name
+where t.table_schema not in ('mysql', 'sys', 'information_schema', 'performance_schema')
+order by t.table_schema, t.table_name, c.ordinal_position",
+    foreign_keys: "select table_schema, table_name, column_name,
+       referenced_table_schema, referenced_table_name, referenced_column_name
+from information_schema.key_column_usage
+where referenced_table_name is not null
+order by table_schema, table_name, constraint_name, ordinal_position",
+    functions: Some(
+        "select routine_schema, routine_name from information_schema.routines
+where routine_schema not in ('mysql', 'sys', 'information_schema', 'performance_schema')
+order by routine_schema, routine_name",
+    ),
+    types: None,
+};
+
+const SQLITE: Queries = Queries {
+    current_schema: "select 'main'",
+    columns: "select 'main', t.name, t.type, null, c.name, lower(c.type),
+       case when c.\"notnull\" = 0 and c.pk = 0 then 1 else 0 end,
+       case when c.pk > 0 then 1 else 0 end
+from sqlite_schema t left join pragma_table_xinfo(t.name) c on c.hidden <> 1
+where t.type in ('table', 'view') and t.name not like 'sqlite\\_%' escape '\\'
+order by t.name, c.cid",
+    // A foreign key without a column list points at the target's primary key
+    foreign_keys: "select 'main', t.name, f.\"from\", 'main', f.\"table\",
+       coalesce(f.\"to\", (select p.name from pragma_table_info(f.\"table\") p where p.pk = f.seq + 1), '')
+from sqlite_schema t join pragma_foreign_key_list(t.name) f
+where t.type = 'table'
+order by t.name, f.id, f.seq",
+    functions: None,
+    types: None,
+};

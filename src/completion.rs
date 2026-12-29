@@ -1,0 +1,743 @@
+use std::ops::Range;
+
+use crate::catalog::{Catalog, ObjectKind, Table};
+use crate::db::Engine;
+use crate::split::{Scan, Token};
+
+const MAX_ITEMS: usize = 200;
+
+// Words that can follow a table and are not its alias, and that need quotes as a name
+const RESERVED: [&str; 46] = [
+    "and",
+    "as",
+    "asc",
+    "between",
+    "by",
+    "case",
+    "create",
+    "cross",
+    "default",
+    "delete",
+    "desc",
+    "distinct",
+    "else",
+    "end",
+    "except",
+    "exists",
+    "fetch",
+    "for",
+    "from",
+    "full",
+    "group",
+    "having",
+    "in",
+    "inner",
+    "insert",
+    "intersect",
+    "into",
+    "is",
+    "join",
+    "left",
+    "limit",
+    "natural",
+    "not",
+    "null",
+    "offset",
+    "on",
+    "or",
+    "order",
+    "right",
+    "select",
+    "set",
+    "table",
+    "union",
+    "using",
+    "values",
+    "where",
+];
+
+const KEYWORDS: [&str; 64] = [
+    "select",
+    "from",
+    "where",
+    "join",
+    "left join",
+    "inner join",
+    "on",
+    "and",
+    "or",
+    "not",
+    "in",
+    "is null",
+    "is not null",
+    "exists",
+    "between",
+    "like",
+    "group by",
+    "order by",
+    "having",
+    "limit",
+    "offset",
+    "as",
+    "distinct",
+    "union",
+    "union all",
+    "except",
+    "intersect",
+    "with",
+    "case",
+    "when",
+    "then",
+    "else",
+    "end",
+    "insert into",
+    "values",
+    "update",
+    "set",
+    "delete from",
+    "returning",
+    "create table",
+    "create index",
+    "create view",
+    "alter table",
+    "drop table",
+    "explain",
+    "begin",
+    "commit",
+    "rollback",
+    "asc",
+    "desc",
+    "null",
+    "true",
+    "false",
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "coalesce",
+    "cast",
+    "using",
+    "references",
+    "primary key",
+    "default",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemKind {
+    Key,
+    Column,
+    Table,
+    View,
+    Schema,
+    Alias,
+    Function,
+    Condition,
+    Keyword,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub label: String,
+    pub detail: String,
+    pub insert: String,
+    pub kind: ItemKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Completions {
+    pub replace: Range<usize>,
+    pub items: Vec<Item>,
+}
+
+struct Placed<'a> {
+    token: Token<'a>,
+    range: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct Relation {
+    scope: usize,
+    schema: Option<String>,
+    name: String,
+    alias: Option<String>,
+}
+
+impl Relation {
+    fn shown(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.name)
+    }
+}
+
+struct Query<'a> {
+    sql: &'a str,
+    engine: Engine,
+    tokens: Vec<Placed<'a>>,
+    // How many of the tokens stand before the caret
+    before: usize,
+}
+
+pub fn complete(sql: &str, caret: usize, engine: Engine, catalog: &Catalog) -> Option<Completions> {
+    let mut scan = Scan::new(sql, engine);
+    let mut tokens: Vec<Placed> = Vec::new();
+    let mut prefix = None;
+    let mut before = 0;
+    while let Some(token) = scan.next() {
+        let range = scan.start..scan.offset;
+        if token == Token::End {
+            if range.start >= caret {
+                break;
+            }
+            tokens.clear();
+            before = 0;
+            continue;
+        }
+
+        if range.start < caret && caret <= range.end {
+            match token {
+                Token::Word(_) => {
+                    prefix = Some(range.start..caret);
+                    continue;
+                }
+                // An open quote runs to the end of the text; only what is typed so far counts
+                Token::Name if caret < range.end || !is_closed(&sql[range.clone()]) => {
+                    prefix = Some(range.start..caret);
+                    continue;
+                }
+                Token::Literal if caret < range.end || is_open_string(&sql[range.clone()]) => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        if range.start < caret {
+            before = tokens.len() + 1;
+        }
+        tokens.push(Placed { token, range });
+    }
+    let in_comment = scan.comments.iter().any(|(range, is_open)| {
+        range.start < caret && (caret < range.end || (caret == range.end && *is_open))
+    });
+    if in_comment {
+        return None;
+    }
+
+    let replace = prefix.unwrap_or(caret..caret);
+    let typed = sql[replace.clone()].trim_start_matches(['"', '`', '[']);
+    let query = Query {
+        sql,
+        engine,
+        tokens,
+        before,
+    };
+    let mut items = query.items(catalog);
+    rank(&mut items, typed);
+
+    (!items.is_empty()).then_some(Completions { replace, items })
+}
+
+pub fn quoted(name: &str, engine: Engine) -> String {
+    let is_plain = match engine {
+        // PostgreSQL folds a bare name to lower case
+        Engine::Postgres => name
+            .chars()
+            .all(|next| next.is_ascii_lowercase() || next.is_ascii_digit() || next == '_'),
+        Engine::MySql | Engine::Sqlite => name
+            .chars()
+            .all(|next| next.is_ascii_alphanumeric() || next == '_'),
+    } && !name.starts_with(|first: char| first.is_ascii_digit())
+        && !name.is_empty()
+        && !is_reserved(name);
+    if is_plain {
+        return name.to_string();
+    }
+
+    match engine {
+        Engine::MySql => format!("`{}`", name.replace('`', "``")),
+        Engine::Postgres | Engine::Sqlite => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
+}
+
+impl Query<'_> {
+    fn items(&self, catalog: &Catalog) -> Vec<Item> {
+        let qualifier = self.qualifier();
+        let (relations, visible) = self.relations();
+        let shown: Vec<&Relation> = visible.iter().map(|index| &relations[*index]).collect();
+
+        if !qualifier.is_empty() {
+            return self.qualified(&qualifier, &shown, catalog);
+        }
+        if self.expects_relation() {
+            return self.tables(&shown, catalog);
+        }
+
+        let mut items = Vec::new();
+        if self.last_word().eq_ignore_ascii_case("on") {
+            items.extend(self.conditions(&shown, catalog));
+        }
+        for relation in &shown {
+            if let Some(table) = find_table(relation, catalog) {
+                items.extend(self.columns(table));
+            }
+        }
+        items.extend(shown.iter().map(|relation| {
+            Item {
+                label: relation.shown().to_string(),
+                detail: relation
+                    .alias
+                    .as_ref()
+                    .map_or_else(String::new, |_| relation.name.clone()),
+                insert: quoted(relation.shown(), self.engine),
+                kind: ItemKind::Alias,
+            }
+        }));
+        items.extend(catalog.functions.iter().map(|function| Item {
+            label: function.name.clone(),
+            detail: function.schema.clone(),
+            insert: self.in_schema(&function.schema, &function.name, catalog),
+            kind: ItemKind::Function,
+        }));
+        items.extend(KEYWORDS.iter().map(|keyword| Item {
+            label: keyword.to_string(),
+            detail: String::new(),
+            insert: keyword.to_string(),
+            kind: ItemKind::Keyword,
+        }));
+
+        items
+    }
+
+    fn qualified(&self, qualifier: &[String], shown: &[&Relation], catalog: &Catalog) -> Vec<Item> {
+        if let [name] = qualifier {
+            // The innermost query comes last and hides an outer alias of the same name
+            let relation = shown
+                .iter()
+                .rev()
+                .find(|relation| relation.shown().eq_ignore_ascii_case(name));
+            if let Some(relation) = relation {
+                return find_table(relation, catalog)
+                    .map(|table| self.columns(table))
+                    .unwrap_or_default();
+            }
+
+            return catalog
+                .tables
+                .iter()
+                .filter(|table| table.schema.eq_ignore_ascii_case(name))
+                .map(|table| self.table(table, quoted(&table.name, self.engine)))
+                .collect();
+        }
+
+        let [.., schema, name] = qualifier else {
+            return Vec::new();
+        };
+        catalog
+            .tables
+            .iter()
+            .find(|table| {
+                table.schema.eq_ignore_ascii_case(schema) && table.name.eq_ignore_ascii_case(name)
+            })
+            .map(|table| self.columns(table))
+            .unwrap_or_default()
+    }
+
+    fn tables(&self, shown: &[&Relation], catalog: &Catalog) -> Vec<Item> {
+        let joined: Vec<&Table> = shown
+            .iter()
+            .filter_map(|relation| find_table(relation, catalog))
+            .collect();
+        let is_linked = |table: &Table| {
+            catalog.foreign_keys.iter().any(|key| {
+                let from = |table: &Table| table.schema == key.schema && table.name == key.table;
+                let to = |table: &Table| {
+                    table.schema == key.target_schema && table.name == key.target_table
+                };
+                joined
+                    .iter()
+                    .any(|other| (from(table) && to(other)) || (to(table) && from(other)))
+            })
+        };
+
+        let mut tables: Vec<&Table> = catalog.tables.iter().collect();
+        tables.sort_by_key(|table| (!is_linked(table), table.schema != catalog.current_schema));
+        let mut items: Vec<Item> = self
+            .cte_names()
+            .into_iter()
+            .map(|name| Item {
+                insert: quoted(&name, self.engine),
+                label: name,
+                detail: "with".to_string(),
+                kind: ItemKind::Alias,
+            })
+            .collect();
+        items.extend(tables.into_iter().map(|table| {
+            let insert = self.in_schema(&table.schema, &table.name, catalog);
+            self.table(table, insert)
+        }));
+
+        let mut schemas: Vec<&str> = catalog
+            .tables
+            .iter()
+            .map(|table| table.schema.as_str())
+            .collect();
+        schemas.dedup();
+        items.extend(schemas.into_iter().map(|schema| Item {
+            label: schema.to_string(),
+            detail: "schema".to_string(),
+            insert: quoted(schema, self.engine),
+            kind: ItemKind::Schema,
+        }));
+
+        items
+    }
+
+    fn conditions(&self, shown: &[&Relation], catalog: &Catalog) -> Vec<Item> {
+        let Some((joined, others)) = shown.split_last() else {
+            return Vec::new();
+        };
+        let column = |relation: &Relation, name: &str| {
+            let relation = quoted(relation.shown(), self.engine);
+            format!("{relation}.{}", quoted(name, self.engine))
+        };
+        let matches = |relation: &Relation, schema: &str, name: &str| {
+            find_table(relation, catalog)
+                .is_some_and(|table| table.schema == schema && table.name == name)
+        };
+
+        let mut items = Vec::new();
+        for key in &catalog.foreign_keys {
+            for other in others {
+                for (from, to) in [(*joined, *other), (*other, *joined)] {
+                    if !matches(from, &key.schema, &key.table)
+                        || !matches(to, &key.target_schema, &key.target_table)
+                    {
+                        continue;
+                    }
+                    let text = format!(
+                        "{} = {}",
+                        column(from, &key.column),
+                        column(to, &key.target_column)
+                    );
+                    items.push(Item {
+                        label: text.clone(),
+                        detail: String::new(),
+                        insert: text,
+                        kind: ItemKind::Condition,
+                    });
+                }
+            }
+        }
+
+        items
+    }
+
+    fn columns(&self, table: &Table) -> Vec<Item> {
+        table
+            .columns
+            .iter()
+            .map(|column| Item {
+                label: column.name.clone(),
+                detail: column.type_name.clone(),
+                insert: quoted(&column.name, self.engine),
+                kind: if column.primary_key {
+                    ItemKind::Key
+                } else {
+                    ItemKind::Column
+                },
+            })
+            .collect()
+    }
+
+    fn table(&self, table: &Table, insert: String) -> Item {
+        Item {
+            label: table.name.clone(),
+            detail: table.schema.clone(),
+            insert,
+            kind: match table.kind {
+                ObjectKind::Table => ItemKind::Table,
+                ObjectKind::View => ItemKind::View,
+            },
+        }
+    }
+
+    fn in_schema(&self, schema: &str, name: &str, catalog: &Catalog) -> String {
+        let name = quoted(name, self.engine);
+        if schema == catalog.current_schema {
+            name
+        } else {
+            format!("{}.{name}", quoted(schema, self.engine))
+        }
+    }
+
+    fn name(&self, index: usize) -> Option<String> {
+        let placed = self.tokens.get(index)?;
+        match placed.token {
+            Token::Word(word) => Some(word.to_string()),
+            Token::Name => {
+                let text = &self.sql[placed.range.clone()];
+                let quote = text.chars().next()?;
+                let close = if quote == '[' { ']' } else { quote };
+                let inner = text[1..].strip_suffix(close).unwrap_or(&text[1..]);
+                Some(inner.replace(&format!("{close}{close}"), &close.to_string()))
+            }
+            Token::Symbol(_) | Token::Literal | Token::End => None,
+        }
+    }
+
+    fn is_symbol(&self, index: usize, symbol: char) -> bool {
+        self.tokens
+            .get(index)
+            .is_some_and(|placed| placed.token == Token::Symbol(symbol))
+    }
+
+    fn word(&self, index: usize) -> &str {
+        match self.tokens.get(index).map(|placed| placed.token) {
+            Some(Token::Word(word)) => word,
+            _ => "",
+        }
+    }
+
+    fn last_word(&self) -> &str {
+        self.before
+            .checked_sub(1)
+            .map_or("", |last| self.word(last))
+    }
+
+    fn qualifier(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut end = self.before;
+        while end >= 2 && self.is_symbol(end - 1, '.') {
+            let Some(name) = self.name(end - 2) else {
+                break;
+            };
+            names.insert(0, name);
+            end -= 2;
+        }
+
+        names
+    }
+
+    fn expects_relation(&self) -> bool {
+        let Some(last) = self.before.checked_sub(1) else {
+            return false;
+        };
+        if opens_relation(self.word(last)) {
+            return true;
+        }
+        if !self.is_symbol(last, ',') {
+            return false;
+        }
+
+        // A comma continues a FROM list unless another clause or an open bracket comes first
+        let mut depth = 0;
+        for index in (0..last).rev() {
+            if self.is_symbol(index, ')') {
+                depth += 1;
+            } else if self.is_symbol(index, '(') {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            } else if depth == 0 {
+                let word = self.word(index);
+                if word.eq_ignore_ascii_case("from") {
+                    return true;
+                }
+                if is_reserved(word) && !is_join_word(word) {
+                    return false;
+                }
+            }
+        }
+
+        false
+    }
+
+    // Every relation of the statement, and the ones a name at the caret can refer to
+    fn relations(&self) -> (Vec<Relation>, Vec<usize>) {
+        let mut found: Vec<Relation> = Vec::new();
+        let mut scopes = vec![0];
+        let mut in_from = vec![false];
+        let mut next_scope = 1;
+        let mut at_caret = scopes.clone();
+        let mut index = 0;
+        while index < self.tokens.len() {
+            if index <= self.before {
+                at_caret.clone_from(&scopes);
+            }
+
+            let word = self.word(index);
+            let continues = self.is_symbol(index, ',') && in_from.last() == Some(&true);
+            if self.is_symbol(index, '(') {
+                scopes.push(next_scope);
+                in_from.push(false);
+                next_scope += 1;
+            } else if self.is_symbol(index, ')') {
+                if scopes.len() > 1 {
+                    scopes.pop();
+                    in_from.pop();
+                }
+            } else if opens_relation(word) || continues {
+                if let Some(in_from) = in_from.last_mut() {
+                    *in_from = continues || word.eq_ignore_ascii_case("from") || *in_from;
+                }
+                let scope = scopes.last().copied().unwrap_or_default();
+                if let Some((relation, end)) = self.relation(index + 1, scope) {
+                    found.push(relation);
+                    // The caret may stand inside what was just read
+                    if index < self.before {
+                        at_caret.clone_from(&scopes);
+                    }
+                    index = end;
+                    continue;
+                }
+            } else if is_reserved(word)
+                && !is_join_word(word)
+                && let Some(in_from) = in_from.last_mut()
+            {
+                *in_from = false;
+            }
+            index += 1;
+        }
+        if self.before >= self.tokens.len() {
+            at_caret = scopes;
+        }
+
+        let mut visible: Vec<usize> = (0..found.len())
+            .filter(|index| at_caret.contains(&found[*index].scope))
+            .collect();
+        visible.sort_by_key(|index| found[*index].scope);
+
+        (found, visible)
+    }
+
+    fn relation(&self, mut index: usize, scope: usize) -> Option<(Relation, usize)> {
+        while ["only", "lateral"]
+            .iter()
+            .any(|word| self.word(index).eq_ignore_ascii_case(word))
+        {
+            index += 1;
+        }
+        let is_name = |index: usize| self.name(index).filter(|_| !is_reserved(self.word(index)));
+
+        let mut name = is_name(index)?;
+        let mut schema = None;
+        index += 1;
+        // "from audit." with the caret behind the dot names a schema so far
+        if self.is_symbol(index, '.') && index + 1 == self.before {
+            return None;
+        }
+        while self.is_symbol(index, '.') {
+            let Some(next) = is_name(index + 1) else {
+                break;
+            };
+            schema = Some(std::mem::replace(&mut name, next));
+            index += 2;
+        }
+        if self.word(index).eq_ignore_ascii_case("as") {
+            index += 1;
+        }
+        let alias = is_name(index);
+        if alias.is_some() {
+            index += 1;
+        }
+
+        Some((
+            Relation {
+                scope,
+                schema,
+                name,
+                alias,
+            },
+            index,
+        ))
+    }
+
+    fn cte_names(&self) -> Vec<String> {
+        if !self.word(0).eq_ignore_ascii_case("with") {
+            return Vec::new();
+        }
+
+        (1..self.before)
+            .filter(|index| {
+                let opens = self.is_symbol(index + 2, '(')
+                    || ["materialized", "not"]
+                        .iter()
+                        .any(|word| self.word(index + 2).eq_ignore_ascii_case(word));
+                self.word(index + 1).eq_ignore_ascii_case("as") && opens
+            })
+            .filter_map(|index| self.name(index))
+            .collect()
+    }
+}
+
+fn find_table<'a>(relation: &Relation, catalog: &'a Catalog) -> Option<&'a Table> {
+    let named = |table: &&Table| table.name.eq_ignore_ascii_case(&relation.name);
+    match &relation.schema {
+        Some(schema) => catalog
+            .tables
+            .iter()
+            .filter(named)
+            .find(|table| table.schema.eq_ignore_ascii_case(schema)),
+        None => catalog
+            .tables
+            .iter()
+            .filter(named)
+            .max_by_key(|table| table.schema == catalog.current_schema),
+    }
+}
+
+fn opens_relation(word: &str) -> bool {
+    ["from", "join", "update", "into", "table"]
+        .iter()
+        .any(|opener| word.eq_ignore_ascii_case(opener))
+}
+
+fn is_join_word(word: &str) -> bool {
+    [
+        "join", "left", "right", "inner", "full", "cross", "natural", "on", "as", "and", "using",
+    ]
+    .iter()
+    .any(|join| word.eq_ignore_ascii_case(join))
+}
+
+fn is_reserved(word: &str) -> bool {
+    RESERVED
+        .iter()
+        .any(|reserved| word.eq_ignore_ascii_case(reserved))
+}
+
+fn is_closed(name: &str) -> bool {
+    let close = if name.starts_with('[') {
+        ']'
+    } else {
+        name.chars().next().unwrap_or(']')
+    };
+
+    name.len() > 1 && name.ends_with(close)
+}
+
+fn is_open_string(literal: &str) -> bool {
+    let is_string = literal.starts_with(['\'', '"', '$', 'e', 'E']);
+
+    is_string && (literal.len() < 2 || !literal.ends_with(['\'', '"', '$']))
+}
+
+fn rank(items: &mut Vec<Item>, typed: &str) {
+    let typed = typed.to_lowercase();
+    let place = |item: &Item| {
+        let label = item.label.to_lowercase();
+        if label.starts_with(&typed) {
+            Some(0)
+        } else if label.contains(&typed) {
+            Some(1)
+        } else {
+            None
+        }
+    };
+
+    items.retain(|item| place(item).is_some());
+    items.sort_by_key(|item| place(item));
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|item| seen.insert((item.insert.clone(), item.detail.clone())));
+    items.truncate(MAX_ITEMS);
+}

@@ -1,0 +1,9 @@
+/target/
+
+# Agent skills, generated from .apm/skills and apm.yml
+/.agents/skills
+/.claude/skills
+apm_modules/
+.codex/
+
+/var/

@@ -1,0 +1,84 @@
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use keyring::{Entry, Error};
+
+use crate::db::Password;
+
+const SERVICE: &str = "unidb";
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SecretError {
+    #[error("no system keyring: {0}")]
+    NoService(String),
+    #[error("the keyring refused: {0}")]
+    Refused(String),
+    #[error("the keyring did not answer in time")]
+    TimedOut,
+}
+
+pub trait Keyring: Send + Sync {
+    fn get(&self, account: &str) -> Result<Option<Password>, SecretError>;
+    fn set(&self, account: &str, password: &Password) -> Result<(), SecretError>;
+    fn delete(&self, account: &str) -> Result<(), SecretError>;
+}
+
+pub struct SystemKeyring;
+
+impl Keyring for SystemKeyring {
+    fn get(&self, account: &str) -> Result<Option<Password>, SecretError> {
+        bounded(account, |entry| match entry.get_password() {
+            Ok(password) => Ok(Some(Password::new(password))),
+            Err(Error::NoEntry) => Ok(None),
+            Err(error) => Err(secret_error(error)),
+        })
+    }
+
+    fn set(&self, account: &str, password: &Password) -> Result<(), SecretError> {
+        let password = password.clone();
+        bounded(account, move |entry| {
+            entry.set_password(password.expose()).map_err(secret_error)
+        })
+    }
+
+    fn delete(&self, account: &str) -> Result<(), SecretError> {
+        bounded(account, |entry| match entry.delete_credential() {
+            Ok(()) | Err(Error::NoEntry) => Ok(()),
+            Err(error) => Err(secret_error(error)),
+        })
+    }
+}
+
+// A locked keyring waits for its own prompt, which the user may never answer
+fn bounded<T: Send + 'static>(
+    account: &str,
+    job: impl FnOnce(Entry) -> Result<T, SecretError> + Send + 'static,
+) -> Result<T, SecretError> {
+    let account = account.to_string();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let result = Entry::new(SERVICE, &account)
+            .map_err(secret_error)
+            .and_then(job);
+        let _ = sender.send(result);
+    });
+
+    receiver
+        .recv_timeout(TIMEOUT)
+        .unwrap_or(Err(SecretError::TimedOut))
+}
+
+// BadEncoding and BadDataFormat carry the stored bytes, so they are never formatted
+fn secret_error(error: Error) -> SecretError {
+    match error {
+        Error::NoDefaultStore | Error::PlatformFailure(_) => {
+            SecretError::NoService(error.to_string())
+        }
+        Error::BadEncoding(_) | Error::BadDataFormat(..) => {
+            SecretError::Refused("the stored value is not text".to_string())
+        }
+        error => SecretError::Refused(error.to_string()),
+    }
+}

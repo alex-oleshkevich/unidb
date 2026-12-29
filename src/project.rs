@@ -1,0 +1,375 @@
+use std::fs;
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+
+use crate::db::{Access, Engine, Server, Target, Tls};
+
+const FILE: &str = "unidb.toml";
+const QUERIES: &str = "queries";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionKind {
+    Local,
+    Staging,
+    // An unmarked connection is treated as the one that can do harm
+    #[default]
+    Production,
+}
+
+impl ConnectionKind {
+    pub fn default_access(self) -> Access {
+        match self {
+            Self::Local => Access::Write,
+            Self::Staging | Self::Production => Access::ReadOnly,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Connection {
+    pub connection_id: String,
+    pub name: String,
+    pub kind: ConnectionKind,
+    pub target: Target,
+}
+
+impl Connection {
+    // Every part that decides who receives the password: change one, and the stored one is not found
+    pub fn keyring_account(&self) -> String {
+        let kind = match self.kind {
+            ConnectionKind::Local => "local",
+            ConnectionKind::Staging => "staging",
+            ConnectionKind::Production => "production",
+        };
+
+        match &self.target {
+            Target::Sqlite(path) => format!("sqlite {kind} {path:?}"),
+            Target::Postgres(server) | Target::MySql(server) => format!(
+                "{} {kind} {:?} {} {:?} {:?} {:?}",
+                engine_name(self.target.engine()),
+                server.host.to_ascii_lowercase(),
+                server.port,
+                server.user,
+                server.database,
+                server.tls,
+            ),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Stored {
+    #[serde(default)]
+    connections: Vec<StoredConnection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredConnection {
+    id: String,
+    name: String,
+    #[serde(default)]
+    kind: ConnectionKind,
+    engine: String,
+    path: Option<PathBuf>,
+    host: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    database: Option<String>,
+    tls: Option<String>,
+    ca: Option<PathBuf>,
+}
+
+pub struct Project {
+    root: PathBuf,
+    document: DocumentMut,
+    seen: Option<String>,
+    connections: Vec<Connection>,
+}
+
+impl Project {
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        let seen = read(&root.join(FILE))?;
+        let text = seen.as_deref().unwrap_or_default();
+
+        let document: DocumentMut = text
+            .parse()
+            .with_context(|| format!("cannot read {FILE}"))?;
+        let stored: Stored =
+            toml_edit::de::from_str(text).with_context(|| format!("cannot read {FILE}"))?;
+        let connections = stored
+            .connections
+            .into_iter()
+            .map(|stored| connection(stored, &root))
+            .collect::<Result<Vec<_>>>()?;
+        for (index, connection) in connections.iter().enumerate() {
+            let is_taken = connections[..index]
+                .iter()
+                .any(|other| other.connection_id == connection.connection_id);
+            if is_taken {
+                bail!(
+                    "{FILE} names the connection {:?} twice",
+                    connection.connection_id
+                );
+            }
+        }
+
+        Ok(Self {
+            root,
+            document,
+            seen,
+            connections,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn connections(&self) -> &[Connection] {
+        &self.connections
+    }
+
+    pub fn save_connection(&mut self, connection: Connection) -> Result<()> {
+        let mut document = self.document.clone();
+        let tables = document
+            .entry("connections")
+            .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
+            .as_array_of_tables_mut()
+            .with_context(|| format!("\"connections\" in {FILE} is not a list of tables"))?;
+        let index = position(tables, &connection.connection_id);
+        match index.and_then(|index| tables.get_mut(index)) {
+            Some(table) => write_connection(table, &connection, &self.root)?,
+            None => {
+                let mut table = Table::new();
+                write_connection(&mut table, &connection, &self.root)?;
+                tables.push(table);
+            }
+        }
+        self.write(document)?;
+
+        let existing = self
+            .connections
+            .iter_mut()
+            .find(|other| other.connection_id == connection.connection_id);
+        match existing {
+            Some(existing) => *existing = connection,
+            None => self.connections.push(connection),
+        }
+
+        Ok(())
+    }
+
+    pub fn remove_connection(&mut self, connection_id: &str) -> Result<()> {
+        let mut document = self.document.clone();
+        if let Some(tables) = document
+            .get_mut("connections")
+            .and_then(Item::as_array_of_tables_mut)
+            && let Some(index) = position(tables, connection_id)
+        {
+            tables.remove(index);
+        }
+        self.write(document)?;
+        self.connections
+            .retain(|connection| connection.connection_id != connection_id);
+
+        Ok(())
+    }
+
+    pub fn queries(&self) -> Result<Vec<PathBuf>> {
+        let entries = match fs::read_dir(self.root.join(QUERIES)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error).context("cannot list the queries"),
+        };
+
+        let mut paths = Vec::new();
+        for entry in entries {
+            let path = entry.context("cannot list the queries")?.path();
+            if path.extension().is_some_and(|extension| extension == "sql") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+
+        Ok(paths)
+    }
+
+    fn write(&mut self, document: DocumentMut) -> Result<()> {
+        let path = self.root.join(FILE);
+        if read(&path)? != self.seen {
+            bail!("{FILE} changed on disk");
+        }
+
+        let text = document.to_string();
+        replace_file(&path, &text)?;
+        self.document = document;
+        self.seen = Some(text);
+
+        Ok(())
+    }
+}
+
+pub fn replace_file(path: &Path, text: &str) -> Result<()> {
+    // Writing through a link keeps the link; a rename would replace it
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = path.parent().context("the file has no folder")?;
+    fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+
+    let save = || -> std::io::Result<()> {
+        let mut file = NamedTempFile::new_in(dir)?;
+        file.write_all(text.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).map_or(0o644, |old| old.permissions().mode());
+            file.as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        file.as_file().sync_all()?;
+        file.persist(&path)?;
+        Ok(())
+    };
+
+    save().with_context(|| format!("cannot save {}", path.display()))
+}
+
+fn read(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+fn position(tables: &ArrayOfTables, connection_id: &str) -> Option<usize> {
+    tables
+        .iter()
+        .position(|table| table.get("id").and_then(Item::as_str) == Some(connection_id))
+}
+
+fn connection(stored: StoredConnection, root: &Path) -> Result<Connection> {
+    let name = stored.name.clone();
+    let missing = |field: &str| format!("the connection {name:?} in {FILE} has no {field}");
+
+    let target = match stored.engine.as_str() {
+        "sqlite" => Target::Sqlite(root.join(stored.path.with_context(|| missing("path"))?)),
+        engine @ ("postgres" | "mysql") => {
+            let ca = stored.ca.map(|ca| root.join(ca));
+            let tls = match stored.tls.as_deref() {
+                Some("off") => Tls::Off,
+                Some("unverified") => Tls::Unverified,
+                Some("verified") | None => Tls::Verified { ca },
+                Some(other) => {
+                    bail!("the connection {name:?} in {FILE} has the TLS mode {other:?}")
+                }
+            };
+            let is_postgres = engine == "postgres";
+            let server = Server {
+                host: stored.host.with_context(|| missing("host"))?,
+                port: stored.port.unwrap_or(if is_postgres { 5432 } else { 3306 }),
+                user: stored.user.with_context(|| missing("user"))?,
+                database: stored.database,
+                tls,
+            };
+            if is_postgres {
+                Target::Postgres(server)
+            } else {
+                Target::MySql(server)
+            }
+        }
+        other => bail!("the connection {name:?} in {FILE} has the engine {other:?}"),
+    };
+
+    Ok(Connection {
+        connection_id: stored.id,
+        name: stored.name,
+        kind: stored.kind,
+        target,
+    })
+}
+
+fn write_connection(table: &mut Table, connection: &Connection, root: &Path) -> Result<()> {
+    set(table, "id", Some(connection.connection_id.as_str()));
+    set(table, "name", Some(connection.name.as_str()));
+    set(
+        table,
+        "kind",
+        Some(match connection.kind {
+            ConnectionKind::Local => "local",
+            ConnectionKind::Staging => "staging",
+            ConnectionKind::Production => "production",
+        }),
+    );
+    set(
+        table,
+        "engine",
+        Some(engine_name(connection.target.engine())),
+    );
+
+    let (path, server) = match &connection.target {
+        Target::Sqlite(path) => (Some(relative(path, root)?), None),
+        Target::Postgres(server) | Target::MySql(server) => (None, Some(server)),
+    };
+    set(table, "path", path);
+    set(table, "host", server.map(|server| server.host.as_str()));
+    set(table, "port", server.map(|server| i64::from(server.port)));
+    set(table, "user", server.map(|server| server.user.as_str()));
+    set(
+        table,
+        "database",
+        server.and_then(|server| server.database.as_deref()),
+    );
+    set(
+        table,
+        "tls",
+        server.map(|server| match server.tls {
+            Tls::Off => "off",
+            Tls::Unverified => "unverified",
+            Tls::Verified { .. } => "verified",
+        }),
+    );
+    let ca = match server.map(|server| &server.tls) {
+        Some(Tls::Verified { ca: Some(ca) }) => Some(relative(ca, root)?),
+        _ => None,
+    };
+    set(table, "ca", ca);
+
+    Ok(())
+}
+
+fn set(table: &mut Table, key: &str, new: Option<impl Into<toml_edit::Value>>) {
+    let Some(new) = new else {
+        table.remove(key);
+        return;
+    };
+
+    // Assigning in place keeps a comment that follows the value
+    let mut new: toml_edit::Value = new.into();
+    if let Some(old) = table.get(key).and_then(Item::as_value) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    table.insert(key, value(new));
+}
+
+fn relative<'a>(path: &'a Path, root: &Path) -> Result<&'a str> {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_str()
+        .context("the path is not UTF-8")
+}
+
+fn engine_name(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Postgres => "postgres",
+        Engine::MySql => "mysql",
+        Engine::Sqlite => "sqlite",
+    }
+}

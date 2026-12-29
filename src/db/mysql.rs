@@ -1,0 +1,248 @@
+use mysql_async::consts::ColumnType;
+use mysql_async::prelude::Queryable as _;
+use mysql_async::{Conn, Error, Opts, OptsBuilder, SslOpts, Value};
+
+use super::run::{Cell, Column, Sink};
+use super::{Access, DbError, Password, Server, Tls, only_reads};
+
+const BINARY_CHARSET: u16 = 63;
+
+pub struct MySql {
+    conn: Conn,
+    access: Access,
+}
+
+pub struct Canceller {
+    opts: Opts,
+    thread_id: u32,
+}
+
+impl Canceller {
+    pub async fn cancel(self) {
+        if let Ok(mut conn) = Conn::new(self.opts).await {
+            let _ = conn
+                .query_drop(format!("KILL QUERY {}", self.thread_id))
+                .await;
+            let _ = conn.disconnect().await;
+        }
+    }
+}
+
+impl MySql {
+    pub async fn open(
+        server: &Server,
+        password: Option<&Password>,
+        access: Access,
+    ) -> Result<Self, DbError> {
+        let ssl = match &server.tls {
+            Tls::Off => None,
+            Tls::Unverified => Some(
+                SslOpts::default()
+                    .with_danger_accept_invalid_certs(true)
+                    .with_danger_skip_domain_validation(true),
+            ),
+            Tls::Verified { ca: None } => Some(SslOpts::default()),
+            Tls::Verified { ca: Some(path) } => Some(
+                SslOpts::default()
+                    .with_disable_built_in_roots(true)
+                    .with_root_certs(vec![path.clone().into()]),
+            ),
+        };
+        let opts = OptsBuilder::default()
+            .ip_or_hostname(&server.host)
+            .tcp_port(server.port)
+            .user(Some(&server.user))
+            .pass(password.map(Password::expose))
+            .db_name(server.database.as_deref())
+            .prefer_socket(false)
+            .ssl_opts(ssl);
+
+        let conn = Conn::new(opts).await.map_err(|error| db_error(error, ""))?;
+
+        Ok(Self { conn, access })
+    }
+
+    pub fn canceller(&self) -> Canceller {
+        Canceller {
+            opts: self.conn.opts().clone(),
+            thread_id: self.conn.id(),
+        }
+    }
+
+    pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
+        if self.access == Access::ReadOnly {
+            self.guard(sql).await?;
+        }
+
+        let canceller = self.canceller();
+        let droppable = self.access == Access::ReadOnly || only_reads(sql);
+        let mut result = self
+            .conn
+            .query_iter(sql)
+            .await
+            .map_err(|error| db_error(error, sql))?;
+        let columns: Vec<Column> = result
+            .columns_ref()
+            .iter()
+            .map(|column| Column {
+                name: column.name_str().into_owned(),
+                type_name: type_name(column.column_type(), column.character_set()).to_string(),
+            })
+            .collect();
+        let binary: Vec<bool> = result
+            .columns_ref()
+            .iter()
+            .map(|column| is_binary(column.column_type(), column.character_set()))
+            .collect();
+        if columns.is_empty() {
+            let affected = result.affected_rows();
+            result
+                .drop_result()
+                .await
+                .map_err(|error| db_error(error, sql))?;
+            return Ok(Some(affected));
+        }
+        sink.columns(columns).await;
+
+        let mut canceller = Some(canceller);
+        loop {
+            match result.next().await {
+                Ok(Some(row)) => {
+                    let cells = row
+                        .unwrap()
+                        .into_iter()
+                        .zip(&binary)
+                        .map(|(value, binary)| cell(value, *binary))
+                        .collect();
+                    if !sink.row(cells).await
+                        && droppable
+                        && let Some(canceller) = canceller.take()
+                    {
+                        canceller.cancel().await;
+                    }
+                }
+                Ok(None) => break,
+                Err(Error::Server(_)) if sink.stopped() => return Ok(None),
+                Err(error) => return Err(db_error(error, sql)),
+            }
+        }
+        match result.drop_result().await {
+            Err(Error::Server(_)) if sink.stopped() => Ok(None),
+            Err(error) => Err(db_error(error, sql)),
+            Ok(()) => Ok(None),
+        }
+    }
+
+    async fn guard(&mut self, sql: &str) -> Result<(), DbError> {
+        // The driver always allows several statements in one text; a prepare on the server does not,
+        // and it refuses START TRANSACTION, which would override the session's mode
+        let statement = self
+            .conn
+            .prep(sql)
+            .await
+            .map_err(|error| db_error(error, sql))?;
+        self.conn
+            .close(statement)
+            .await
+            .map_err(|error| db_error(error, sql))?;
+
+        for step in ["ROLLBACK", "SET SESSION TRANSACTION READ ONLY"] {
+            self.conn
+                .query_drop(step)
+                .await
+                .map_err(|error| db_error(error, ""))?;
+        }
+
+        Ok(())
+    }
+}
+
+fn cell(value: Value, binary: bool) -> Cell {
+    match value {
+        Value::NULL => Cell::Null,
+        Value::Bytes(bytes) if binary => Cell::bytes(&bytes),
+        Value::Bytes(bytes) => Cell::text(&String::from_utf8_lossy(&bytes)),
+        value => Cell::text(value.as_sql(true).trim_matches('\'')),
+    }
+}
+
+fn is_binary(column_type: ColumnType, charset: u16) -> bool {
+    use ColumnType::*;
+
+    match column_type {
+        MYSQL_TYPE_BIT | MYSQL_TYPE_GEOMETRY => true,
+        MYSQL_TYPE_VARCHAR
+        | MYSQL_TYPE_VAR_STRING
+        | MYSQL_TYPE_STRING
+        | MYSQL_TYPE_TINY_BLOB
+        | MYSQL_TYPE_MEDIUM_BLOB
+        | MYSQL_TYPE_LONG_BLOB
+        | MYSQL_TYPE_BLOB => charset == BINARY_CHARSET,
+        _ => false,
+    }
+}
+
+fn type_name(column_type: ColumnType, charset: u16) -> &'static str {
+    use ColumnType::*;
+
+    let binary = is_binary(column_type, charset);
+    match column_type {
+        MYSQL_TYPE_TINY => "tinyint",
+        MYSQL_TYPE_SHORT => "smallint",
+        MYSQL_TYPE_INT24 => "mediumint",
+        MYSQL_TYPE_LONG => "int",
+        MYSQL_TYPE_LONGLONG => "bigint",
+        MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => "decimal",
+        MYSQL_TYPE_FLOAT => "float",
+        MYSQL_TYPE_DOUBLE => "double",
+        MYSQL_TYPE_BIT => "bit",
+        MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => "date",
+        MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => "time",
+        MYSQL_TYPE_DATETIME | MYSQL_TYPE_DATETIME2 => "datetime",
+        MYSQL_TYPE_TIMESTAMP | MYSQL_TYPE_TIMESTAMP2 => "timestamp",
+        MYSQL_TYPE_YEAR => "year",
+        MYSQL_TYPE_JSON => "json",
+        MYSQL_TYPE_ENUM => "enum",
+        MYSQL_TYPE_SET => "set",
+        MYSQL_TYPE_GEOMETRY => "geometry",
+        MYSQL_TYPE_STRING if binary => "binary",
+        MYSQL_TYPE_STRING => "char",
+        MYSQL_TYPE_VARCHAR | MYSQL_TYPE_VAR_STRING if binary => "varbinary",
+        MYSQL_TYPE_VARCHAR | MYSQL_TYPE_VAR_STRING => "varchar",
+        MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BLOB
+            if binary =>
+        {
+            "blob"
+        }
+        MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_BLOB => {
+            "text"
+        }
+        _ => "",
+    }
+}
+
+fn db_error(error: Error, sql: &str) -> DbError {
+    let Error::Server(server) = error else {
+        return DbError::lost(error.to_string());
+    };
+
+    // MySQL names the place only by quoting the text that follows it
+    let position = server
+        .message
+        .split_once("near '")
+        .and_then(|(_, rest)| rest.rsplit_once("' at line"))
+        .filter(|(near, _)| !near.is_empty())
+        .and_then(|(near, _)| {
+            // The quote runs to the end of the statement, or stops after 80 characters
+            sql.strip_suffix(near)
+                .map(str::len)
+                .or_else(|| sql.find(near))
+        });
+
+    DbError {
+        position,
+        code: Some(server.code.to_string()),
+        message: server.message,
+        ..DbError::default()
+    }
+}

@@ -1,0 +1,190 @@
+use std::time::{Duration, Instant};
+
+use tokio::sync::{mpsc, watch};
+
+use super::{DbError, MAX_CELL_BYTES};
+
+const HOLD: Duration = Duration::from_secs(30);
+const BATCH_ROWS: usize = 200;
+const BATCH_AGE: Duration = Duration::from_millis(50);
+const BATCHES_IN_FLIGHT: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    pub name: String,
+    pub type_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Null,
+    Text(String),
+    CutText { head: String, len: usize },
+    Bytes { head: Vec<u8>, len: usize },
+}
+
+impl Cell {
+    pub(super) fn text(value: &str) -> Self {
+        if value.len() <= MAX_CELL_BYTES {
+            return Self::Text(value.to_string());
+        }
+
+        Self::CutText {
+            head: value[..value.floor_char_boundary(MAX_CELL_BYTES)].to_string(),
+            len: value.len(),
+        }
+    }
+
+    pub(super) fn bytes(value: &[u8]) -> Self {
+        Self::Bytes {
+            head: value[..value.len().min(MAX_CELL_BYTES)].to_vec(),
+            len: value.len(),
+        }
+    }
+}
+
+pub type Row = Vec<Cell>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    Complete { affected: Option<u64> },
+    Stopped,
+    Cancelled,
+    Failed(DbError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Columns(Vec<Column>),
+    Rows(Vec<Row>),
+    LimitReached,
+    Finished(End),
+}
+
+pub struct Run {
+    events: mpsc::Receiver<Event>,
+    more: mpsc::Sender<()>,
+    cancel: watch::Sender<bool>,
+    finished: bool,
+}
+
+impl Run {
+    pub async fn next(&mut self) -> Option<Event> {
+        if self.finished {
+            return None;
+        }
+
+        let event = self.events.recv().await.unwrap_or_else(|| {
+            Event::Finished(End::Failed(DbError::lost("the connection is closed")))
+        });
+        self.finished = matches!(event, Event::Finished(_));
+
+        Some(event)
+    }
+
+    pub fn more(&self) {
+        let _ = self.more.try_send(());
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.send_replace(true);
+    }
+}
+
+pub(super) struct Sink {
+    events: mpsc::Sender<Event>,
+    more: mpsc::Receiver<()>,
+    cancelled: watch::Receiver<bool>,
+    limit: usize,
+    sent: usize,
+    batch: Vec<Row>,
+    flushed: Instant,
+    stopped: bool,
+}
+
+pub(super) fn channel(limit: usize) -> (Run, Sink, watch::Receiver<bool>) {
+    let (events, receive_events) = mpsc::channel(BATCHES_IN_FLIGHT);
+    let (more, wait_more) = mpsc::channel(1);
+    let (cancel, cancelled) = watch::channel(false);
+
+    let run = Run {
+        events: receive_events,
+        more,
+        cancel,
+        finished: false,
+    };
+    let sink = Sink {
+        events,
+        more: wait_more,
+        cancelled: cancelled.clone(),
+        limit: limit.max(1),
+        sent: 0,
+        batch: Vec::new(),
+        flushed: Instant::now(),
+        stopped: false,
+    };
+
+    (run, sink, cancelled)
+}
+
+impl Sink {
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub async fn columns(&mut self, columns: Vec<Column>) {
+        self.send(Event::Columns(columns)).await;
+    }
+
+    // False once no more rows are wanted
+    pub async fn row(&mut self, row: Row) -> bool {
+        if self.stopped {
+            return false;
+        }
+
+        if self.sent == self.limit {
+            // A request left over from an earlier page must not open this one
+            while self.more.try_recv().is_ok() {}
+            self.flush().await;
+            self.send(Event::LimitReached).await;
+
+            let wanted = tokio::select! {
+                more = self.more.recv() => more.is_some(),
+                _ = self.cancelled.wait_for(|cancelled| *cancelled) => false,
+                _ = tokio::time::sleep(HOLD) => false,
+            };
+            if !wanted {
+                self.stopped = true;
+                return false;
+            }
+            self.sent = 0;
+        }
+
+        self.sent += 1;
+        self.batch.push(row);
+        if self.batch.len() >= BATCH_ROWS || self.flushed.elapsed() >= BATCH_AGE {
+            self.flush().await;
+        }
+
+        !self.stopped
+    }
+
+    pub async fn finish(mut self, end: End) {
+        self.flush().await;
+        let _ = self.events.send(Event::Finished(end)).await;
+    }
+
+    async fn flush(&mut self) {
+        self.flushed = Instant::now();
+        if !self.batch.is_empty() {
+            let rows = std::mem::take(&mut self.batch);
+            self.send(Event::Rows(rows)).await;
+        }
+    }
+
+    async fn send(&mut self, event: Event) {
+        if self.events.send(event).await.is_err() {
+            self.stopped = true;
+        }
+    }
+}
