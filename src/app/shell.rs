@@ -3,31 +3,58 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::actions::Confirm;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tree::{TreeEvent, TreeState, tree as kit_tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px, uniform_list,
+    AnyView, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
+    PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, canvas, div, px,
 };
 use rever_ui::{
-    Palette, Panel, Panels, Side, WorkbenchState, empty_state, icon_button, panel_head,
-    panel_title, status_bar, title_bar, window_controls, workbench,
+    Palette, Panel, Panels, PickerItem, PickerPicked, PickerState, Side, WorkbenchState,
+    empty_state, icon_button, panel_head, panel_title, picker, picker_popover, status_bar,
+    text_button, title_bar, workbench,
 };
 
-use super::query_tab::{QueryTab, engine_label, open};
+use super::connection_form::{ConnectionForm, FormEvent};
+use super::dialogs::{Changed, DialogEvent, SaveAs};
+use super::finder::{Finder, FinderEvent, Found, Pick};
+use super::frame_stats::FrameStats;
+use super::query_tab::{QueryTab, Source, file_title, open};
 use super::suggest::SharedCatalog;
-use super::{CloseTab, NewQuery, Opened, Runtime, StopStatement, ToggleTree, starting_access};
-use crate::catalog::{Catalog, ObjectKind};
+use super::tree::{self, Node, TreeRows, connection_row, group_row, schema_row};
+use super::window_controls::window_controls;
+use super::{
+    CloseTab, CloseWindow, FilterTree, NewConnection, NewProject, NewQuery, OpenFinder, OpenFolder,
+    OpenRow, Opened, Quit, RunAll, RunStatement, Runtime, SaveQuery, StopStatement, ToggleTheme,
+    ToggleTree, connection_at, windows,
+};
+use crate::catalog::Catalog;
 use crate::completion::quoted;
-use crate::db::{Access, DbError, Password, Session};
-use crate::project::{Connection, ConnectionKind};
+use crate::db::{Access, DbError, Password, Session, Target};
+use crate::local::{Approval, KnownProject, Local, State};
+use crate::project::{Connection, ConnectionKind, Project};
+use crate::secrets::{Keyring as _, SystemKeyring};
 
+const MESSAGE_CHARS: usize = 500;
 const ROW_HEIGHT: f32 = 26.;
-const INDENT: f32 = 14.;
+const QUERIES_MAX_HEIGHT: f32 = 220.;
 
-enum Schema {
+type Act = fn(&mut Shell, Node, &mut Window, &mut Context<Shell>);
+type ActOnConnection = fn(&mut Shell, usize, &mut Window, &mut Context<Shell>);
+
+pub enum Schema {
     Closed,
     Loading,
     // The session stays open for the tree's next refresh
@@ -35,44 +62,102 @@ enum Schema {
         catalog: Rc<Catalog>,
         _session: Session,
     },
+    // The project file points somewhere the user has not agreed to
+    Changed,
     Failed(DbError),
 }
 
-struct Entry {
-    connection: Connection,
-    access: Access,
-    schema: Schema,
-    shared: SharedCatalog,
+pub struct Entry {
+    pub connection: Connection,
+    // Known for this run only: from the command line, or when the keyring refused it
+    pub password: Option<Password>,
+    pub access: Access,
+    pub schema: Schema,
+    pub shared: SharedCatalog,
+    approval: Option<Approval>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum Node {
-    Connection(usize),
-    Schema(usize, String),
-    Table(usize, usize),
-    Note(usize),
-    Query(usize),
+impl Entry {
+    fn new(connection: Connection, password: Option<Password>, approval: Option<Approval>) -> Self {
+        let access = match &approval {
+            Some(approval) if approval.covers(&connection) => approval.access(),
+            _ => connection.kind.default_access(),
+        };
+
+        Self {
+            connection,
+            password,
+            access,
+            schema: Schema::Closed,
+            shared: Rc::new(RefCell::new(None)),
+            approval,
+        }
+    }
+
+    pub fn is_changed(&self) -> bool {
+        self.approval
+            .as_ref()
+            .is_some_and(|approval| !approval.covers(&self.connection))
+    }
 }
 
-struct TreeRow {
-    node: Node,
-    depth: usize,
-    label: SharedString,
-    detail: Option<SharedString>,
+struct Home {
+    root: PathBuf,
+    project: Arc<Mutex<Project>>,
+    known: KnownProject,
+    local: Local,
+}
+
+enum Overlay {
+    Form(Entity<ConnectionForm>),
+    SaveAs(Entity<SaveAs>),
+    Changed(Entity<Changed>),
+    Finder(Entity<Finder>),
+}
+
+#[derive(Clone)]
+struct DraggedTab {
+    tab_id: EntityId,
+    title: SharedString,
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *cx.global::<Palette>();
+
+        h_flex()
+            .h(px(28.))
+            .px(px(12.))
+            .bg(palette.editor)
+            .border_1()
+            .border_color(palette.line)
+            .text_color(palette.text)
+            .child(self.title.clone())
+    }
 }
 
 pub struct Shell {
     name: SharedString,
     entries: Vec<Entry>,
     queries: Vec<PathBuf>,
-    password: Option<Password>,
-    open: HashSet<Node>,
-    rows: Vec<TreeRow>,
+    home: Option<Home>,
+    projects: Vec<KnownProject>,
+    project_picker: Entity<PickerState>,
+    overlay: Option<(Overlay, Subscription)>,
+    focus_before: Option<FocusHandle>,
+    message: Option<SharedString>,
+    open: HashSet<SharedString>,
+    rows: Rc<TreeRows>,
+    tree: Entity<TreeState>,
+    query_rows: Rc<TreeRows>,
+    query_tree: Entity<TreeState>,
+    filter: Option<Entity<InputState>>,
     tabs: Vec<Entity<QueryTab>>,
     active: usize,
     untitled: usize,
     workbench: Entity<WorkbenchState>,
     focus: FocusHandle,
+    frame_stats: Option<Rc<RefCell<FrameStats>>>,
 }
 
 impl Shell {
@@ -92,48 +177,113 @@ impl Shell {
             )
         });
 
+        let tree = cx.new(|cx| TreeState::new(cx));
+        cx.subscribe_in(&tree, window, Self::on_tree_event).detach();
+        let project_picker = cx.new(|cx| PickerState::new(window, cx));
+        cx.subscribe_in(&project_picker, window, Self::on_project_picked)
+            .detach();
+        cx.observe(&project_picker, |this, picker, cx| {
+            if picker.read(cx).is_open() {
+                this.read_projects(cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        let shell = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            shell
+                .update(cx, |shell, cx| shell.may_close(window, cx))
+                .unwrap_or(true)
+        });
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+
+        let (home, state) = match opened.project {
+            Some(opened) => (
+                Some(Home {
+                    root: opened.project.root().to_path_buf(),
+                    project: Arc::new(Mutex::new(opened.project)),
+                    known: opened.known,
+                    local: opened.local,
+                }),
+                opened.state,
+            ),
+            None => (None, State::default()),
+        };
+        let entries = opened
+            .connections
+            .into_iter()
+            .map(|connection| {
+                let approval = home.as_ref().and_then(|home| {
+                    state
+                        .approval(&home.known.project_id, &connection.connection_id)
+                        .cloned()
+                });
+                Entry::new(connection, opened.password.clone(), approval)
+            })
+            .collect();
+
         let mut this = Self {
             name: opened.name.into(),
-            entries: opened
-                .connections
-                .into_iter()
-                .map(|connection| Entry {
-                    access: starting_access(&connection),
-                    connection,
-                    schema: Schema::Closed,
-                    shared: Rc::new(RefCell::new(None)),
-                })
-                .collect(),
+            entries,
             queries: opened.queries,
-            password: opened.password,
+            home,
+            projects: state.projects,
+            project_picker,
+            overlay: None,
+            focus_before: None,
+            message: None,
             open: HashSet::new(),
-            rows: Vec::new(),
+            rows: Rc::default(),
+            tree,
+            query_rows: Rc::default(),
+            query_tree: cx.new(|cx| TreeState::new(cx)),
+            filter: None,
             tabs: Vec::new(),
             active: 0,
             untitled: 0,
             workbench,
-            focus: cx.focus_handle(),
+            focus,
+            frame_stats: std::env::var_os("UNIDB_FRAME_STATS").map(|_| Rc::default()),
         };
-        this.build_rows();
         if this.entries.len() == 1 {
-            this.toggle(Node::Connection(0), window, cx);
-            this.new_query(window, cx);
+            this.connect(0, window, cx);
+            if !this.entries[0].is_changed() {
+                this.new_query(0, window, cx);
+            }
         }
+        this.build_tree(cx);
+        this.build_queries(cx);
 
         this
     }
 
     fn connect(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.open.insert(connection_row(index));
+        if self.entries[index].is_changed() {
+            self.entries[index].schema = Schema::Changed;
+            self.open_changed(index, window, cx);
+            return;
+        }
+
         let runtime = cx.global::<Runtime>().0.clone();
         let entry = &mut self.entries[index];
         entry.schema = Schema::Loading;
-        let target = entry.connection.target.clone();
-        let engine = target.engine();
-        let password = self.password.clone();
+        let connection = entry.connection.clone();
+        let engine = connection.target.engine();
+        let password = entry.password.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             // The tree only reads, whatever the connection allows
-            let loaded = match open(runtime, target, password, Access::ReadOnly).await {
+            let loaded = match open(
+                runtime,
+                connection.clone(),
+                password,
+                Access::ReadOnly,
+                None,
+            )
+            .await
+            {
                 Ok(session) => Catalog::load(&session, engine)
                     .await
                     .map(|catalog| (session, Rc::new(catalog))),
@@ -141,11 +291,16 @@ impl Shell {
             };
             this.update(cx, |this, cx| {
                 let entry = &mut this.entries[index];
+                // Edited while the old one was loading
+                if entry.connection != connection {
+                    return;
+                }
                 entry.schema = match loaded {
                     Ok((session, catalog)) => {
                         entry.shared.replace(Some((engine, catalog.clone())));
+                        this.open.insert(schema_row(index, &catalog.current_schema));
                         this.open
-                            .insert(Node::Schema(index, catalog.current_schema.clone()));
+                            .insert(group_row(index, &catalog.current_schema, "Tables"));
                         Schema::Loaded {
                             catalog,
                             _session: session,
@@ -153,7 +308,11 @@ impl Shell {
                     }
                     Err(error) => Schema::Failed(error),
                 };
-                this.build_rows();
+                if matches!(entry.schema, Schema::Loaded { .. }) && entry.approval.is_none() {
+                    let access = entry.access;
+                    this.approve(index, access, cx);
+                }
+                this.build_tree(cx);
                 cx.notify();
             })
             .ok();
@@ -161,97 +320,560 @@ impl Shell {
         .detach();
     }
 
-    fn build_rows(&mut self) {
-        let mut rows = Vec::new();
-        for (index, entry) in self.entries.iter().enumerate() {
-            let node = Node::Connection(index);
-            let is_open = self.open.contains(&node);
-            rows.push(TreeRow {
-                node,
-                depth: 0,
-                label: entry.connection.name.clone().into(),
-                detail: Some(engine_label(entry.connection.target.engine()).into()),
-            });
-            if !is_open {
-                continue;
-            }
+    fn approve(&mut self, index: usize, access: Access, cx: &mut Context<Self>) {
+        let entry = &mut self.entries[index];
+        let approval = Approval::new(&entry.connection, access);
+        entry.approval = Some(approval.clone());
+        entry.access = access;
+        let Some(home) = &self.home else {
+            return;
+        };
 
-            let catalog = match &entry.schema {
-                Schema::Closed => continue,
-                Schema::Loading => {
-                    rows.push(note(index, "Connecting…".to_string()));
-                    continue;
-                }
-                Schema::Failed(error) => {
-                    rows.push(note(index, error.message.clone()));
-                    continue;
-                }
-                Schema::Loaded { catalog, .. } => catalog,
-            };
-            let mut schema: Option<(&str, bool)> = None;
-            for (table_index, table) in catalog.tables.iter().enumerate() {
-                if schema.is_none_or(|(name, _)| name != table.schema) {
-                    let node = Node::Schema(index, table.schema.clone());
-                    schema = Some((&table.schema, self.open.contains(&node)));
-                    rows.push(TreeRow {
-                        node,
-                        depth: 1,
-                        label: table.schema.clone().into(),
-                        detail: None,
-                    });
-                }
-                if schema.is_some_and(|(_, is_open)| is_open) {
-                    rows.push(TreeRow {
-                        node: Node::Table(index, table_index),
-                        depth: 2,
-                        label: table.name.clone().into(),
-                        detail: table.estimated_rows.map(|rows| short(rows).into()),
-                    });
-                }
+        let local = home.local.clone();
+        let project_id = home.known.project_id.clone();
+        let connection_id = entry.connection.connection_id.clone();
+        let work = cx.background_spawn(async move {
+            local.update(|state| state.approve(&project_id, &connection_id, approval))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = work.await {
+                this.update(cx, |this, cx| this.show(format!("{error:#}"), cx))
+                    .ok();
             }
-        }
-        rows.extend(self.queries.iter().enumerate().map(|(index, path)| {
-            TreeRow {
-                node: Node::Query(index),
-                depth: 0,
-                label: path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-                    .into(),
-                detail: None,
-            }
-        }));
-        self.rows = rows;
+        })
+        .detach();
     }
 
-    fn toggle(&mut self, node: Node, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.open.remove(&node) {
-            self.open.insert(node.clone());
-            if let Node::Connection(index) = node
-                && matches!(
-                    self.entries[index].schema,
-                    Schema::Closed | Schema::Failed(_)
+    fn show(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        let message: String = message.into().chars().take(MESSAGE_CHARS).collect();
+        self.message = Some(message.into());
+        cx.notify();
+    }
+
+    fn set_overlay(
+        &mut self,
+        overlay: Overlay,
+        subscription: Subscription,
+        previous: Option<FocusHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_none() {
+            self.focus_before = previous;
+        }
+        self.overlay = Some((overlay, subscription));
+        cx.notify();
+    }
+
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = None;
+        self.focus_before
+            .take()
+            .unwrap_or(self.focus.clone())
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_changed(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = &self.entries[index];
+        let Some(approval) = entry.approval.clone() else {
+            return;
+        };
+
+        let connection = entry.connection.clone();
+        let previous = window.focused(cx);
+        let dialog = cx.new(|cx| Changed::new(index, connection, &approval, window, cx));
+        let subscription = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, dialog, event: &DialogEvent<Option<Password>>, window, cx| {
+                let index = dialog.read(cx).index;
+                this.close_overlay(window, cx);
+                if let DialogEvent::Done(password) = event {
+                    let access = this.entries[index].connection.kind.default_access();
+                    this.entries[index].password = password.clone();
+                    this.approve(index, access, cx);
+                    this.store_password(index, password.clone(), cx);
+                    this.sync_tabs(index, cx);
+                    this.refresh(index, window, cx);
+                }
+            },
+        );
+        self.set_overlay(Overlay::Changed(dialog), subscription, previous, cx);
+    }
+
+    // The entry keeps the password itself, so a keyring that refuses costs nothing until the restart
+    fn store_password(&mut self, index: usize, password: Option<Password>, cx: &mut Context<Self>) {
+        let Some(password) = password.filter(|_| self.home.is_some()) else {
+            return;
+        };
+
+        let account = self.entries[index].connection.keyring_account();
+        let work = cx.background_spawn(async move { SystemKeyring.set(&account, &password) });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = work.await {
+                this.update(cx, |this, cx| {
+                    this.show(format!("The password is not stored: {error}"), cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    // Open tabs follow the connection they were made for
+    fn sync_tabs(&mut self, index: usize, cx: &mut Context<Self>) {
+        let entry = &self.entries[index];
+        for tab in &self.tabs {
+            tab.update(cx, |tab, cx| {
+                if tab.connection.connection_id == entry.connection.connection_id {
+                    tab.connect_to(entry, cx);
+                }
+            });
+        }
+    }
+
+    pub fn ask_approval(
+        &mut self,
+        connection_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.connection.connection_id == connection_id);
+        if let Some(index) = index {
+            self.open_changed(index, window, cx);
+        }
+    }
+
+    pub fn connection_names(&self) -> Vec<(String, SharedString)> {
+        self.entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.connection.connection_id.clone(),
+                    entry.connection.name.clone().into(),
                 )
-            {
-                self.connect(index, window, cx);
+            })
+            .collect()
+    }
+
+    pub fn connect_tab(&mut self, tab_id: EntityId, index: usize, cx: &mut Context<Self>) {
+        let tab = self.tabs.iter().find(|tab| tab.entity_id() == tab_id);
+        if let (Some(tab), Some(entry)) = (tab, self.entries.get(index)) {
+            tab.update(cx, |tab, cx| tab.connect_to(entry, cx));
+        }
+    }
+
+    fn read_projects(&mut self, cx: &mut Context<Self>) {
+        let work = cx.background_spawn(async {
+            let mut projects = Local::system()?.read()?.projects;
+            projects.retain(|known| known.root.is_dir());
+            anyhow::Ok(projects)
+        });
+        cx.spawn(async move |this, cx| {
+            let projects = work.await;
+            this.update(cx, |this, cx| match projects {
+                Ok(projects) => {
+                    this.projects = projects;
+                    cx.notify();
+                }
+                Err(error) => this.show(format!("{error:#}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn on_project_picked(
+        &mut self,
+        _: &Entity<PickerState>,
+        picked: &PickerPicked,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match (picked.section, picked.row) {
+            (0, row) => {
+                if let Some(known) = self.projects.get(row) {
+                    self.open_project(known.root.clone(), cx);
+                }
+            }
+            (_, 0) => self.new_project(cx),
+            _ => self.open_folder(window, cx),
+        }
+    }
+
+    fn open_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        windows::open_project(root, cx, move |message, cx| {
+            this.update(cx, |this, cx| this.show(message, cx)).ok();
+        });
+    }
+
+    fn new_project(&mut self, cx: &mut Context<Self>) {
+        let work = cx.background_spawn(async { Local::system()?.new_project() });
+        cx.spawn(async move |this, cx| {
+            let root = work.await;
+            this.update(cx, |this, cx| match root {
+                Ok(root) => this.open_project(root, cx),
+                Err(error) => this.show(format!("{error:#}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn choose_path(
+        &mut self,
+        is_folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        chosen: fn(&mut Self, PathBuf, &mut Window, &mut Context<Self>),
+    ) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: !is_folder,
+            directories: is_folder,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = paths.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(paths) => {
+                    if let Some(path) = paths.into_iter().flatten().next() {
+                        chosen(this, path, window, cx);
+                    }
+                }
+                Err(error) => this.show(format!("{error:#}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_path(true, window, cx, |this, root, _, cx| {
+            this.open_project(root, cx);
+        });
+    }
+
+    fn open_sqlite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_path(false, window, cx, |this, path, window, cx| {
+            let connection = Connection {
+                connection_id: uuid::Uuid::new_v4().to_string(),
+                name: file_title(&path).to_string(),
+                kind: ConnectionKind::Local,
+                target: Target::Sqlite(path),
+            };
+            this.save_connection(connection, None, Access::Write, window, cx);
+        });
+    }
+
+    fn paste_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let address = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(|text| text.trim().to_string())
+            .filter(|text| text.contains("://"));
+        let Some(address) = address else {
+            self.show("The clipboard holds no database address", cx);
+            return;
+        };
+
+        match connection_at(&address) {
+            Ok((connection, password)) => {
+                self.message = None;
+                let access = connection.kind.default_access();
+                self.show_form(Some((connection, access)), password, window, cx);
+            }
+            Err(error) => self.show(format!("{error:#}"), cx),
+        }
+    }
+
+    // For a database opened by its address
+    fn save_to_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_path(true, window, cx, |this, root, _, cx| {
+            let Some(entry) = this.entries.first() else {
+                return;
+            };
+            let connection = entry.connection.clone();
+            let password = entry.password.clone();
+            let target_root = root.clone();
+            let work = cx.background_spawn(async move {
+                Project::open(&target_root)?.save_connection(connection.clone())?;
+                if let Some(password) = password {
+                    SystemKeyring.set(&connection.keyring_account(), &password)?;
+                }
+                anyhow::Ok(())
+            });
+            cx.spawn(async move |this, cx| {
+                let saved = work.await;
+                this.update(cx, |this, cx| {
+                    if let Err(error) = saved {
+                        this.show(format!("{error:#}"), cx);
+                    }
+                    this.open_project(root, cx);
+                })
+                .ok();
+            })
+            .detach();
+        });
+    }
+
+    fn open_form(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = index.and_then(|index| self.entries.get(index));
+        let connection = entry.map(|entry| (entry.connection.clone(), entry.access));
+        let password = entry.and_then(|entry| entry.password.clone());
+        self.show_form(connection, password, window, cx);
+    }
+
+    fn show_form(
+        &mut self,
+        connection: Option<(Connection, Access)>,
+        password: Option<Password>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(home) = &self.home else {
+            return;
+        };
+
+        let root = home.root.clone();
+        let previous = window.focused(cx);
+        let form = cx.new(|cx| ConnectionForm::new(root, connection, password, window, cx));
+        let subscription =
+            cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
+                FormEvent::Closed => this.close_overlay(window, cx),
+                FormEvent::Save {
+                    connection,
+                    password,
+                    access,
+                } => this.save_connection(
+                    connection.as_ref().clone(),
+                    password.clone(),
+                    *access,
+                    window,
+                    cx,
+                ),
+            });
+        self.set_overlay(Overlay::Form(form), subscription, previous, cx);
+    }
+
+    fn fail_form(&mut self, message: String, cx: &mut Context<Self>) {
+        match &self.overlay {
+            Some((Overlay::Form(form), _)) => form.update(cx, |form, cx| form.fail(message, cx)),
+            _ => self.show(message, cx),
+        }
+    }
+
+    fn save_connection(
+        &mut self,
+        connection: Connection,
+        password: Option<Password>,
+        access: Access,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(home) = &self.home else {
+            return;
+        };
+
+        let project = home.project.clone();
+        let saved = connection.clone();
+        let work = cx.background_spawn(async move {
+            project
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .save_connection(saved)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            this.update_in(cx, |this, window, cx| {
+                if let Err(error) = result {
+                    this.fail_form(format!("{error:#}"), cx);
+                    return;
+                }
+
+                let entry = Entry::new(connection, password.clone(), None);
+                let connection_id = &entry.connection.connection_id;
+                let existing = this
+                    .entries
+                    .iter()
+                    .position(|other| other.connection.connection_id == *connection_id);
+                let index = existing.unwrap_or(this.entries.len());
+                if index < this.entries.len() {
+                    this.entries[index] = entry;
+                } else {
+                    this.entries.push(entry);
+                }
+                if matches!(this.overlay, Some((Overlay::Form(_), _))) {
+                    this.close_overlay(window, cx);
+                }
+                this.approve(index, access, cx);
+                this.store_password(index, password, cx);
+                this.sync_tabs(index, cx);
+                this.refresh(index, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn remove_connection(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(home), Some(entry)) = (&self.home, self.entries.get(index)) else {
+            return;
+        };
+
+        let project = home.project.clone();
+        let connection = entry.connection.clone();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Remove {}?", connection.name),
+            Some("The database itself stays as it is."),
+            &[PromptButton::ok("Remove"), PromptButton::cancel("Cancel")],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+
+            let connection_id = connection.connection_id.clone();
+            let removed = cx
+                .background_spawn(async move {
+                    project
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove_connection(&connection.connection_id)?;
+                    SystemKeyring.delete(&connection.keyring_account()).ok();
+                    anyhow::Ok(())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match removed {
+                    Ok(()) => this
+                        .entries
+                        .retain(|entry| entry.connection.connection_id != connection_id),
+                    Err(error) => this.show(format!("{error:#}"), cx),
+                }
+                // Rows are named by place, and the places have moved
+                this.open.clear();
+                this.build_tree(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn build_queries(&mut self, cx: &mut Context<Self>) {
+        if self.home.is_none() {
+            return;
+        }
+
+        let (items, rows) = tree::build_queries(&self.queries);
+        self.query_rows = rows;
+        self.query_tree
+            .update(cx, |tree, cx| tree.set_items(items, cx));
+    }
+
+    fn toggle_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter.take().is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+            input.update(cx, |input, cx| input.focus(window, cx));
+            cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.build_tree(cx);
+                }
+            })
+            .detach();
+            self.filter = Some(input);
+        }
+        self.build_tree(cx);
+        cx.notify();
+    }
+
+    fn build_tree(&mut self, cx: &mut Context<Self>) {
+        let filter = self
+            .filter
+            .as_ref()
+            .map(|filter| filter.read(cx).value())
+            .unwrap_or_default();
+        let (items, rows) = tree::build(&self.entries, &filter, &self.open);
+        self.rows = rows;
+        self.tree.update(cx, |tree, cx| {
+            let selected = tree.selected_item().map(|item| item.id.clone());
+            tree.set_items(items, cx);
+            let index = selected.and_then(|row_id| tree.index_of(&row_id));
+            tree.set_selected_index(index, cx);
+        });
+    }
+
+    fn on_tree_event(
+        &mut self,
+        _: &Entity<TreeState>,
+        event: &TreeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TreeEvent::Collapsed(row_id) => {
+                self.open.remove(row_id);
+            }
+            TreeEvent::Expanded(row_id) => {
+                self.open.insert(row_id.clone());
+                if let Some(Node::Connection(index)) = self.rows.get(row_id).map(|row| row.node)
+                    && matches!(
+                        self.entries[index].schema,
+                        Schema::Closed | Schema::Failed(_) | Schema::Changed
+                    )
+                {
+                    self.refresh(index, window, cx);
+                }
             }
         }
-        self.build_rows();
-        cx.notify();
+    }
+
+    fn refresh(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect(index, window, cx);
+        self.build_tree(cx);
+    }
+
+    fn open_row(&mut self, is_query: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (tree, rows) = if is_query {
+            (&self.query_tree, &self.query_rows)
+        } else {
+            (&self.tree, &self.rows)
+        };
+        let Some(entry) = tree.read(cx).selected_entry() else {
+            return;
+        };
+        if entry.is_folder() {
+            window.dispatch_action(Box::new(Confirm { secondary: false }), cx);
+        } else if let Some(node) = rows.get(&entry.item().id).map(|row| row.node) {
+            self.pick(node, window, cx);
+        }
     }
 
     fn pick(&mut self, node: Node, window: &mut Window, cx: &mut Context<Self>) {
         match node {
-            Node::Connection(_) | Node::Schema(..) => self.toggle(node, window, cx),
+            Node::Connection(_) | Node::Schema | Node::Group | Node::Object => {}
             Node::Note(index) => {
-                if matches!(self.entries[index].schema, Schema::Failed(_)) {
-                    self.connect(index, window, cx);
-                    self.build_rows();
-                    cx.notify();
+                if matches!(
+                    self.entries[index].schema,
+                    Schema::Failed(_) | Schema::Changed
+                ) {
+                    self.refresh(index, window, cx);
                 }
             }
-            Node::Table(index, table_index) => {
+            Node::Scratchpad => self.open_scratchpad(window, cx),
+            Node::Table {
+                entry: index,
+                table: table_index,
+            } => {
                 let entry = &self.entries[index];
                 let Schema::Loaded { catalog, .. } = &entry.schema else {
                     return;
@@ -264,29 +886,290 @@ impl Shell {
                     quoted(&table.name, engine)
                 );
                 let title = table.name.clone();
-                let tab = self.add_tab(index, title, &sql, window, cx);
+                let tab = self.add_tab(index, title, Source::Untitled, &sql, window, cx);
                 tab.update(cx, |tab, cx| tab.run(window, cx));
             }
             Node::Query(index) => {
-                let path = &self.queries[index];
-                let title = self
-                    .rows
-                    .iter()
-                    .find(|row| row.node == node)
-                    .map(|row| row.label.clone())
-                    .unwrap_or_default();
-                match std::fs::read_to_string(path) {
-                    Ok(text) if !self.entries.is_empty() => {
-                        self.add_tab(self.current_entry(cx), title, &text, window, cx);
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        // ponytail: shown in the title only, a message strip comes with saving
-                        window.set_window_title(&format!("{}: {error}", path.display()));
-                    }
-                }
+                let path = self.queries[index].clone();
+                self.open_file(Source::File(path), window, cx);
             }
         }
+    }
+
+    fn open_scratchpad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(home) = &self.home {
+            let path = home.local.scratchpad(&home.known.project_id);
+            self.open_file(Source::Scratchpad(path), window, cx);
+        }
+    }
+
+    fn open_file(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        let (Source::File(path) | Source::Scratchpad(path)) = &source else {
+            return;
+        };
+        if self.entries.is_empty() {
+            self.show("Add a connection first", cx);
+            return;
+        }
+
+        let is_open = |tab: &Entity<QueryTab>| match &tab.read(cx).source {
+            Source::File(other) | Source::Scratchpad(other) => other == path,
+            Source::Untitled => false,
+        };
+        if let Some(index) = self.tabs.iter().position(is_open) {
+            self.activate(index, window, cx);
+            return;
+        }
+
+        let path = path.clone();
+        let is_scratchpad = matches!(source, Source::Scratchpad(_));
+        let work = cx.background_spawn(async move {
+            match std::fs::read_to_string(&path) {
+                Err(error) if is_scratchpad && error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(String::new())
+                }
+                text => text.map_err(|error| format!("{}: {error}", path.display())),
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let text = work.await;
+            this.update_in(cx, |this, window, cx| match text {
+                Ok(text) => {
+                    let title = match &source {
+                        Source::File(path) => file_title(path),
+                        _ => "Scratchpad".into(),
+                    };
+                    this.add_tab(this.current_entry(cx), title, source, &text, window, cx);
+                }
+                Err(message) => this.show(message, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn save_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active).cloned() else {
+            return;
+        };
+        if !tab.update(cx, |tab, cx| tab.save(cx)) {
+            self.name_query(tab, false, window, cx);
+        }
+    }
+
+    fn name_query(
+        &mut self,
+        tab: Entity<QueryTab>,
+        closes: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.home.is_none() {
+            self.show("Save the connection to a project first", cx);
+            return;
+        }
+
+        let previous = window.focused(cx);
+        let dialog = cx.new(|cx| SaveAs::new(window, cx));
+        let subscription = cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, dialog, event: &DialogEvent<SharedString>, window, cx| match event {
+                DialogEvent::Closed => this.close_overlay(window, cx),
+                DialogEvent::Done(name) => {
+                    this.write_query(&tab, dialog, name, closes, window, cx);
+                }
+            },
+        );
+        self.set_overlay(Overlay::SaveAs(dialog), subscription, previous, cx);
+    }
+
+    fn write_query(
+        &mut self,
+        tab: &Entity<QueryTab>,
+        dialog: &Entity<SaveAs>,
+        name: &str,
+        closes: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(home) = &self.home else {
+            return;
+        };
+
+        let text = tab.read(cx).text(cx);
+        let project = home.project.clone();
+        let name = name.to_string();
+        let written = text.clone();
+        let work = cx.background_spawn(async move {
+            let project = project.lock().unwrap_or_else(PoisonError::into_inner);
+            let path = project.new_query(&name, &written)?;
+            anyhow::Ok((path, project.queries()?))
+        });
+        let tab = tab.clone();
+        let dialog = dialog.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = work.await;
+            this.update_in(cx, |this, window, cx| match saved {
+                Ok((path, queries)) => {
+                    this.queries = queries;
+                    this.build_queries(cx);
+                    tab.update(cx, |tab, cx| tab.saved_as(path, text, cx));
+                    this.close_overlay(window, cx);
+                    if closes {
+                        let place = this.tabs.iter().position(|other| *other == tab);
+                        if let Some(index) = place {
+                            this.remove_tab(index, window, cx);
+                        }
+                    }
+                }
+                Err(error) => {
+                    dialog.update(cx, |dialog, cx| dialog.fail(format!("{error:#}"), cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        for tab in &self.tabs {
+            tab.update(cx, |tab, cx| {
+                if matches!(tab.source, Source::Scratchpad(_)) {
+                    tab.flush(cx).ok();
+                }
+            });
+        }
+        let unsaved: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.read(cx).is_dirty())
+            .map(|tab| tab.read(cx).title.to_string())
+            .collect();
+        if unsaved.is_empty() {
+            return true;
+        }
+
+        window.activate_window();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Close without saving?",
+            Some(&unsaved.join(", ")),
+            &[PromptButton::ok("Close"), PromptButton::cancel("Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |_, cx| {
+            if answer.await == Ok(0) {
+                cx.update(|window, _| window.remove_window()).ok();
+            }
+        })
+        .detach();
+
+        false
+    }
+
+    fn open_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            return;
+        }
+
+        let mut all = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            let Schema::Loaded { catalog, .. } = &entry.schema else {
+                continue;
+            };
+            let is_production = entry.connection.kind == ConnectionKind::Production;
+            all.extend(
+                catalog
+                    .tables
+                    .iter()
+                    .enumerate()
+                    .map(|(place, table)| Found {
+                        icon: Lucide::Table2,
+                        label: table.name.clone().into(),
+                        detail: if table.schema == catalog.current_schema {
+                            entry.connection.name.clone().into()
+                        } else {
+                            format!("{}, {}", table.schema, entry.connection.name).into()
+                        },
+                        is_production,
+                        pick: Pick::Table {
+                            entry: index,
+                            table: place,
+                        },
+                    }),
+            );
+        }
+        let plain = |icon, label: SharedString, pick| Found {
+            icon,
+            label,
+            detail: SharedString::default(),
+            is_production: false,
+            pick,
+        };
+        all.extend(
+            self.queries
+                .iter()
+                .enumerate()
+                .map(|(index, path)| plain(Lucide::FileCode, file_title(path), Pick::Query(index))),
+        );
+        if self.home.is_some() {
+            all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
+        }
+        let commands: [(&str, Box<dyn gpui_kit::Action>); 14] = [
+            ("Query: Run", Box::new(RunStatement)),
+            ("Query: Run all", Box::new(RunAll)),
+            ("Query: Stop", Box::new(StopStatement)),
+            ("Query: New", Box::new(NewQuery)),
+            ("Query: Save", Box::new(SaveQuery)),
+            ("Tab: Close", Box::new(CloseTab)),
+            ("Connection: New…", Box::new(NewConnection)),
+            ("Project: New", Box::new(NewProject)),
+            ("Project: Open folder…", Box::new(OpenFolder)),
+            ("View: Databases", Box::new(ToggleTree)),
+            ("View: Switch theme", Box::new(ToggleTheme)),
+            ("Window: Close", Box::new(CloseWindow)),
+            ("Quit", Box::new(Quit)),
+            ("Tables: Filter", Box::new(FilterTree)),
+        ];
+        all.extend(
+            commands.into_iter().map(|(label, action)| {
+                plain(Lucide::Terminal, label.into(), Pick::Command(action))
+            }),
+        );
+
+        let previous = window.focused(cx);
+        let finder = cx.new(|cx| Finder::new(all, window, cx));
+        let subscription = cx.subscribe_in(&finder, window, |this, finder, event, window, cx| {
+            if let FinderEvent::NewQuery(index) = event
+                && let Pick::Table { entry, .. } = finder.read(cx).all[*index].pick
+            {
+                this.close_overlay(window, cx);
+                this.new_query(entry, window, cx);
+                return;
+            }
+            let picked = match event {
+                FinderEvent::Closed | FinderEvent::NewQuery(_) => None,
+                FinderEvent::Picked(index) => Some((finder.read(cx).all.clone(), *index)),
+            };
+            this.close_overlay(window, cx);
+            let Some((all, index)) = picked else {
+                return;
+            };
+            match &all[index].pick {
+                Pick::Table { entry, table } => {
+                    let node = Node::Table {
+                        entry: *entry,
+                        table: *table,
+                    };
+                    this.pick(node, window, cx);
+                }
+                Pick::Query(index) => this.pick(Node::Query(*index), window, cx),
+                Pick::Scratchpad => this.open_scratchpad(window, cx),
+                Pick::Command(action) => window.dispatch_action(action.boxed_clone(), cx),
+            }
+        });
+        self.set_overlay(Overlay::Finder(finder), subscription, previous, cx);
     }
 
     fn current_entry(&self, cx: &Context<Self>) -> usize {
@@ -301,34 +1184,28 @@ impl Shell {
             .unwrap_or(0)
     }
 
-    fn new_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.entries.is_empty() {
+    fn new_query(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.entries.len() {
             return;
         }
 
         self.untitled += 1;
         let title = format!("Query {}", self.untitled);
-        self.add_tab(self.current_entry(cx), title, "", window, cx);
+        self.add_tab(index, title, Source::Untitled, "", window, cx);
     }
 
     fn add_tab(
         &mut self,
         index: usize,
         title: impl Into<SharedString>,
+        source: Source,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<QueryTab> {
         let entry = &self.entries[index];
-        let connection = entry.connection.clone();
-        let access = entry.access;
-        let shared = entry.shared.clone();
-        let password = self.password.clone();
-        let tab = cx.new(|cx| {
-            QueryTab::new(
-                title, text, connection, access, password, shared, window, cx,
-            )
-        });
+        let shell = cx.weak_entity();
+        let tab = cx.new(|cx| QueryTab::new(title, source, text, entry, shell, window, cx));
         cx.observe(&tab, |_, _, cx| cx.notify()).detach();
         self.tabs.push(tab.clone());
         self.activate(self.tabs.len() - 1, window, cx);
@@ -345,10 +1222,53 @@ impl Shell {
     }
 
     fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
+        let Some(tab) = self.tabs.get(index).cloned() else {
+            return;
+        };
+        if !tab.read(cx).is_dirty() {
+            let flushed = tab.update(cx, |tab, cx| tab.flush(cx));
+            match flushed {
+                Ok(()) => self.remove_tab(index, window, cx),
+                Err(error) => self.show(format!("{error:#}"), cx),
+            }
             return;
         }
 
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Save {}?", tab.read(cx).title),
+            None,
+            &[
+                PromptButton::ok("Save"),
+                PromptButton::new("Discard"),
+                PromptButton::cancel("Cancel"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(index) = this.tabs.iter().position(|other| *other == tab) else {
+                    return;
+                };
+                match answer {
+                    Ok(0) if matches!(tab.read(cx).source, Source::Untitled) => {
+                        this.name_query(tab, true, window, cx);
+                    }
+                    Ok(0) => match tab.update(cx, |tab, cx| tab.flush(cx)) {
+                        Ok(()) => this.remove_tab(index, window, cx),
+                        Err(error) => this.show(format!("{error:#}"), cx),
+                    },
+                    Ok(1) => this.remove_tab(index, window, cx),
+                    _ => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn remove_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.remove(index);
         let next = if index < self.active || self.active == self.tabs.len() {
             self.active.saturating_sub(1)
@@ -361,200 +1281,578 @@ impl Shell {
         self.activate(next, window, cx);
     }
 
-    fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let palette = *cx.global::<Palette>();
+    fn move_tab(&mut self, tab_id: EntityId, to: usize, cx: &mut Context<Self>) {
+        let Some(from) = self.tabs.iter().position(|tab| tab.entity_id() == tab_id) else {
+            return;
+        };
+        let active_id = self.tabs[self.active].entity_id();
 
-        range
-            .filter_map(|index| self.rows.get(index).map(|row| (index, row)))
-            .map(|(index, row)| {
-                let node = row.node.clone();
-                let is_open = self.open.contains(&row.node);
-                let icon = match &row.node {
-                    Node::Connection(_) | Node::Schema(..) if is_open => {
-                        Some(IconName::ChevronDown)
-                    }
-                    Node::Connection(_) | Node::Schema(..) => Some(IconName::ChevronRight),
-                    Node::Table(..) | Node::Note(_) | Node::Query(_) => None,
-                };
-                let is_production = matches!(row.node, Node::Connection(index)
-                    if self.entries[index].connection.kind == ConnectionKind::Production);
-                let is_muted = match &row.node {
-                    Node::Note(_) => true,
-                    Node::Table(index, table) => match &self.entries[*index].schema {
-                        Schema::Loaded { catalog, .. } => {
-                            catalog.tables[*table].kind == ObjectKind::View
-                        }
-                        _ => false,
-                    },
-                    _ => false,
-                };
-
-                h_flex()
-                    .id(("tree-row", index))
-                    .w_full()
-                    .h(px(ROW_HEIGHT))
-                    .pl(px(8. + row.depth as f32 * INDENT))
-                    .pr(px(10.))
-                    .gap(px(6.))
-                    .hover(|row| row.bg(palette.hover))
-                    .child(div().w(px(14.)).flex_none().children(
-                        icon.map(|icon| Icon::new(icon).size(px(14.)).text_color(palette.faint)),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .when(is_muted, |label| label.text_color(palette.muted))
-                            .child(row.label.clone()),
-                    )
-                    .when(is_production, |row| {
-                        row.child(div().size(px(7.)).rounded_full().bg(palette.error))
-                    })
-                    .children(row.detail.clone().map(|detail| {
-                        div()
-                            .flex_none()
-                            .text_size(px(12.))
-                            .text_color(palette.faint)
-                            .child(detail)
-                    }))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.pick(node.clone(), window, cx)),
-                    )
-                    .into_any_element()
-            })
-            .collect()
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to.min(self.tabs.len()), tab);
+        self.active = self
+            .tabs
+            .iter()
+            .position(|tab| tab.entity_id() == active_id)
+            .unwrap_or(0);
+        cx.notify();
     }
 
-    fn tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .child(panel_head(cx).child(panel_title("Databases", cx)))
-            .child(
-                uniform_list(
-                    "tree",
-                    self.rows.len(),
-                    cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
-                )
-                .flex_1()
-                .min_h_0(),
+    // A tab with unsaved text stays: closing many at once must not lose any
+    fn keep_tabs(
+        &mut self,
+        range: Range<usize>,
+        active: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kept) = self
+            .tabs
+            .get(range.start + active.min(range.len() - 1))
+            .cloned()
+        else {
+            return;
+        };
+        let mut place = 0;
+        self.tabs.retain(|tab| {
+            let stays = range.contains(&place)
+                || tab.read(cx).is_dirty()
+                || tab.update(cx, |tab, cx| tab.flush(cx)).is_err();
+            place += 1;
+            stays
+        });
+        let active = self.tabs.iter().position(|tab| *tab == kept).unwrap_or(0);
+        self.activate(active, window, cx);
+    }
+
+    fn tree(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let palette = *cx.global::<Palette>();
+        let has_project = self.home.is_some();
+        let filter = self.filter.as_ref().map(|filter| {
+            div().key_context("TreeFilter").flex_none().p(px(6.)).child(
+                Input::new(filter).prefix(
+                    Icon::new(IconName::Search)
+                        .size(px(14.))
+                        .text_color(palette.faint),
+                ),
             )
+        });
+        let databases = v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                panel_head(cx)
+                    .child(panel_title("Databases", cx))
+                    .child(div().flex_1())
+                    .child(
+                        icon_button("filter", IconName::Search, self.filter.is_some(), cx)
+                            .tooltip("Filter")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_filter(window, cx)),
+                            ),
+                    )
+                    .child(
+                        icon_button("refresh", IconName::RefreshCw, false, cx)
+                            .tooltip("Refresh")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.refresh_all(window, cx)),
+                            ),
+                    )
+                    .when(has_project, |head| {
+                        head.child(
+                            icon_button("new-connection", IconName::Plus, false, cx)
+                                .tooltip("New connection")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_form(None, window, cx)
+                                })),
+                        )
+                    }),
+            )
+            .children(filter)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .on_action(cx.listener(|this, _: &OpenRow, window, cx| {
+                        this.open_row(false, window, cx);
+                    }))
+                    .child(self.rows(&self.tree, &self.rows, cx)),
+            );
+        let queries_height = (self.queries.len() + 1) as f32 * ROW_HEIGHT + 6.;
+        let queries = has_project.then(|| {
+            v_flex()
+                .flex_none()
+                .border_t_1()
+                .border_color(palette.line)
+                .child(
+                    panel_head(cx)
+                        .border_b_0()
+                        .child(panel_title("Queries", cx))
+                        .child(div().flex_1())
+                        .child(
+                            icon_button("new-query-file", IconName::Plus, false, cx)
+                                .tooltip("New query")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.new_query(this.current_entry(cx), window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .h(px(queries_height.min(QUERIES_MAX_HEIGHT)))
+                        .on_action(cx.listener(|this, _: &OpenRow, window, cx| {
+                            this.open_row(true, window, cx);
+                        }))
+                        .child(self.rows(&self.query_tree, &self.query_rows, cx)),
+                )
+        });
+
+        v_flex().size_full().child(databases).children(queries)
+    }
+
+    fn refresh_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for index in 0..self.entries.len() {
+            if matches!(
+                self.entries[index].schema,
+                Schema::Loaded { .. } | Schema::Failed(_)
+            ) {
+                self.refresh(index, window, cx);
+            }
+        }
+
+        let Some(home) = &self.home else {
+            return;
+        };
+        let project = home.project.clone();
+        let work = cx.background_spawn(async move {
+            project
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .queries()
+        });
+        cx.spawn(async move |this, cx| {
+            let queries = work.await;
+            this.update(cx, |this, cx| match queries {
+                Ok(queries) => {
+                    this.queries = queries;
+                    this.build_queries(cx);
+                    cx.notify();
+                }
+                Err(error) => this.show(format!("{error:#}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn rows(
+        &self,
+        tree: &Entity<TreeState>,
+        rows: &Rc<TreeRows>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let rows = rows.clone();
+        let menu_rows = rows.clone();
+        let shell = cx.weak_entity();
+        let menu_shell = cx.weak_entity();
+        let has_project = self.home.is_some();
+
+        kit_tree(tree, move |index, entry, _, _, cx| {
+            let Some(row) = rows.get(&entry.item().id) else {
+                return ListItem::new(index);
+            };
+            let item = tree::row(index, entry, row, cx);
+            if entry.is_folder() {
+                return item;
+            }
+
+            let node = row.node;
+            let shell = shell.clone();
+            item.on_click(move |_, window, cx| {
+                shell
+                    .update(cx, |shell, cx| shell.pick(node, window, cx))
+                    .ok();
+            })
+        })
+        .context_menu(move |_, entry, menu, _, _| {
+            let Some(row) = menu_rows.get(&entry.item().id) else {
+                return menu;
+            };
+            let node = row.node;
+            let name = entry.item().label.to_string();
+            let item = |label: &'static str, run: Act| {
+                let shell = menu_shell.clone();
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    shell
+                        .update(cx, |shell, cx| run(shell, node, window, cx))
+                        .ok();
+                })
+            };
+            let connection_item = |label: &'static str, run: ActOnConnection| {
+                let shell = menu_shell.clone();
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    if let Node::Connection(index) = node {
+                        shell
+                            .update(cx, |shell, cx| run(shell, index, window, cx))
+                            .ok();
+                    }
+                })
+            };
+            let copy = |label: &'static str| {
+                let name = name.clone();
+                PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                })
+            };
+
+            match node {
+                Node::Connection(_) => menu
+                    .item(connection_item("New query", Self::new_query))
+                    .item(
+                        connection_item("Edit…", |shell, index, window, cx| {
+                            shell.open_form(Some(index), window, cx);
+                        })
+                        .disabled(!has_project),
+                    )
+                    .item(connection_item("Refresh", Self::refresh))
+                    .separator()
+                    .item(copy("Copy name"))
+                    .separator()
+                    .item(
+                        connection_item("Remove…", Self::remove_connection).disabled(!has_project),
+                    ),
+                Node::Table { .. } => menu
+                    .item(item("Open rows", Self::pick))
+                    .separator()
+                    .item(copy("Copy name")),
+                Node::Query(_) => menu
+                    .item(item("Open", Self::pick))
+                    .separator()
+                    .item(copy("Copy name")),
+                Node::Scratchpad => menu.item(item("Open", Self::pick)),
+                Node::Schema | Node::Object => menu.item(copy("Copy name")),
+                Node::Group => menu,
+                Node::Note(_) => menu.item(copy("Copy message")),
+            }
+        })
+    }
+
+    fn start_screen(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let action = |id: &'static str, icon: Lucide, label: &'static str| {
+            Button::new(id).ghost().icon(icon).label(label)
+        };
+
+        h_flex().size_full().justify_center().child(
+            v_flex()
+                .items_start()
+                .gap(px(4.))
+                .child(
+                    action("start-connection", Lucide::Plus, "New connection").on_click(
+                        cx.listener(|this, _, window, cx| this.open_form(None, window, cx)),
+                    ),
+                )
+                .child(
+                    action("start-sqlite", Lucide::Database, "Open SQLite file…")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_sqlite(window, cx))),
+                )
+                .child(
+                    action("start-address", Lucide::Link2, "Paste URL").on_click(
+                        cx.listener(|this, _, window, cx| this.paste_address(window, cx)),
+                    ),
+                ),
+        )
+    }
+
+    fn title(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let current = self.home.as_ref().map(|home| &home.root);
+        let home_dir = std::env::home_dir();
+        let projects = self
+            .projects
+            .iter()
+            .map(|known| PickerItem {
+                label: file_title(&known.root),
+                detail: Some(shown_path(&known.root, home_dir.as_deref()).into()),
+                current: Some(&known.root) == current,
+            })
+            .collect();
+        let action = |label: &'static str| PickerItem {
+            label: label.into(),
+            detail: None,
+            current: false,
+        };
+        let switcher = picker_popover(
+            "projects",
+            picker("project", self.name.clone(), cx).font_weight(gpui_kit::FontWeight::SEMIBOLD),
+            &self.project_picker,
+            vec![
+                projects,
+                vec![action("New project"), action("Open folder…")],
+            ],
+            cx,
+        );
+
+        title_bar(cx).child(
+            h_flex()
+                .size_full()
+                .px(px(6.))
+                .gap(px(4.))
+                .child(switcher)
+                .when(self.home.is_none(), |bar| {
+                    bar.child(
+                        text_button("save-to-project", "Save to project…", cx).on_click(
+                            cx.listener(|this, _, window, cx| this.save_to_project(window, cx)),
+                        ),
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    icon_button("finder", IconName::Search, false, cx)
+                        .tooltip_with_action("Command palette", &OpenFinder, None)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_finder(window, cx))),
+                )
+                .child(window_controls(window, cx)),
+        )
+    }
+
+    fn status(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tree_open = self.workbench.read(cx).panels().left.open;
+        let active = self.tabs.get(self.active).map(|tab| tab.read(cx));
+
+        status_bar(cx)
+            .child(
+                icon_button("toggle-tree", Lucide::Database, tree_open, cx)
+                    .tooltip_with_action("Databases", &ToggleTree, None)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.workbench
+                            .update(cx, |state, cx| state.toggle(Side::Left, window, cx))
+                    })),
+            )
+            .children(active.map(|tab| {
+                let is_production = tab.connection.kind == ConnectionKind::Production;
+                h_flex()
+                    .gap(px(6.))
+                    .when(is_production, |row| {
+                        row.child(tree::production_dot(palette))
+                    })
+                    .child(tree::engine_badge(tab.connection.target.engine(), cx))
+                    .child(tab.connection.name.clone())
+            }))
+            .children(
+                active
+                    .filter(|tab| tab.access == Access::ReadOnly)
+                    .map(|_| {
+                        h_flex()
+                            .gap(px(4.))
+                            .child(Icon::new(Lucide::Lock).size(px(12.)))
+                            .child("Read-only")
+                    }),
+            )
+            .child(div().flex_1())
+            .children(active.map(|tab| div().child(tab.position())))
     }
 
     fn tab_strip(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
-            let is_active = index == self.active;
-            let tab = tab.read(cx);
-            let is_production = tab.connection.kind == ConnectionKind::Production;
+        let tabs: Vec<Tab> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                let dragged = DraggedTab {
+                    tab_id: tab.entity_id(),
+                    title: tab.read(cx).title.clone(),
+                };
+                let is_production = tab.read(cx).connection.kind == ConnectionKind::Production;
+                let is_dirty = tab.read(cx).is_dirty();
+                let icon = match tab.read(cx).source {
+                    Source::Scratchpad(_) => Lucide::Pencil,
+                    Source::File(_) | Source::Untitled => Lucide::FileCode,
+                };
 
-            h_flex()
-                .id(("tab", index))
-                .h_full()
-                .flex_none()
-                .max_w(px(220.))
-                .pl(px(12.))
-                .pr(px(4.))
-                .gap(px(6.))
-                .border_r_1()
-                .border_color(palette.line)
-                .text_color(if is_active {
-                    palette.text
-                } else {
-                    palette.muted
-                })
-                .when(is_active, |tab| tab.bg(palette.editor))
-                .when(is_production, |tab| {
-                    tab.child(
-                        div()
-                            .size(px(7.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(palette.error),
+                Tab::new()
+                    .label(dragged.title.clone())
+                    .prefix(
+                        h_flex()
+                            .pl(px(10.))
+                            .gap(px(6.))
+                            .when(is_production, |prefix| {
+                                prefix.child(tree::production_dot(palette))
+                            })
+                            .child(Icon::new(icon).size(px(14.)).text_color(palette.faint)),
                     )
-                })
-                .child(div().min_w_0().truncate().child(tab.title.clone()))
-                .child(
-                    icon_button(("close-tab", index), IconName::Close, false, cx)
-                        .size(px(22.))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close(index, window, cx)
-                        })),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| this.activate(index, window, cx)))
-        });
+                    .suffix(
+                        h_flex()
+                            .pr(px(4.))
+                            .when(is_dirty, |suffix| {
+                                suffix.child(div().size(px(7.)).rounded_full().bg(palette.text))
+                            })
+                            .child(
+                                icon_button(("close-tab", index), IconName::Close, false, cx)
+                                    .size(px(22.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.close(index, window, cx);
+                                    })),
+                            ),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| this.close(index, window, cx)),
+                    )
+                    .on_drag(dragged, |dragged, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| dragged.clone())
+                    })
+                    .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(palette.hover))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
+                        this.move_tab(dragged.tab_id, index, cx);
+                    }))
+            })
+            .collect();
+        let shell = cx.weak_entity();
+        let count = self.tabs.len();
 
-        h_flex()
-            .id("tabs")
-            .h(px(32.))
-            .flex_none()
-            .overflow_x_scroll()
-            .bg(palette.panel)
-            .border_b_1()
-            .border_color(palette.line)
-            .children(tabs.collect::<Vec<_>>())
-            .child(
-                icon_button("new-query", IconName::Plus, false, cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.new_query(window, cx))),
+        TabBar::new("tabs")
+            .max_width(px(220.))
+            .menu(true)
+            .children(tabs)
+            .selected_index(self.active)
+            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                this.activate(*index, window, cx);
+            }))
+            .context_menu(move |index, menu, _, _| {
+                let keep = |label: &'static str, range: Range<usize>, active: usize| {
+                    let shell = shell.clone();
+                    PopupMenuItem::new(label)
+                        .disabled(range.len() == count)
+                        .on_click(move |_, window, cx| {
+                            shell
+                                .update(cx, |shell, cx| {
+                                    shell.keep_tabs(range.clone(), active, window, cx);
+                                })
+                                .ok();
+                        })
+                };
+                let close = shell.clone();
+                menu.item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
+                    close
+                        .update(cx, |shell, cx| shell.close(index, window, cx))
+                        .ok();
+                }))
+                .item(keep("Close others", index..index + 1, 0))
+                .item(keep("Close to the right", 0..index + 1, index))
+            })
+            .last_empty_space(
+                div()
+                    .id("after-tabs")
+                    .h_full()
+                    .flex_grow_1()
+                    .min_w(px(40.))
+                    .flex()
+                    .items_center()
+                    .px(px(4.))
+                    .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(palette.hover))
+                    .on_drop(cx.listener(|this, dragged: &DraggedTab, _, cx| {
+                        this.move_tab(dragged.tab_id, usize::MAX, cx);
+                    }))
+                    .child(
+                        icon_button("new-query", IconName::Plus, false, cx)
+                            .tooltip_with_action("New query", &NewQuery, None)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_query(this.current_entry(cx), window, cx);
+                            })),
+                    ),
             )
     }
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = *cx.global::<Palette>();
-        let tree_open = self.workbench.read(cx).panels().left.open;
-        let active = self.tabs.get(self.active).cloned();
+        if let Some(stats) = &self.frame_stats {
+            stats.borrow_mut().begin();
+        }
 
+        let palette = *cx.global::<Palette>();
+        let active = self.tabs.get(self.active).cloned();
         let center = v_flex()
             .size_full()
-            .child(self.tab_strip(palette, cx))
+            .when(!self.tabs.is_empty(), |center| {
+                center.child(self.tab_strip(palette, cx))
+            })
+            .children(self.message.clone().map(|message| {
+                h_flex()
+                    .flex_none()
+                    .px(px(12.))
+                    .py(px(4.))
+                    .gap(px(8.))
+                    .bg(palette.panel)
+                    .border_b_1()
+                    .border_color(palette.line)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(palette.error)
+                            .child(message),
+                    )
+                    .child(
+                        icon_button("close-message", IconName::Close, false, cx).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.message = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+            }))
             .child(match &active {
                 Some(tab) => div()
                     .flex_1()
                     .min_h_0()
                     .child(tab.clone())
                     .into_any_element(),
+                None if self.entries.is_empty() => self.start_screen(cx).into_any_element(),
                 None => empty_state("No open queries", cx).into_any_element(),
             });
-        let status = status_bar(cx)
-            .child(
-                icon_button("toggle-tree", IconName::PanelLeft, tree_open, cx).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.workbench
-                            .update(cx, |state, cx| state.toggle(Side::Left, window, cx))
-                    }),
-                ),
-            )
-            .children(active.as_ref().map(|tab| {
-                div()
-                    .text_color(palette.muted)
-                    .child(tab.read(cx).connection.name.clone())
-            }))
-            .child(div().flex_1())
-            .children(active.as_ref().map(|tab| {
-                div()
-                    .text_color(palette.muted)
-                    .child(tab.read(cx).position(cx))
-            }));
-        let title = title_bar(cx).child(
-            h_flex()
-                .size_full()
-                .child(div().px(px(8.)).child(self.name.clone()))
-                .child(div().flex_1())
-                .child(window_controls(window, cx)),
-        );
+        let status = self.status(palette, cx);
+        let title = self.title(window, cx);
         let bottom_max = window.viewport_size().height;
         let tree = self.tree(cx);
+        let overlay: Option<(AnyView, bool)> =
+            self.overlay.as_ref().map(|(overlay, _)| match overlay {
+                Overlay::Form(view) => (view.clone().into(), true),
+                Overlay::SaveAs(view) => (view.clone().into(), true),
+                Overlay::Changed(view) => (view.clone().into(), true),
+                Overlay::Finder(view) => (view.clone().into(), false),
+            });
 
         v_flex()
             .size_full()
+            .relative()
             .track_focus(&self.focus)
             .key_context("Shell")
             .bg(palette.bg)
             .text_color(palette.text)
             .font_family(cx.theme().font_family.clone())
-            .on_action(cx.listener(|this, _: &NewQuery, window, cx| this.new_query(window, cx)))
+            .on_action(cx.listener(|this, _: &NewQuery, window, cx| {
+                this.new_query(this.current_entry(cx), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save_query(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenFinder, window, cx| {
+                this.open_finder(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
+                this.open_form(None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewProject, _, cx| this.new_project(cx)))
+            .on_action(cx.listener(|this, _: &OpenFolder, window, cx| {
+                this.open_folder(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FilterTree, window, cx| {
+                this.toggle_filter(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                if this.may_close(window, cx) {
+                    window.remove_window();
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &CloseTab, window, cx| this.close(this.active, window, cx)),
             )
@@ -578,23 +1876,29 @@ impl Render for Shell {
                 cx,
             )))
             .child(status)
+            .children(overlay.map(|(view, is_dialog)| {
+                h_flex()
+                    .absolute()
+                    .inset_0()
+                    .items_start()
+                    .when(is_dialog, |layer| {
+                        layer.justify_center().pt(px(72.)).px(px(16.)).occlude()
+                    })
+                    .child(view)
+            }))
+            .when_some(self.frame_stats.clone(), |root, stats| {
+                root.child(
+                    canvas(|_, _, _| {}, move |_, _, _, _| stats.borrow_mut().end())
+                        .absolute()
+                        .size_0(),
+                )
+            })
     }
 }
 
-fn note(index: usize, text: String) -> TreeRow {
-    TreeRow {
-        node: Node::Note(index),
-        depth: 1,
-        label: text.into(),
-        detail: None,
-    }
-}
-
-fn short(rows: u64) -> String {
-    match rows {
-        0..1_000 => rows.to_string(),
-        1_000..10_000 => format!("{:.1}K", rows as f64 / 1_000.),
-        10_000..1_000_000 => format!("{}K", rows / 1_000),
-        _ => format!("{:.1}M", rows as f64 / 1_000_000.),
+fn shown_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
     }
 }

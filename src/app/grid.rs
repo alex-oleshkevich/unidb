@@ -1,9 +1,12 @@
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, IntoElement, ParentElement as _, SharedString, Styled as _, Window, div, px,
+    App, Context, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, Window, div,
+    px,
 };
 use rever_ui::Palette;
+use serde_json::{Map, Value};
 
 use crate::db::{self, Cell, Row};
 
@@ -18,6 +21,8 @@ const SHOWN_BYTES: usize = 32;
 #[derive(Default)]
 pub struct Grid {
     columns: Vec<db::Column>,
+    // The column shown at each place, changed by dragging a header
+    order: Vec<usize>,
     widths: Vec<f32>,
     rows: Vec<Row>,
 }
@@ -28,18 +33,67 @@ impl Grid {
             .iter()
             .map(|column| width(column.name.chars().count()))
             .collect();
+        self.order = (0..columns.len()).collect();
         self.columns = columns;
         self.rows.clear();
     }
 
-    pub fn push(&mut self, rows: Vec<Row>) {
+    // True when a column became wider
+    pub fn push(&mut self, rows: Vec<Row>) -> bool {
         let measured = MEASURED_ROWS.saturating_sub(self.rows.len());
+        let widths = self.widths.clone();
         for row in rows.iter().take(measured) {
             for (cell, current) in row.iter().zip(&mut self.widths) {
                 *current = current.max(width(shown(cell).chars().count()));
             }
         }
         self.rows.extend(rows);
+
+        widths != self.widths
+    }
+
+    pub fn resized(&mut self, shown: &[Pixels]) {
+        for (column, width) in self.order.iter().zip(shown.iter().skip(1)) {
+            self.widths[*column] = width.as_f32();
+        }
+    }
+
+    pub fn cell(&self, row: usize, shown_column: usize) -> Option<&Cell> {
+        let column = self.data_column(shown_column)?;
+        self.rows.get(row)?.get(column)
+    }
+
+    pub fn column_name(&self, shown_column: usize) -> Option<&str> {
+        let column = self.data_column(shown_column)?;
+        Some(&self.columns[column].name)
+    }
+
+    pub fn row_json(&self, row: usize) -> Option<String> {
+        let row = self.rows.get(row)?;
+        let mut object = Map::new();
+        for column in &self.order {
+            let value = match &row[*column] {
+                Cell::Null => Value::Null,
+                // A number JSON would round stays text
+                Cell::Text(text) if self.is_number(*column) => serde_json::from_str(text)
+                    .ok()
+                    .filter(|number: &Value| {
+                        serde_json::to_string(number).is_ok_and(|json| json == *text)
+                    })
+                    .unwrap_or_else(|| text.as_str().into()),
+                Cell::Text(text) => text.as_str().into(),
+                Cell::Bytes { head, len } if head.len() == *len => hex::encode(head).into(),
+                // Half a value must not pass for the whole one
+                Cell::CutText { .. } | Cell::Bytes { .. } => return None,
+            };
+            object.insert(self.columns[*column].name.clone(), value);
+        }
+
+        Some(Value::Object(object).to_string())
+    }
+
+    fn data_column(&self, shown_column: usize) -> Option<usize> {
+        self.order.get(shown_column.checked_sub(1)?).copied()
     }
 
     pub fn len(&self) -> usize {
@@ -77,7 +131,7 @@ impl TableDelegate for Grid {
     }
 
     fn column(&self, index: usize, _: &App) -> Column {
-        let Some(index) = index.checked_sub(1) else {
+        let Some(index) = self.data_column(index) else {
             return Column::new("row", "")
                 .width(px(56.))
                 .text_right()
@@ -88,12 +142,27 @@ impl TableDelegate for Grid {
         };
 
         let column = Column::new(index.to_string(), self.columns[index].name.clone())
-            .width(px(self.widths[index]))
-            .movable(false);
+            .width(px(self.widths[index]));
         if self.is_number(index) {
             column.text_right()
         } else {
             column
+        }
+    }
+
+    fn move_column(
+        &mut self,
+        from: usize,
+        to: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) {
+        if let Some(from) = from.checked_sub(1)
+            && from < self.order.len()
+        {
+            let column = self.order.remove(from);
+            let to = to.saturating_sub(1).min(self.order.len());
+            self.order.insert(to, column);
         }
     }
 
@@ -109,18 +178,20 @@ impl TableDelegate for Grid {
             .truncate()
             .font_family(cx.theme().mono_font_family.clone())
             .text_size(cx.theme().mono_font_size);
-        let Some(column) = column.checked_sub(1) else {
+        if column == 0 {
             return text.text_color(palette.faint).child((row + 1).to_string());
-        };
+        }
 
-        let Some(cell) = self.rows.get(row).and_then(|row| row.get(column)) else {
+        let Some(cell) = self.cell(row, column) else {
             return text;
         };
         let color = match cell {
             Cell::Null | Cell::Bytes { .. } => palette.faint,
             Cell::Text(_) | Cell::CutText { .. } => palette.text,
         };
-        text.text_color(color).child(shown(cell))
+        text.text_color(color)
+            .when(matches!(cell, Cell::Null), |text| text.italic())
+            .child(shown(cell))
     }
 
     fn render_empty(
@@ -135,19 +206,21 @@ impl TableDelegate for Grid {
     }
 
     fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {
-        let cell = self.rows.get(row)?.get(column.checked_sub(1)?)?;
-        Some(shown(cell).into())
+        self.cell(row, column).map(|cell| shown(cell).into())
     }
 
     fn cell_text(&self, row: usize, column: usize, _: &App) -> String {
-        let cell = column
-            .checked_sub(1)
-            .and_then(|column| self.rows.get(row)?.get(column));
-        match cell {
-            Some(Cell::Text(text) | Cell::CutText { head: text, .. }) => text.clone(),
-            Some(cell @ Cell::Bytes { .. }) => shown(cell),
-            Some(Cell::Null) | None => String::new(),
-        }
+        self.cell(row, column).and_then(whole).unwrap_or_default()
+    }
+}
+
+// The value to copy; none when only its beginning was read
+pub fn whole(cell: &Cell) -> Option<String> {
+    match cell {
+        Cell::Null => Some(String::new()),
+        Cell::Text(text) => Some(text.clone()),
+        Cell::Bytes { head, len } if head.len() == *len => Some(hex::encode(head)),
+        Cell::CutText { .. } | Cell::Bytes { .. } => None,
     }
 }
 
@@ -168,11 +241,7 @@ fn shown(cell: &Cell) -> String {
         Cell::Text(text) => line(text),
         Cell::CutText { head, .. } => format!("{}…", line(head)),
         Cell::Bytes { head, len } => {
-            let hex: String = head
-                .iter()
-                .take(SHOWN_BYTES)
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
+            let hex = hex::encode(&head[..head.len().min(SHOWN_BYTES)]);
             let more = if *len > SHOWN_BYTES { "…" } else { "" };
             format!("0x{hex}{more}")
         }

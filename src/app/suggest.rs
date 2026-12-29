@@ -2,11 +2,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::base::input::CompletionProvider;
-use gpui_kit::component::input::Rope;
+use gpui_kit::component::input::{Rope, RopeExt as _};
 use gpui_kit::{App, Result, Task, Window};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
-    Position, Range, TextEdit,
+    Range, TextEdit,
 };
 
 use crate::catalog::Catalog;
@@ -17,7 +17,50 @@ const MAX_TEXT_BYTES: usize = 256 * 1024;
 
 pub type SharedCatalog = Rc<RefCell<Option<(Engine, Rc<Catalog>)>>>;
 
-pub struct SqlCompletion(pub SharedCatalog);
+pub struct SqlCompletion {
+    shared: SharedCatalog,
+    schema: Rc<RefCell<Option<String>>>,
+    // The shared catalog as this tab's schema sees it
+    adapted: RefCell<Option<(Rc<Catalog>, Rc<Catalog>)>>,
+}
+
+impl SqlCompletion {
+    pub fn new(shared: SharedCatalog, schema: Rc<RefCell<Option<String>>>) -> Self {
+        Self {
+            shared,
+            schema,
+            adapted: RefCell::new(None),
+        }
+    }
+
+    fn catalog(&self) -> Option<(Engine, Rc<Catalog>)> {
+        let (engine, shared) = self.shared.borrow().clone()?;
+        let schema = self.schema.borrow();
+        let Some(schema) = schema
+            .as_ref()
+            .filter(|name| **name != shared.current_schema)
+        else {
+            return Some((engine, shared));
+        };
+
+        let mut adapted = self.adapted.borrow_mut();
+        match &*adapted {
+            Some((source, catalog))
+                if Rc::ptr_eq(source, &shared) && catalog.current_schema == *schema =>
+            {
+                Some((engine, catalog.clone()))
+            }
+            _ => {
+                let catalog = Rc::new(Catalog {
+                    current_schema: schema.clone(),
+                    ..(*shared).clone()
+                });
+                adapted.replace((shared, catalog.clone()));
+                Some((engine, catalog))
+            }
+        }
+    }
+}
 
 impl CompletionProvider for SqlCompletion {
     fn completions(
@@ -28,9 +71,9 @@ impl CompletionProvider for SqlCompletion {
         _: &mut Window,
         _: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let items = match &*self.0.borrow() {
+        let items = match self.catalog() {
             Some((engine, catalog)) if text.len() <= MAX_TEXT_BYTES => {
-                items(&text.to_string(), offset, *engine, catalog)
+                items(text, offset, engine, &catalog)
             }
             _ => Vec::new(),
         };
@@ -46,14 +89,14 @@ impl CompletionProvider for SqlCompletion {
     }
 }
 
-fn items(text: &str, offset: usize, engine: Engine, catalog: &Catalog) -> Vec<CompletionItem> {
-    let Some(found) = complete(text, offset, engine, catalog) else {
+fn items(text: &Rope, offset: usize, engine: Engine, catalog: &Catalog) -> Vec<CompletionItem> {
+    let Some(found) = complete(&text.to_string(), offset, engine, catalog) else {
         return Vec::new();
     };
 
     let range = Range::new(
-        position_at(text, found.replace.start),
-        position_at(text, found.replace.end),
+        text.offset_to_position(found.replace.start),
+        text.offset_to_position(found.replace.end),
     );
     found
         .items
@@ -77,14 +120,4 @@ fn items(text: &str, offset: usize, engine: Engine, catalog: &Catalog) -> Vec<Co
             ..Default::default()
         })
         .collect()
-}
-
-fn position_at(text: &str, offset: usize) -> Position {
-    let before = &text[..offset];
-    let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
-
-    Position::new(
-        before.matches('\n').count() as u32,
-        before[line_start..].chars().count() as u32,
-    )
 }
