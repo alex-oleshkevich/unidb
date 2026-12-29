@@ -780,7 +780,14 @@ fn rank(items: &mut Vec<Item>, typed: &str) {
         .filter(|item| item.kind != ItemKind::Keyword || starts_with(&item.label, typed))
         .filter_map(|item| score(&item.label).map(|score| (score, item)))
         .collect();
-    scored.sort_by_key(|(score, _)| Reverse(*score));
+    scored.sort_by_key(|(score, item)| {
+        let length = if typed.is_empty() {
+            0
+        } else {
+            item.label.len()
+        };
+        (Reverse(*score), length)
+    });
 
     let mut seen = HashSet::new();
     items.extend(

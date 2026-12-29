@@ -10,7 +10,6 @@ use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tree::{TreeEvent, TreeState, tree as kit_tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
@@ -27,7 +26,7 @@ use rever_ui::{
 };
 
 use super::connection_form::{ConnectionForm, FormEvent};
-use super::controls::{heading, normal, text_input};
+use super::controls::{heading, menu_item, normal, text_input};
 use super::dialogs::{Changed, DialogEvent, SaveAs};
 use super::finder::{Finder, FinderEvent, Found, Pick};
 use super::frame_stats::FrameStats;
@@ -1510,7 +1509,7 @@ impl Shell {
             let name = entry.item().label.to_string();
             let item = |label: &'static str, run: Act| {
                 let shell = menu_shell.clone();
-                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                menu_item(label).on_click(move |_, window, cx| {
                     shell
                         .update(cx, |shell, cx| run(shell, node, window, cx))
                         .ok();
@@ -1518,7 +1517,7 @@ impl Shell {
             };
             let connection_item = |label: &'static str, run: ActOnConnection| {
                 let shell = menu_shell.clone();
-                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                menu_item(label).on_click(move |_, window, cx| {
                     if let Node::Connection(index) = node {
                         shell
                             .update(cx, |shell, cx| run(shell, index, window, cx))
@@ -1528,7 +1527,7 @@ impl Shell {
             };
             let copy = |label: &'static str| {
                 let name = name.clone();
-                PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                menu_item(label).on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
                 })
             };
@@ -1788,18 +1787,18 @@ impl Shell {
             .context_menu(move |index, menu, _, _| {
                 let keep = |label: &'static str, range: Range<usize>, active: usize| {
                     let shell = shell.clone();
-                    PopupMenuItem::new(label)
-                        .disabled(range.len() == count)
-                        .on_click(move |_, window, cx| {
+                    menu_item(label).disabled(range.len() == count).on_click(
+                        move |_, window, cx| {
                             shell
                                 .update(cx, |shell, cx| {
                                     shell.keep_tabs(range.clone(), active, window, cx);
                                 })
                                 .ok();
-                        })
+                        },
+                    )
                 };
                 let close = shell.clone();
-                menu.item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
+                menu.item(menu_item("Close").on_click(move |_, window, cx| {
                     close
                         .update(cx, |shell, cx| shell.close(index, window, cx))
                         .ok();
@@ -1807,6 +1806,8 @@ impl Shell {
                 .item(keep("Close others", index..index + 1, 0))
                 .item(keep("Close to the right", 0..index + 1, index))
             })
+            // The bar draws the space after the tabs only when it has a suffix
+            .suffix(div())
             .last_empty_space(
                 div()
                     .id("after-tabs")

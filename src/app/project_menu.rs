@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::command::{CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Icon, h_flex};
+use gpui_kit::component::{Icon, Sizable as _, Size, h_flex};
 use gpui_kit::{
     Anchor, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
     ParentElement as _, SharedString, Styled as _, Window, px,
@@ -103,6 +103,7 @@ pub fn project_popover(
         .open(menu.is_open)
         .track_focus(&focus)
         .min_w(px(320.))
+        .p_0()
         .on_open_change(move |is_open, window, cx| {
             opened.update(cx, |menu, cx| menu.set_open(*is_open, window, cx));
         })
@@ -111,6 +112,7 @@ pub fn project_popover(
             let cancelled = state.clone();
 
             palette(&command, window)
+                .with_size(Size::Medium)
                 .placeholder("Find project")
                 .group(CommandGroup::new().items(known.iter().map(item)))
                 .separator()

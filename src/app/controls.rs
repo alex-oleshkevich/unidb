@@ -1,9 +1,10 @@
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Selectable as _, Sizable as _, h_flex};
 use gpui_kit::{
     App, Context, Div, Entity, FontWeight, IntoElement, ParentElement as _, SharedString,
-    Styled as _, div, px,
+    Styled as _, div, px, transparent_black,
 };
 use rever_ui::Palette;
 
@@ -24,7 +25,19 @@ pub fn normal(button: Button) -> Button {
 }
 
 pub fn text_input(state: &Entity<InputState>) -> Input {
-    Input::new(state).h(px(28.)).text_size(px(14.))
+    Input::new(state)
+        .h(px(28.))
+        .text_size(px(14.))
+        .bg(transparent_black())
+}
+
+// The kit's own rows are 12 px text
+pub fn menu_item(label: impl Into<SharedString>) -> PopupMenuItem {
+    let label = label.into();
+    let shown = label.clone();
+
+    PopupMenuItem::element(move |_, _| div().text_size(px(14.)).child(shown.clone()))
+        .accessibility_label(label)
 }
 
 pub fn heading(text: impl Into<SharedString>) -> Div {

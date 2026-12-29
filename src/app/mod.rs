@@ -18,6 +18,7 @@ mod windows;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
+use gpui_kit::component::input::ShowCompletions;
 use gpui_kit::{Global, KeyBinding, px, size};
 use rever_ui::Metrics;
 
@@ -225,6 +226,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(main_key!("enter"), RunStatement, Some("Query > Input")),
         KeyBinding::new(main_key!("shift-enter"), RunAll, Some("Query")),
         KeyBinding::new(main_key!("shift-enter"), RunAll, Some("Query > Input")),
+        // Ctrl on macOS too: Cmd+Space opens Spotlight
+        KeyBinding::new("ctrl-space", ShowCompletions, Some("Query > Input")),
         KeyBinding::new(main_key!("c"), CopyCell, Some("Query > DataTable")),
         KeyBinding::new("enter", OpenRow, Some("Tree")),
         KeyBinding::new(main_key!("shift-f"), FilterTree, None),

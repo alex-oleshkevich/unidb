@@ -170,9 +170,16 @@ impl TableDelegate for Grid {
         if let Some(from) = from.checked_sub(1)
             && from < self.order.len()
         {
+            let selected = self.selected.and_then(|(_, place)| self.data_column(place));
             let column = self.order.remove(from);
             let to = to.saturating_sub(1).min(self.order.len());
             self.order.insert(to, column);
+
+            if let Some((_, place)) = &mut self.selected
+                && let Some(moved) = self.order.iter().position(|next| Some(*next) == selected)
+            {
+                *place = moved + 1;
+            }
         }
     }
 

@@ -10,7 +10,7 @@ use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
     Editor, EditorState, InputEvent, InputState, Position, RopeExt as _,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
@@ -24,9 +24,9 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity,
     Window, anchored, deferred, div, px, relative,
 };
-use rever_ui::{Palette, icon_button, picker};
+use rever_ui::{Palette, icon_button, menu_entry, picker};
 
-use super::controls::{normal, segments, small, text_input};
+use super::controls::{menu_item, normal, segments, small, text_input};
 use super::grid::{Grid, HEADER_HEIGHT, ROW_HEIGHT, whole};
 use super::result::{ResultPane, RunState, Statement};
 use super::shell::{Entry, Shell};
@@ -107,7 +107,9 @@ impl QueryTab {
                 .default_value(text.to_string());
             let lsp = state.lsp_mut();
             lsp.completion_provider = Some(Rc::new(provider));
-            lsp.set_completion_highlighter(Rc::new(|typed, item| matched(typed, &item.label)));
+            lsp.set_completion_highlighter(Rc::new(|typed, item| {
+                matched(typed.trim_start_matches('.'), &item.label)
+            }));
             state
         });
         cx.observe(&editor, |this, editor, cx| {
@@ -385,11 +387,13 @@ impl QueryTab {
             copies.into_iter().fold(menu, |menu, (label, text)| {
                 let is_disabled = text.is_none();
                 let text = text.unwrap_or_default();
-                menu.item(PopupMenuItem::new(label).disabled(is_disabled).on_click(
-                    move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                    },
-                ))
+                menu.item(
+                    menu_item(label)
+                        .disabled(is_disabled)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        }),
+                )
             })
         });
         let closed = cx.subscribe_in(
@@ -696,8 +700,8 @@ impl QueryTab {
         let more = icon_button("more-actions", IconName::Ellipsis, false, cx)
             .accessibility_label("More")
             .dropdown_menu(|menu, _, _| {
-                menu.menu("Run all", Box::new(RunAll))
-                    .menu("Save", Box::new(SaveQuery))
+                let menu = menu_entry(menu, "Run all", Box::new(RunAll));
+                menu_entry(menu, "Save", Box::new(SaveQuery))
             });
 
         h_flex()
@@ -732,15 +736,13 @@ impl QueryTab {
                     .unwrap_or_default();
                 for (index, (connection_id, name)) in choices.into_iter().enumerate() {
                     let shell = shell.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(name)
-                            .checked(connection_id == current)
-                            .on_click(move |_, _, cx| {
-                                shell
-                                    .update(cx, |shell, cx| shell.connect_tab(tab_id, index, cx))
-                                    .ok();
-                            }),
-                    );
+                    menu = menu.item(menu_item(name).checked(connection_id == current).on_click(
+                        move |_, _, cx| {
+                            shell
+                                .update(cx, |shell, cx| shell.connect_tab(tab_id, index, cx))
+                                .ok();
+                        },
+                    ));
                 }
                 menu
             },
@@ -772,14 +774,12 @@ impl QueryTab {
                 names.iter().fold(menu.scrollable(true), |menu, name| {
                     let tab = tab.clone();
                     let schema = name.clone();
-                    menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(*name == current)
-                            .on_click(move |_, _, cx| {
-                                tab.update(cx, |tab, cx| tab.choose_schema(schema.clone(), cx))
-                                    .ok();
-                            }),
-                    )
+                    menu.item(menu_item(name.clone()).checked(*name == current).on_click(
+                        move |_, _, cx| {
+                            tab.update(cx, |tab, cx| tab.choose_schema(schema.clone(), cx))
+                                .ok();
+                        },
+                    ))
                 })
             }),
         )

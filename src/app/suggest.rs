@@ -6,7 +6,7 @@ use gpui_kit::component::input::{Rope, RopeExt as _};
 use gpui_kit::{App, Result, Task, Window};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
-    Range, TextEdit,
+    CompletionTriggerKind, Range, TextEdit,
 };
 
 use crate::catalog::Catalog;
@@ -67,13 +67,13 @@ impl CompletionProvider for SqlCompletion {
         &self,
         text: &Rope,
         offset: usize,
-        _: CompletionContext,
+        context: CompletionContext,
         _: &mut Window,
         _: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         let items = match self.catalog() {
             Some((engine, catalog)) if text.len() <= MAX_TEXT_BYTES => {
-                items(text, offset, engine, &catalog)
+                items(text, offset, engine, &catalog, context.trigger_kind)
             }
             _ => Vec::new(),
         };
@@ -89,10 +89,22 @@ impl CompletionProvider for SqlCompletion {
     }
 }
 
-fn items(text: &Rope, offset: usize, engine: Engine, catalog: &Catalog) -> Vec<CompletionItem> {
-    let Some(found) = complete(&text.to_string(), offset, engine, catalog) else {
+fn items(
+    text: &Rope,
+    offset: usize,
+    engine: Engine,
+    catalog: &Catalog,
+    trigger: CompletionTriggerKind,
+) -> Vec<CompletionItem> {
+    let sql = text.to_string();
+    let Some(found) = complete(&sql, offset, engine, catalog) else {
         return Vec::new();
     };
+    // Deleting a word is no request to list everything
+    let is_blank = found.replace.is_empty() && !sql[..offset].ends_with('.');
+    if is_blank && trigger != CompletionTriggerKind::INVOKED {
+        return Vec::new();
+    }
 
     let range = Range::new(
         text.offset_to_position(found.replace.start),

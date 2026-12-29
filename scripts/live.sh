@@ -45,9 +45,7 @@ click) # X Y [1 left, 2 middle, 3 right]
     sway "seat - cursor release button${3:-1}"; sleep .3 ;;
 double) move "$1" "$2"; for _ in 1 2; do sway "seat - cursor press button1"; sway "seat - cursor release button1"; done; sleep .3 ;;
 drag) # X1 Y1 X2 Y2
-    move "$1" "$2"; sway "seat - cursor press button1"; sleep .1
-    for step in $(seq 1 12); do move $(($1 + ($3 - $1) * step / 12)) $(($2 + ($4 - $2) * step / 12)); done
-    sway "seat - cursor release button1"; sleep .3 ;;
+    docker exec "$name" python3 /unidb/scripts/live-pointer.py "$@"; sleep .3 ;;
 scroll) # up|down TIMES
     button=button5; [ "$1" = up ] && button=button4
     for _ in $(seq "$2"); do sway "seat - cursor press $button"; sway "seat - cursor release $button"; done; sleep .3 ;;

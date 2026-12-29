@@ -483,6 +483,8 @@ impl Render for ConnectionForm {
             )
             .child(
                 v_flex()
+                    // The longest page, so the dialog keeps its place when the page changes
+                    .min_h(px(341.))
                     .px(px(16.))
                     .py(px(14.))
                     .gap(px(10.))
