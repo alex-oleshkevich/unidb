@@ -15,7 +15,8 @@ Read the document for the area you touch before changing anything:
 | `.impeccable.md` | design context shared with `rest-client`, `rever` and `debil` |
 
 Skills for the rest: `testing` for tests, `locks` for shared files, `logging` for log lines,
-`window-management` for windows, `mockup` for the UI spec, `live-run` for running and dogfooding
+`window-management` for windows, `mockup` for the UI spec, `work-in-team` before handing work to
+workers, `live-run` for running and dogfooding
 the app, `tokio-patterns` for async code, `rust-review` and `sharp-edges` for security reviews.
 
 **Load the `karpathy-guidelines` and `code-style` skills before any code change, and follow the
@@ -43,6 +44,13 @@ Search in this order and stop at the first hit:
 **Skills install for this project only**, through `apm`: pin them in `apm.yml` or vendor them into
 `.apm/skills/`, then run `just install-skills`. `.claude/skills` and `.agents/skills` are
 generated; edit the sources.
+
+## Pull requests and releases
+
+- Work on a `t3/<name>` branch off `master`. CI (`.github/workflows/ci.yml`) checks Linux and
+  macOS on every pull request.
+- A release is the `version` in `Cargo.toml`, tagged `v<version>` on `master`: the same workflow
+  builds both archives and publishes the GitHub release. A `-` in the tag marks a prerelease.
 
 ## Performance
 
