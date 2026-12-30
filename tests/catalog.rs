@@ -91,6 +91,7 @@ fn finds_a_table_by_the_rules_of_the_engine() {
             name: "users".into(),
             kind: ObjectKind::Table,
             estimated_rows: None,
+            has_rowid: true,
             columns: Vec::new(),
         }],
         ..Catalog::default()

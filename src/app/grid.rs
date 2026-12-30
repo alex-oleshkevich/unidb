@@ -1,21 +1,22 @@
 use std::collections::HashMap;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, h_flex};
+use gpui_kit::component::{ActiveTheme as _, FocusableExt as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, Div, EventEmitter, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    App, Context, Div, Entity, EventEmitter, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Pixels, RenderOnce, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use rever_ui::Palette;
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 
 use super::theme::Colors;
 
 use crate::db::{self, Cell, Row};
+use crate::value::is_number;
 
 const CHAR_WIDTH: f32 = 8.;
 const CELL_PADDING: f32 = 18.;
@@ -23,8 +24,8 @@ const MIN_WIDTH: f32 = 72.;
 const MAX_WIDTH: f32 = 320.;
 const ICON_WIDTH: f32 = 17.;
 const ARROW_WIDTH: f32 = 14.;
-pub const ROW_HEIGHT: f32 = 24.;
-pub const HEADER_HEIGHT: f32 = 28.;
+const ROW_HEIGHT: f32 = 24.;
+const HEADER_HEIGHT: f32 = 28.;
 const MEASURED_ROWS: usize = 100;
 const SHOWN_CHARS: usize = 300;
 const SHOWN_BYTES: usize = 32;
@@ -38,6 +39,53 @@ pub enum GridEvent {
 
 impl EventEmitter<GridEvent> for TableState<Grid> {}
 
+pub fn grid_state(
+    grid: Grid,
+    window: &mut Window,
+    cx: &mut Context<TableState<Grid>>,
+) -> TableState<Grid> {
+    // The arrow keys and the value panel follow one cell. A second click on it would select its
+    // row, and one on a header its column
+    TableState::new(grid, window, cx)
+        .cell_selectable(true)
+        .row_selectable(false)
+        .col_selectable(false)
+        .row_header(false)
+        .sortable(false)
+}
+
+#[derive(IntoElement)]
+pub struct GridView(pub Entity<TableState<Grid>>);
+
+impl RenderOnce for GridView {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let has_focus =
+            self.0.focus_handle(cx).is_focused(window) && window.last_input_was_keyboard();
+
+        div()
+            .relative()
+            .size_full()
+            .child(
+                DataTable::new(&self.0)
+                    .bordered(false)
+                    .fixed_cols_border(false)
+                    .header_row_height(px(HEADER_HEIGHT))
+                    .with_size(px(ROW_HEIGHT))
+                    // The kit's ring lies outside the table, where the pane cuts it off
+                    .focus_ring(false),
+            )
+            .when(has_focus, |view| {
+                view.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_1()
+                        .border_color(cx.theme().ring),
+                )
+            })
+    }
+}
+
 pub struct Header {
     pub icon: Option<Lucide>,
     pub type_name: String,
@@ -45,7 +93,11 @@ pub struct Header {
 
 #[derive(Default)]
 pub struct Grid {
+    // Tells a cell of these rows from the same place in the rows before
+    pub version: usize,
     pub selected: Option<(usize, usize)>,
+    // A column looked at in the selected row that may have no cell on the screen
+    pub inspected: Option<usize>,
     pub is_done: bool,
     // The place of the first row in the whole table
     pub first_row: usize,
@@ -85,9 +137,11 @@ impl Grid {
             self.order = (0..columns.len()).collect();
             self.pinned = 0;
         }
+        self.version += 1;
         self.columns = columns;
         self.rows.clear();
         self.selected = None;
+        self.inspected = None;
         self.is_done = false;
     }
 
@@ -118,21 +172,30 @@ impl Grid {
         };
 
         let place = self.order.iter().position(|shown| *shown == column);
-        match place {
-            Some(_) if self.order.len() == 1 => {}
+        self.reorder(|this| match place {
+            Some(_) if this.order.len() == 1 => {}
             Some(place) => {
-                self.order.remove(place);
-                self.pinned -= usize::from(place < self.pinned);
+                this.order.remove(place);
+                this.pinned -= usize::from(place < this.pinned);
             }
             None => {
-                let next = self.order[self.pinned..]
+                let next = this.order[this.pinned..]
                     .iter()
                     .position(|shown| *shown > column)
-                    .map_or(self.order.len(), |place| place + self.pinned);
-                self.order.insert(next, column);
+                    .map_or(this.order.len(), |place| place + this.pinned);
+                this.order.insert(next, column);
             }
+        });
+    }
+
+    // The selection stays on its column, or on the next one when that is hidden
+    fn reorder(&mut self, change: impl FnOnce(&mut Self)) {
+        let selected = self.selected.and_then(|(_, place)| self.data_column(place));
+        change(self);
+        if let Some((_, place)) = &mut self.selected {
+            let moved = self.order.iter().position(|next| Some(*next) == selected);
+            *place = moved.map_or((*place).min(self.order.len()), |place| place + 1);
         }
-        self.selected = None;
     }
 
     pub fn is_pinned(&self, shown_column: usize) -> bool {
@@ -144,15 +207,16 @@ impl Grid {
             return;
         };
 
-        let column = self.order.remove(place);
-        if place < self.pinned {
-            self.pinned -= 1;
-            self.order.insert(self.pinned, column);
-        } else {
-            self.order.insert(self.pinned, column);
-            self.pinned += 1;
-        }
-        self.selected = None;
+        self.reorder(|this| {
+            let column = this.order.remove(place);
+            if place < this.pinned {
+                this.pinned -= 1;
+                this.order.insert(this.pinned, column);
+            } else {
+                this.order.insert(this.pinned, column);
+                this.pinned += 1;
+            }
+        });
     }
 
     // True when a column became wider
@@ -189,25 +253,70 @@ impl Grid {
         Some(&self.columns[column].name)
     }
 
+    // The row and the place of its column among all columns, hidden ones too
+    pub fn selected_place(&self) -> Option<(usize, usize)> {
+        let (row, shown_column) = self.selected?;
+        let column = match self.inspected {
+            Some(column) => column,
+            None => self.data_column(shown_column)?,
+        };
+
+        (row < self.rows.len()).then_some((row, column))
+    }
+
+    pub fn shown_place(&self, column: usize) -> Option<usize> {
+        let place = self.order.iter().position(|shown| *shown == column)?;
+        Some(place + 1)
+    }
+
+    pub fn columns(&self) -> &[db::Column] {
+        &self.columns
+    }
+
+    pub fn row(&self, row: usize) -> Option<&Row> {
+        self.rows.get(row)
+    }
+
+    pub fn cell_named(&self, row: usize, name: &str) -> Option<&Cell> {
+        let column = self.columns.iter().position(|column| column.name == name)?;
+        self.rows.get(row)?.get(column)
+    }
+
+    // Only the columns on the screen
+    pub fn shown_json(&self, row: usize) -> Option<String> {
+        self.json(row, &self.order)
+    }
+
     pub fn row_json(&self, row: usize) -> Option<String> {
+        self.json(row, &(0..self.columns.len()).collect::<Vec<_>>())
+    }
+
+    fn json(&self, row: usize, columns: &[usize]) -> Option<String> {
         let row = self.rows.get(row)?;
         let mut object = Map::new();
-        for column in &self.order {
+        for column in columns {
             let value = match &row[*column] {
                 Cell::Null => Value::Null,
                 // A number JSON would round stays text
-                Cell::Text(text) if self.is_number(*column) => serde_json::from_str(text)
+                Cell::Number(text) => text
+                    .parse::<Number>()
                     .ok()
-                    .filter(|number: &Value| {
-                        serde_json::to_string(number).is_ok_and(|json| json == *text)
-                    })
-                    .unwrap_or_else(|| text.as_str().into()),
+                    .filter(|number| number.to_string() == *text)
+                    .map_or_else(|| text.as_str().into(), Value::Number),
                 Cell::Text(text) => text.as_str().into(),
                 Cell::Bytes { head, len } if head.len() == *len => hex::encode(head).into(),
                 // Half a value must not pass for the whole one
                 Cell::CutText { .. } | Cell::Bytes { .. } => return None,
             };
-            object.insert(self.columns[*column].name.clone(), value);
+            // Two columns of a query can have one name
+            let name = &self.columns[*column].name;
+            let mut key = name.clone();
+            let mut count = 1;
+            while object.contains_key(&key) {
+                count += 1;
+                key = format!("{name} ({count})");
+            }
+            object.insert(key, value);
         }
 
         Some(Value::Object(object).to_string())
@@ -272,14 +381,7 @@ impl Grid {
     }
 
     fn is_number(&self, index: usize) -> bool {
-        let name = self.columns[index].type_name.as_str();
-        [
-            "int", "serial", "numeric", "decimal", "float", "double", "real", "money", "number",
-        ]
-        .iter()
-        .any(|number| name.contains(number))
-            && !name.starts_with('_')
-            && !name.contains("interval")
+        is_number(&self.columns[index].type_name)
     }
 }
 
@@ -330,16 +432,11 @@ impl TableDelegate for Grid {
         if let Some(from) = from.checked_sub(1)
             && from < self.order.len()
         {
-            let selected = self.selected.and_then(|(_, place)| self.data_column(place));
-            let column = self.order.remove(from);
-            let to = to.saturating_sub(1).min(self.order.len());
-            self.order.insert(to, column);
-
-            if let Some((_, place)) = &mut self.selected
-                && let Some(moved) = self.order.iter().position(|next| Some(*next) == selected)
-            {
-                *place = moved + 1;
-            }
+            self.reorder(|this| {
+                let column = this.order.remove(from);
+                let to = to.saturating_sub(1).min(this.order.len());
+                this.order.insert(to, column);
+            });
         }
     }
 
@@ -437,7 +534,7 @@ impl TableDelegate for Grid {
         };
         let color = match cell {
             Cell::Null | Cell::Bytes { .. } => palette.faint,
-            Cell::Text(_) | Cell::CutText { .. } => palette.text,
+            Cell::Number(_) | Cell::Text(_) | Cell::CutText { .. } => palette.text,
         };
         text.text_color(color)
             .when(matches!(cell, Cell::Null), |text| text.italic())
@@ -468,9 +565,17 @@ impl TableDelegate for Grid {
 pub fn whole(cell: &Cell) -> Option<String> {
     match cell {
         Cell::Null => Some(String::new()),
-        Cell::Text(text) => Some(text.clone()),
+        Cell::Number(text) | Cell::Text(text) => Some(text.clone()),
         Cell::Bytes { head, len } if head.len() == *len => Some(hex::encode(head)),
         Cell::CutText { .. } | Cell::Bytes { .. } => None,
+    }
+}
+
+pub fn is_whole(cell: &Cell) -> bool {
+    match cell {
+        Cell::Null | Cell::Number(_) | Cell::Text(_) => true,
+        Cell::Bytes { head, len } => head.len() == *len,
+        Cell::CutText { .. } => false,
     }
 }
 
@@ -482,7 +587,7 @@ fn width(chars: usize) -> f32 {
     (chars as f32 * CHAR_WIDTH + CELL_PADDING).clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
-fn shown(cell: &Cell) -> String {
+pub fn shown(cell: &Cell) -> String {
     let line = |text: &str| -> String {
         text.chars()
             .take(SHOWN_CHARS)
@@ -492,7 +597,7 @@ fn shown(cell: &Cell) -> String {
 
     match cell {
         Cell::Null => "NULL".to_string(),
-        Cell::Text(text) => line(text),
+        Cell::Number(text) | Cell::Text(text) => line(text),
         Cell::CutText { head, .. } => format!("{}…", line(head)),
         Cell::Bytes { head, len } => {
             let hex = hex::encode(&head[..head.len().min(SHOWN_BYTES)]);

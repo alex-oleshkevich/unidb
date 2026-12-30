@@ -18,7 +18,9 @@ pub use tls::CaFile;
 use run::Sink;
 
 pub const MAX_CELL_BYTES: usize = 64 * 1024;
+pub const MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
 
+const MAX_MESSAGE_CHARS: usize = 2_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -47,6 +49,22 @@ impl DbError {
             connection_lost: true,
             ..Self::new(message)
         }
+    }
+
+    // A server can send megabytes, and every screen lays the text out
+    fn capped(mut self) -> Self {
+        let texts = [
+            Some(&mut self.message),
+            self.detail.as_mut(),
+            self.hint.as_mut(),
+        ];
+        for text in texts.into_iter().flatten() {
+            if let Some((end, _)) = text.char_indices().nth(MAX_MESSAGE_CHARS) {
+                text.truncate(end);
+            }
+        }
+
+        self
     }
 
     pub fn is_login_refused(&self) -> bool {
@@ -147,7 +165,7 @@ impl Session {
             let mut db = match tokio::time::timeout(CONNECT_TIMEOUT, open).await {
                 Ok(Ok(db)) => db,
                 Ok(Err(error)) => {
-                    let _ = opened.send(Err(error));
+                    let _ = opened.send(Err(error.capped()));
                     return;
                 }
                 Err(_) => {
@@ -173,16 +191,21 @@ impl Session {
     }
 
     pub fn run(&self, sql: impl Into<String>, limit: usize) -> Run {
-        self.start(sql.into(), limit, run::HOLD)
+        self.start(sql.into(), limit, run::HOLD, MAX_CELL_BYTES)
     }
 
     // Closes the result at the limit, so that the next statement does not wait
     pub fn run_closed(&self, sql: impl Into<String>, limit: usize) -> Run {
-        self.start(sql.into(), limit, Duration::ZERO)
+        self.start(sql.into(), limit, Duration::ZERO, MAX_CELL_BYTES)
     }
 
-    fn start(&self, sql: String, limit: usize, hold: Duration) -> Run {
-        let (run, sink, cancelled) = run::channel(limit, hold);
+    // Cells as long as the value panel shows; a second row tells that the first is not the only one
+    pub fn run_value(&self, sql: impl Into<String>) -> Run {
+        self.start(sql.into(), 2, Duration::ZERO, MAX_VALUE_BYTES)
+    }
+
+    fn start(&self, sql: String, limit: usize, hold: Duration, cell_bytes: usize) -> Run {
+        let (run, sink, cancelled) = run::channel(limit, hold, cell_bytes);
         let job = Job {
             sql,
             sink,
@@ -235,7 +258,7 @@ async fn perform(db: &mut Db, job: Job) {
     let end = match result {
         Ok(_) if sink.stopped() && !was_cancelled => End::Stopped,
         Ok(affected) if !sink.stopped() => End::Complete { affected },
-        Err(error) if !was_cancelled || error.connection_lost => End::Failed(error),
+        Err(error) if !was_cancelled || error.connection_lost => End::Failed(error.capped()),
         _ => End::Cancelled,
     };
     sink.finish(end).await;

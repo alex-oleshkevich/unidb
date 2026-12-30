@@ -1,10 +1,11 @@
 use gpui_kit::component::menu::PopupMenu;
-use gpui_kit::component::table::TableState;
+use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::{
     App, ClipboardItem, Context, DismissEvent, Entity, Focusable as _, IntoElement,
     ParentElement as _, Pixels, Point, Subscription, Window, anchored, deferred, px,
 };
 
+use super::ShowValue;
 use super::controls::menu_item;
 use super::grid::{Grid, whole};
 
@@ -58,12 +59,19 @@ pub type Copies = [(&'static str, Option<String>); 3];
 pub fn copies(grid: &Grid, row: usize, column: usize) -> Copies {
     [
         ("Copy", grid.cell(row, column).and_then(whole)),
-        ("Copy row as JSON", grid.row_json(row)),
+        ("Copy row as JSON", grid.shown_json(row)),
         (
             "Copy column name",
             grid.column_name(column).map(str::to_string),
         ),
     ]
+}
+
+pub fn open_value(menu: PopupMenu) -> PopupMenu {
+    let open = menu_item("Open value")
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowValue), cx));
+
+    menu.item(open).separator()
 }
 
 pub fn copy_items(menu: PopupMenu, copies: Copies) -> PopupMenu {
@@ -91,16 +99,39 @@ pub fn copy_selected(table: &Entity<TableState<Grid>>, cx: &mut App) {
     }
 }
 
-// The kit keeps the old place of the selected cell, and a copy would read another column
-pub fn column_moved(table: &Entity<TableState<Grid>>, cx: &mut App) {
-    table.update(cx, |grid, cx| {
-        grid.refresh(cx);
-        if grid.selected_cell().is_some()
-            && let Some((row, column)) = grid.delegate().selected
-        {
-            grid.set_selected_cell(row, column, cx);
+// Everything around the rows follows one cell, so they never stay without it
+pub fn follow(table: &Entity<TableState<Grid>>, event: &TableEvent, cx: &mut App) {
+    match event {
+        TableEvent::ColumnWidthsChanged(widths) => {
+            table.update(cx, |grid, _| grid.delegate_mut().resized(widths));
         }
-    });
+        // The first column numbers the rows
+        TableEvent::SelectCell(row, 0) => {
+            table.update(cx, |grid, cx| grid.set_selected_cell(*row, 1, cx));
+        }
+        TableEvent::SelectCell(row, column) => table.update(cx, |grid, cx| {
+            let rows = grid.delegate_mut();
+            rows.selected = Some((*row, *column));
+            rows.inspected = None;
+            cx.notify();
+        }),
+        // Escape clears the kit's selection, and then the arrow keys select nothing
+        TableEvent::ClearSelection => table.update(cx, reselect),
+        // The kit can drop a column before the row numbers, which stay first
+        TableEvent::MoveColumn(..) => table.update(cx, |grid, cx| {
+            grid.refresh(cx);
+            reselect(grid, cx);
+        }),
+        _ => {}
+    }
+}
+
+// The kit keeps the old place of the selected cell when the columns change
+pub fn reselect(grid: &mut TableState<Grid>, cx: &mut Context<TableState<Grid>>) {
+    let rows = grid.delegate();
+    if let Some((row, column)) = rows.selected.filter(|(row, _)| *row < rows.len()) {
+        grid.set_selected_cell(row, column, cx);
+    }
 }
 
 // False when there is nothing to select, or when the rows have the focus already

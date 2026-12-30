@@ -13,10 +13,8 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
-use gpui_kit::component::table::{DataTable, TableEvent, TableState};
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex,
-};
+use gpui_kit::component::table::{TableEvent, TableState};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FontWeight,
@@ -26,9 +24,11 @@ use gpui_kit::{
 };
 use rever_ui::{Palette, icon_button, menu_entry, picker};
 
-use super::cell_menu::{CellMenu, column_moved, copies, copy_items, copy_selected, focus_rows};
+use super::cell_menu::{
+    CellMenu, copies, copy_items, copy_selected, focus_rows, follow, open_value,
+};
 use super::controls::{menu_item, normal, segments, small, text_input};
-use super::grid::{Grid, HEADER_HEIGHT, ROW_HEIGHT};
+use super::grid::{Grid, GridView};
 use super::result::{ResultPane, RunState, Statement};
 use super::shell::{Entry, Shell};
 use super::suggest::{SharedCatalog, SqlCompletion, accept};
@@ -376,18 +376,8 @@ impl QueryTab {
 
     // False when no rows are shown, or when they have the focus already
     pub fn focus_result(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(pane) = self.results.get(self.shown) else {
-            return false;
-        };
-        let has_failed = matches!(
-            pane.state,
-            RunState::Finished {
-                end: End::Failed(_),
-                ..
-            }
-        );
-
-        !has_failed && focus_rows(&pane.grid, window, cx)
+        self.shown_grid()
+            .is_some_and(|grid| focus_rows(&grid, window, cx))
     }
 
     pub fn position(&self) -> String {
@@ -398,6 +388,20 @@ impl QueryTab {
         )
     }
 
+    // An error stands in place of the rows
+    pub fn shown_grid(&self) -> Option<Entity<TableState<Grid>>> {
+        let pane = self.results.get(self.shown)?;
+        let has_failed = matches!(
+            pane.state,
+            RunState::Finished {
+                end: End::Failed(_),
+                ..
+            }
+        );
+
+        (!has_failed).then(|| pane.grid.clone())
+    }
+
     pub(super) fn on_grid_event(
         &mut self,
         grid: &Entity<TableState<Grid>>,
@@ -405,20 +409,9 @@ impl QueryTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event {
-            TableEvent::ColumnWidthsChanged(widths) => {
-                grid.update(cx, |grid, _| grid.delegate_mut().resized(widths));
-            }
-            TableEvent::SelectCell(row, column) => grid.update(cx, |grid, cx| {
-                grid.delegate_mut().selected = Some((*row, *column));
-                cx.notify();
-            }),
-            // The kit can drop a column before the row numbers, which stay first
-            TableEvent::MoveColumn(..) => column_moved(grid, cx),
-            TableEvent::RightClickedCell(row, column) => {
-                self.open_menu(*row, *column, window, cx);
-            }
-            _ => {}
+        follow(grid, event, cx);
+        if let TableEvent::RightClickedCell(row, column) = event {
+            self.open_menu(*row, *column, window, cx);
         }
     }
 
@@ -435,7 +428,9 @@ impl QueryTab {
         let table = pane.grid.clone();
         table.update(cx, |grid, cx| grid.set_selected_cell(row, column, cx));
         let copies = copies(table.read(cx).delegate(), row, column);
-        let menu = PopupMenu::build(window, cx, |menu, _, _| copy_items(menu, copies));
+        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+            copy_items(open_value(menu), copies)
+        });
         self.menu = Some(CellMenu::open(table, menu, window, cx, |this, _| {
             this.menu = None;
         }));
@@ -907,12 +902,9 @@ impl QueryTab {
                 end: End::Failed(error),
                 ..
             } => self.error(pane, error, palette, cx).into_any_element(),
-            _ if pane.grid.read(cx).delegate().has_columns() => DataTable::new(&pane.grid)
-                .bordered(false)
-                .fixed_cols_border(false)
-                .header_row_height(px(HEADER_HEIGHT))
-                .with_size(px(ROW_HEIGHT))
-                .into_any_element(),
+            _ if pane.grid.read(cx).delegate().has_columns() => {
+                GridView(pane.grid.clone()).into_any_element()
+            }
             _ => div().into_any_element(),
         };
         let strip = match &pane.state {
@@ -954,7 +946,7 @@ impl QueryTab {
             ),
             _ => None,
         };
-        let choose = |this: &mut Self, index, cx: &mut Context<Self>| {
+        let choose = |this: &mut Self, index, _: &mut Window, cx: &mut Context<Self>| {
             this.shown = index;
             cx.notify();
         };

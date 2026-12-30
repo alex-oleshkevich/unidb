@@ -9,33 +9,36 @@ use gpui_kit::component::input::{
     Editor, EditorState, Enter, IndentInline, InputEvent, OutdentInline,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
-use gpui_kit::component::table::{DataTable, TableDelegate as _, TableEvent, TableState};
+use gpui_kit::component::table::{TableDelegate as _, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
+    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window, div, px,
     transparent_black,
 };
 use rever_ui::{Palette, icon_button};
 
-use super::cell_menu::{CellMenu, column_moved, copies, copy_items, copy_selected, focus_rows};
+use super::cell_menu::{
+    CellMenu, copies, copy_items, copy_selected, focus_rows, follow, open_value, reselect,
+};
 use super::controls::{menu_item, normal, segments, small};
 use super::fragment::highlighter;
-use super::grid::{Grid, GridEvent, HEADER_HEIGHT, Header, ROW_HEIGHT, short};
+use super::grid::{Grid, GridEvent, GridView, Header, grid_state, short};
 use super::query_tab::{CLOCK, mark};
 use super::reader::SharedReader;
 use super::result::{duration, grouped};
 use super::shell::{Entry, Shell};
 use super::suggest::{FieldCompletion, SharedCatalog, accept};
 use super::{CopyCell, NextPage, PreviousPage, ReloadRows, Runtime};
-use crate::browse::{Field, PAGE_ROWS, Page, PageSql, next_order, sorted};
+use crate::browse::{Field, PAGE_ROWS, Page, PageSql, identity, next_order, sorted};
 use crate::catalog::{Catalog, Table};
 use crate::completion::matched;
-use crate::db::{Access, Column, DbError, End, Event, Password, Row};
+use crate::db::{Access, Cell as Value, Column, DbError, End, Event, Password, Row, Run, Session};
 use crate::filter::{Mistake, mistake, pasted};
 use crate::project::Connection;
+use crate::value::{Link, Relations, links, relations, value_sql};
 
 const MESSAGE_CHARS: usize = 2_000;
 // A page that comes sooner shows no Stop button, which would only flash
@@ -57,6 +60,10 @@ enum Load {
 
 struct Shown {
     page: Page,
+    // As it was when the rows were read; the tree can know a newer one
+    table: Table,
+    // The cells of `identity`, for each row
+    identities: Vec<Row>,
     rows: usize,
     has_next: bool,
     millis: u128,
@@ -71,7 +78,9 @@ pub struct TableTab {
     catalog: SharedCatalog,
     reader: SharedReader,
     shell: WeakEntity<Shell>,
-    grid: Entity<TableState<Grid>>,
+    pub grid: Entity<TableState<Grid>>,
+    // The foreign keys of this table in the catalog they come from
+    links: Option<(Rc<Catalog>, Vec<Link>)>,
     filter: Entity<EditorState>,
     order: Entity<EditorState>,
     focus: FocusHandle,
@@ -87,23 +96,27 @@ pub struct TableTab {
 impl TableTab {
     pub fn new(
         table: Table,
+        filter: String,
         entry: &Entry,
         shell: WeakEntity<Shell>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let grid = cx.new(|cx| {
-            TableState::new(Grid::for_table(), window, cx)
-                .cell_selectable(true)
-                .col_selectable(false)
-                .row_header(false)
-                .sortable(false)
-        });
+        let grid = cx.new(|cx| grid_state(Grid::for_table(), window, cx));
         cx.subscribe_in(&grid, window, Self::on_table_event)
             .detach();
         cx.subscribe_in(&grid, window, Self::on_grid_event).detach();
-        let [filter, order] = [Field::Filter, Field::Order].map(|field| {
-            let field = cx.new(|cx| line_editor(field, window, cx));
+        let first = Page {
+            filter,
+            ..Page::default()
+        };
+        let fields = [Field::Filter, Field::Order].map(|field| {
+            let text = first.text(field).to_string();
+            let field = cx.new(|cx| {
+                let mut state = line_editor(field, window, cx);
+                state.set_value(text, window, cx);
+                state
+            });
             cx.subscribe_in(&field, window, |this, _, event, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.apply(window, cx),
                 InputEvent::Change => this.edited(cx),
@@ -112,6 +125,7 @@ impl TableTab {
             .detach();
             field
         });
+        let [filter, order] = fields;
 
         Self {
             table,
@@ -123,11 +137,12 @@ impl TableTab {
             reader: entry.reader.clone(),
             shell,
             grid,
+            links: None,
             filter,
             order,
             focus: cx.focus_handle(),
             load: Load::Idle,
-            first: Page::default(),
+            first,
             shown: None,
             menu: None,
             _load: None,
@@ -143,6 +158,94 @@ impl TableTab {
         self.connection.connection_id == connection_id
             && self.table.schema == table.schema
             && self.table.name == table.name
+    }
+
+    pub fn has_filter(&self, filter: &str) -> bool {
+        !matches!(self.load, Load::Failed { .. } | Load::Stopped) && self.sent_filter() == filter
+    }
+
+    // The one on its way, or else that of the rows on the screen
+    fn sent_filter(&self) -> &str {
+        match (&self.load, &self.shown) {
+            (Load::Running { filter, .. }, _) => filter,
+            (Load::Idle, _) | (_, None) => &self.first.filter,
+            (_, Some(shown)) => &shown.page.filter,
+        }
+    }
+
+    pub fn catalog(&self) -> Option<Rc<Catalog>> {
+        self.catalog
+            .borrow()
+            .as_ref()
+            .map(|(_, catalog)| catalog.clone())
+    }
+
+    pub fn relations(&mut self, row: usize, cx: &App) -> Relations {
+        let Some((engine, catalog)) = self.catalog.borrow().clone() else {
+            return Relations::default();
+        };
+        let Some(table) = catalog.table(engine, &self.table.schema, &self.table.name) else {
+            return Relations::default();
+        };
+        let known = self.links.take();
+        let known = known.filter(|(from, _)| Rc::ptr_eq(from, &catalog));
+        let (_, links) = self.links.insert(known.unwrap_or_else(|| {
+            let links = links(&catalog, table, engine);
+            (catalog.clone(), links)
+        }));
+
+        let grid = self.grid.read(cx).delegate();
+        relations(links, engine, |name| grid.cell_named(row, name))
+    }
+
+    pub fn home(&self) -> (WeakEntity<Shell>, String) {
+        (self.shell.clone(), self.connection.connection_id.clone())
+    }
+
+    // The whole value of a cell the grid holds the head of; none when nothing finds its row again
+    pub fn read_value(
+        &self,
+        row: usize,
+        column: usize,
+        cx: &App,
+    ) -> Option<impl Future<Output = Result<(Value, usize), String>> + use<>> {
+        let engine = self.connection.target.engine();
+        let grid = self.grid.read(cx).delegate();
+        let cells = grid.row(row)?;
+        let head = cells.get(column)?.clone();
+        let Shown {
+            table, identities, ..
+        } = self.shown.as_ref()?;
+        let hidden = identities.get(row).map_or(&[][..], Vec::as_slice);
+        let sql = value_sql(table, engine, grid.columns(), cells, hidden, column)?;
+        let runtime = cx.global::<Runtime>().0.clone();
+        let reader = self.reader.clone();
+        let connection = self.connection.clone();
+        let password = self.password.clone();
+
+        Some(async move {
+            let run = |session: &Session| session.run_value(sql);
+            let (_, rows) = read(reader, runtime, connection, password, run)
+                .await
+                .map_err(|error| error.message)?;
+            if rows.len() > 1 {
+                return Err("Another row looks the same, so the rest is not shown".into());
+            }
+            let row = rows.into_iter().next();
+            let [value, len] = row
+                .and_then(|row| <[Value; 2]>::try_from(row).ok())
+                .filter(|[value, _]| is_same(&head, value))
+                .ok_or("The row has changed since it was read")?;
+            let len = match (&len, &value) {
+                (Value::Number(len), _) => len.parse().ok(),
+                (_, Value::Text(text)) => Some(text.len()),
+                (_, Value::CutText { len, .. } | Value::Bytes { len, .. }) => Some(*len),
+                _ => None,
+            };
+            let len = len.ok_or("The server did not tell the length")?;
+
+            Ok((value, len))
+        })
     }
 
     pub fn status(&self) -> Vec<String> {
@@ -381,13 +484,8 @@ impl TableTab {
             .update(cx, |field, cx| field.set_value(order.clone(), window, cx));
 
         // A condition being typed waits for Enter
-        let filter = match (&self.load, &self.shown) {
-            (Load::Running { filter, .. }, _) => filter,
-            (Load::Idle, _) | (_, None) => &self.first.filter,
-            (_, Some(shown)) => &shown.page.filter,
-        };
         let page = Page {
-            filter: filter.clone(),
+            filter: self.sent_filter().to_string(),
             order,
             number: 0,
         };
@@ -471,7 +569,9 @@ impl TableTab {
         let connection = self.connection.clone();
         let password = self.password.clone();
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = read(reader, runtime, connection, password, sql.text.clone()).await;
+            let text = sql.text.clone();
+            let run = |session: &Session| session.run_closed(text, PAGE_ROWS + 1);
+            let result = read(reader, runtime, connection, password, run).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok((columns, rows)) => {
                     this.show(page, columns, rows, since.elapsed().as_millis(), window, cx);
@@ -495,7 +595,7 @@ impl TableTab {
     fn show(
         &mut self,
         page: Page,
-        columns: Vec<Column>,
+        mut columns: Vec<Column>,
         mut rows: Vec<Row>,
         millis: u128,
         window: &mut Window,
@@ -503,6 +603,14 @@ impl TableTab {
     ) {
         let has_next = rows.len() > PAGE_ROWS;
         rows.truncate(PAGE_ROWS);
+        let hidden = identity(&self.table, self.connection.target.engine()).len();
+        let own = columns.len().saturating_sub(hidden);
+        columns.truncate(own);
+        let identities = if hidden == 0 {
+            Vec::new()
+        } else {
+            rows.iter_mut().map(|row| row.split_off(own)).collect()
+        };
         let count = rows.len();
         let is_same_page = self.shown.as_ref().is_some_and(|shown| shown.page == page);
         let is_same_order = self
@@ -543,6 +651,8 @@ impl TableTab {
         self.load = Load::Ready;
         self.shown = Some(Shown {
             page,
+            table: self.table.clone(),
+            identities,
             rows: count,
             has_next,
             millis,
@@ -590,20 +700,9 @@ impl TableTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event {
-            TableEvent::ColumnWidthsChanged(widths) => {
-                grid.update(cx, |grid, _| grid.delegate_mut().resized(widths));
-            }
-            TableEvent::SelectCell(row, column) => grid.update(cx, |grid, cx| {
-                grid.delegate_mut().selected = Some((*row, *column));
-                cx.notify();
-            }),
-            // The kit can drop a column before the row numbers, which stay first
-            TableEvent::MoveColumn(..) => column_moved(grid, cx),
-            TableEvent::RightClickedCell(row, column) => {
-                self.open_menu(Some(*row), *column, window, cx);
-            }
-            _ => {}
+        follow(grid, event, cx);
+        if let TableEvent::RightClickedCell(row, column) = event {
+            self.open_menu(Some(*row), *column, window, cx);
         }
     }
 
@@ -664,7 +763,7 @@ impl TableTab {
             let ascending = next_order("", &name, engine);
             let descending = next_order(&ascending, &name, engine);
             let menu = match copies {
-                Some(copies) => copy_items(menu, copies),
+                Some(copies) => copy_items(open_value(menu), copies),
                 None => {
                     let name = name.clone();
                     menu.item(menu_item("Copy column name").on_click(move |_, _, cx| {
@@ -704,9 +803,9 @@ impl TableTab {
 
     fn change_columns(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Grid)) {
         self.grid.update(cx, |grid, cx| {
-            grid.clear_selection(cx);
             change(grid.delegate_mut());
             grid.refresh(cx);
+            reselect(grid, cx);
             cx.notify();
         });
         cx.notify();
@@ -742,7 +841,7 @@ impl TableTab {
             .gap(px(4.))
             .border_b_1()
             .border_color(palette.line)
-            .child(segments("table-view", ["Data"], 0, cx, |_, _, _| {}))
+            .child(segments("table-view", ["Data"], 0, cx, |_, _, _, _| {}))
             .child(div().flex_1())
             .when(is_slow, |bar| {
                 bar.child(
@@ -899,12 +998,7 @@ impl TableTab {
     fn body(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mono = cx.theme().mono_font_family.clone();
         if self.grid.read(cx).delegate().has_columns() {
-            return DataTable::new(&self.grid)
-                .bordered(false)
-                .fixed_cols_border(false)
-                .header_row_height(px(HEADER_HEIGHT))
-                .with_size(px(ROW_HEIGHT))
-                .into_any_element();
+            return GridView(self.grid.clone()).into_any_element();
         }
         let (message, color) = match &self.load {
             Load::Failed { message, .. } => (message.clone(), palette.error),
@@ -1008,16 +1102,27 @@ fn line_editor(field: Field, window: &mut Window, cx: &mut Context<EditorState>)
     state
 }
 
+// Another row can have taken the place of one without a key
+fn is_same(head: &Value, value: &Value) -> bool {
+    match (head, value) {
+        (Value::CutText { head, .. }, Value::Text(text) | Value::CutText { head: text, .. }) => {
+            text.starts_with(head)
+        }
+        (Value::Bytes { head, .. }, Value::Bytes { head: bytes, .. }) => bytes.starts_with(head),
+        _ => false,
+    }
+}
+
 async fn read(
     reader: SharedReader,
     runtime: tokio::runtime::Handle,
     connection: Connection,
     password: Option<Password>,
-    sql: String,
+    start: impl FnOnce(&Session) -> Run,
 ) -> Result<(Vec<Column>, Vec<Row>), DbError> {
     let session = reader.session(runtime, connection, password).await?;
 
-    let mut run = session.run_closed(sql, PAGE_ROWS + 1);
+    let mut run = start(&session);
     let mut columns = Vec::new();
     let mut rows = Vec::new();
     while let Some(event) = run.next().await {

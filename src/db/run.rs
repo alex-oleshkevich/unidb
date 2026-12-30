@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
-use super::{DbError, MAX_CELL_BYTES};
+use super::DbError;
 
 pub(super) const HOLD: Duration = Duration::from_secs(30);
 const BATCH_ROWS: usize = 200;
@@ -19,26 +19,43 @@ pub struct Column {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cell {
     Null,
+    // As the server writes it. In SQLite 1 and '1' are two values of one column
+    Number(String),
     Text(String),
     CutText { head: String, len: usize },
     Bytes { head: Vec<u8>, len: usize },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Number,
+    Text,
+    Bytes,
+}
+
 impl Cell {
-    pub(super) fn text(value: &str) -> Self {
-        if value.len() <= MAX_CELL_BYTES {
+    pub(super) fn text(value: &str, cap: usize) -> Self {
+        if value.len() <= cap {
             return Self::Text(value.to_string());
         }
 
         Self::CutText {
-            head: value[..value.floor_char_boundary(MAX_CELL_BYTES)].to_string(),
+            head: value[..value.floor_char_boundary(cap)].to_string(),
             len: value.len(),
         }
     }
 
-    pub(super) fn bytes(value: &[u8]) -> Self {
+    // A numeric of PostgreSQL can have 147,000 digits
+    pub(super) fn number(value: &str, cap: usize) -> Self {
+        match Self::text(value, cap) {
+            Self::Text(text) => Self::Number(text),
+            cut => cut,
+        }
+    }
+
+    pub(super) fn bytes(value: &[u8], cap: usize) -> Self {
         Self::Bytes {
-            head: value[..value.len().min(MAX_CELL_BYTES)].to_vec(),
+            head: value[..value.len().min(cap)].to_vec(),
             len: value.len(),
         }
     }
@@ -121,6 +138,7 @@ impl Run {
 }
 
 pub(super) struct Sink {
+    pub cell_bytes: usize,
     events: mpsc::Sender<Event>,
     more: mpsc::Receiver<()>,
     cancelled: watch::Receiver<bool>,
@@ -132,7 +150,11 @@ pub(super) struct Sink {
     stopped: bool,
 }
 
-pub(super) fn channel(limit: usize, hold: Duration) -> (Run, Sink, watch::Receiver<bool>) {
+pub(super) fn channel(
+    limit: usize,
+    hold: Duration,
+    cell_bytes: usize,
+) -> (Run, Sink, watch::Receiver<bool>) {
     let (events, receive_events) = mpsc::channel(BATCHES_IN_FLIGHT);
     let (more, wait_more) = mpsc::channel(1);
     let (cancel, cancelled) = watch::channel(false);
@@ -144,6 +166,7 @@ pub(super) fn channel(limit: usize, hold: Duration) -> (Run, Sink, watch::Receiv
         finished: false,
     };
     let sink = Sink {
+        cell_bytes,
         events,
         more: wait_more,
         cancelled: cancelled.clone(),

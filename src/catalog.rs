@@ -19,6 +19,8 @@ pub struct TableColumn {
     pub nullable: bool,
     // Its place in the primary key, from 1
     pub key_place: Option<u32>,
+    // MySQL leaves it out of *
+    pub is_invisible: bool,
     // What an enum allows, empty for any other type
     pub values: Vec<String>,
 }
@@ -29,17 +31,23 @@ pub struct Table {
     pub name: String,
     pub kind: ObjectKind,
     pub estimated_rows: Option<u64>,
+    // Only SQLite has it, and not in every table
+    pub has_rowid: bool,
     pub columns: Vec<TableColumn>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForeignKey {
+    // Several columns can make one link
+    pub constraint: String,
     pub schema: String,
     pub table: String,
     pub column: String,
     pub target_schema: String,
     pub target_table: String,
     pub target_column: String,
+    // Only SQLite lets the two columns have different ones
+    pub has_collation: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +125,8 @@ impl Catalog {
             nullable,
             key_place,
             values,
+            has_rowid,
+            is_invisible,
         ] in read(session, queries.columns).await?
         {
             let is_same = tables
@@ -132,6 +142,7 @@ impl Catalog {
                         ObjectKind::Table
                     },
                     estimated_rows: rows.parse().ok(),
+                    has_rowid: has_rowid == "1",
                     columns: Vec::new(),
                 });
             }
@@ -150,6 +161,7 @@ impl Catalog {
                     type_name: type_name.chars().take(MAX_TYPE_CHARS).collect(),
                     nullable: nullable == "1",
                     key_place: key_place.parse().ok(),
+                    is_invisible: is_invisible == "1",
                 });
             }
         }
@@ -159,19 +171,23 @@ impl Catalog {
             .into_iter()
             .map(
                 |[
+                    constraint,
                     schema,
                     table,
                     column,
                     target_schema,
                     target_table,
                     target_column,
+                    has_collation,
                 ]| ForeignKey {
+                    constraint,
                     schema,
                     table,
                     column,
                     target_schema,
                     target_table,
                     target_column,
+                    has_collation: has_collation == "1",
                 },
             )
             .collect();
@@ -248,7 +264,7 @@ async fn read<const WIDTH: usize>(
 fn text(cell: Cell) -> String {
     match cell {
         Cell::Null => String::new(),
-        Cell::Text(text) | Cell::CutText { head: text, .. } => text,
+        Cell::Number(text) | Cell::Text(text) | Cell::CutText { head: text, .. } => text,
         // information_schema returns some names as binary strings
         Cell::Bytes { head, .. } => String::from_utf8_lossy(&head).into_owned(),
     }
@@ -271,18 +287,19 @@ fn queries(engine: Engine) -> Queries {
 }
 
 const POSTGRES: Queries = Queries {
-    current_schema: "select coalesce(current_schema(), 'public')",
+    current_schema: "select coalesce(pg_catalog.current_schema(), 'public')",
     columns: "select n.nspname, c.relname,
        case when c.relkind in ('v', 'm') then 'view' else 'table' end,
        case when c.relkind in ('v', 'f') or c.reltuples < 0 then null else c.reltuples::bigint end,
-       a.attname, format_type(a.atttypid, a.atttypmod),
+       a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),
        case when a.attnotnull then 0 else 1 end,
        (select k.place from pg_catalog.pg_constraint p
-        cross join lateral unnest(p.conkey) with ordinality as k(attnum, place)
+        cross join lateral pg_catalog.unnest(p.conkey) with ordinality as k(attnum, place)
         where p.conrelid = c.oid and p.contype = 'p' and k.attnum = a.attnum),
-       (select json_agg(v.enumlabel order by v.enumsortorder)::text from (
+       (select pg_catalog.json_agg(v.enumlabel order by v.enumsortorder)::text from (
           select e.enumlabel, e.enumsortorder from pg_catalog.pg_enum e
-          where e.enumtypid = a.atttypid order by e.enumsortorder limit 400) v)
+          where e.enumtypid = a.atttypid order by e.enumsortorder limit 400) v),
+       null, null
 from pg_catalog.pg_class c
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
 left join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
@@ -290,7 +307,8 @@ where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition
   and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_toast%'
   and n.nspname not like 'pg\\_temp%'
 order by n.nspname, c.relname, c.oid, a.attnum",
-    foreign_keys: "select n.nspname, c.relname, a.attname, fn.nspname, fc.relname, fa.attname
+    foreign_keys:
+        "select k.conname, n.nspname, c.relname, a.attname, fn.nspname, fc.relname, fa.attname, null
 from pg_catalog.pg_constraint k
 join pg_catalog.pg_class c on c.oid = k.conrelid
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
@@ -325,7 +343,7 @@ const MYSQL: Queries = Queries {
        case when t.table_type like '%VIEW' then 'view' else 'table' end,
        t.table_rows, c.column_name, c.column_type,
        case when c.is_nullable = 'YES' then 1 else 0 end,
-       k.ordinal_position, null
+       k.ordinal_position, null, null, c.extra like '%INVISIBLE%'
 from information_schema.tables t
 left join information_schema.columns c
   on c.table_schema = t.table_schema and c.table_name = t.table_name
@@ -334,8 +352,8 @@ left join information_schema.key_column_usage k
   and k.column_name = c.column_name and k.constraint_name = 'PRIMARY'
 where t.table_schema not in ('mysql', 'sys', 'information_schema', 'performance_schema')
 order by t.table_schema, t.table_name, c.ordinal_position",
-    foreign_keys: "select table_schema, table_name, column_name,
-       referenced_table_schema, referenced_table_name, referenced_column_name
+    foreign_keys: "select constraint_name, table_schema, table_name, column_name,
+       referenced_table_schema, referenced_table_name, referenced_column_name, null
 from information_schema.key_column_usage
 where referenced_table_name is not null
 order by table_schema, table_name, constraint_name, ordinal_position",
@@ -351,16 +369,20 @@ const SQLITE: Queries = Queries {
     current_schema: "select 'main'",
     columns: "select 'main', t.name, t.type, null, c.name, lower(c.type),
        case when c.\"notnull\" = 0 and c.pk = 0 then 1 else 0 end,
-       nullif(c.pk, 0), null
+       nullif(c.pk, 0), null, (select 1 - l.wr from pragma_table_list(t.name) l), null
 from sqlite_schema t left join pragma_table_xinfo(t.name) c on c.hidden <> 1
 where t.type in ('table', 'view') and t.name not like 'sqlite\\_%' escape '\\'
 order by t.name, c.cid",
-    // A foreign key without a column list points at the target's primary key
-    foreign_keys: "select 'main', t.name, f.\"from\", 'main', f.\"table\",
-       coalesce(f.\"to\", (select p.name from pragma_table_info(f.\"table\") p where p.pk = f.seq + 1), '')
-from sqlite_schema t join pragma_foreign_key_list(t.name) f
-where t.type = 'table'
-order by t.name, f.id, f.seq",
+    // A foreign key without a column list points at the target's primary key.
+    // No pragma tells the collation of a column
+    foreign_keys: "select k.id, 'main', k.name, k.own, 'main', k.target, k.target_column,
+       (select max(instr(lower(s.sql), 'collate') > 0) from sqlite_schema s
+         where s.type = 'table' and s.name collate nocase in (k.name, k.target))
+from (select f.id, f.seq, t.name, f.\"from\" as own, f.\"table\" as target,
+        coalesce(f.\"to\", (select p.name from pragma_table_info(f.\"table\") p where p.pk = f.seq + 1), '') as target_column
+      from sqlite_schema t join pragma_foreign_key_list(t.name) f
+      where t.type = 'table') k
+order by k.name, k.id, k.seq",
     functions: None,
     types: None,
 };

@@ -4,7 +4,7 @@ use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Selectable as _, Sizable as _, h_flex};
 use gpui_kit::{
     App, Context, Div, Entity, FontWeight, IntoElement, ParentElement as _, SharedString,
-    Styled as _, div, px, transparent_black,
+    Styled as _, Window, div, px, transparent_black,
 };
 use rever_ui::Palette;
 
@@ -52,7 +52,7 @@ pub fn segments<V: 'static>(
     labels: impl IntoIterator<Item = impl Into<SharedString>>,
     selected: usize,
     cx: &mut Context<V>,
-    choose: impl Fn(&mut V, usize, &mut Context<V>) + Copy + 'static,
+    choose: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Copy + 'static,
 ) -> Div {
     let palette = *cx.global::<Palette>();
     let buttons = labels.into_iter().enumerate().map(|(index, label)| {
@@ -70,7 +70,7 @@ pub fn segments<V: 'static>(
             .custom(variant)
             .label(label)
             .selected(is_selected)
-            .on_click(cx.listener(move |this, _, _, cx| choose(this, index, cx)));
+            .on_click(cx.listener(move |this, _, window, cx| choose(this, index, window, cx)));
 
         small(button)
     });

@@ -14,6 +14,7 @@ fn orders() -> Table {
         type_name: "text".into(),
         nullable: true,
         key_place: None,
+        is_invisible: false,
         values: values.iter().map(|value| value.to_string()).collect(),
     };
 
@@ -22,6 +23,7 @@ fn orders() -> Table {
         name: "orders".into(),
         kind: ObjectKind::Table,
         estimated_rows: None,
+        has_rowid: true,
         columns: vec![
             column("id", &[]),
             column("status", &STATUS),

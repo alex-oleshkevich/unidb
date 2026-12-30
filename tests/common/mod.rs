@@ -17,7 +17,7 @@ impl Seen {
             .map(|row| {
                 row.iter()
                     .map(|cell| match cell {
-                        Cell::Text(text) => text.as_str(),
+                        Cell::Number(text) | Cell::Text(text) => text.as_str(),
                         Cell::Null => "NULL",
                         Cell::CutText { .. } => "CUT",
                         Cell::Bytes { .. } => "BYTES",

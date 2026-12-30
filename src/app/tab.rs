@@ -1,6 +1,8 @@
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::table::TableState;
 use gpui_kit::{AnyView, App, Entity, EntityId, SharedString, Window};
 
+use super::grid::Grid;
 use super::query_tab::{QueryTab, Source};
 use super::shell::Entry;
 use super::table_tab::TableTab;
@@ -99,6 +101,13 @@ impl OpenTab {
         match self {
             Self::Query(tab) => tab.update(cx, |tab, cx| tab.connect_to(entry, cx)),
             Self::Table(tab) => tab.update(cx, |tab, cx| tab.connect_to(entry, window, cx)),
+        }
+    }
+
+    pub fn grid(&self, cx: &App) -> Option<Entity<TableState<Grid>>> {
+        match self {
+            Self::Query(tab) => tab.read(cx).shown_grid(),
+            Self::Table(tab) => Some(tab.read(cx).grid.clone()),
         }
     }
 
