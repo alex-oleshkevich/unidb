@@ -3,7 +3,9 @@ mod common;
 use std::time::Duration;
 
 use common::{all, finish, open, server, to_limit};
-use unidb::db::{Access, End, Password, Session, Target};
+use unidb::catalog::Catalog;
+use unidb::completion::table_fix;
+use unidb::db::{Access, End, Engine, Password, Session, Target};
 
 const ADDRESS: &str = "UNIDB_TEST_POSTGRES";
 
@@ -274,4 +276,69 @@ async fn knows_an_ended_session() {
     let seen = all(&session, "select pg_terminate_backend(pg_backend_pid())").await;
 
     assert!(seen.error().connection_lost, "{seen:?}");
+}
+
+// What the server says besides the rows reaches the run, and nothing that unidb itself caused.
+// GIVEN a statement that raises a notice and a warning, on a connection of either kind
+// WHEN it is run, and then "select 1"
+// THEN the run has both lines with their detail
+// AND "select 1" has none
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn hears_the_notices_of_a_run() {
+    for access in [Access::Write, Access::ReadOnly] {
+        let session = open(&server(ADDRESS), access).await;
+
+        let seen = all(
+            &session,
+            "do $$ begin raise notice 'first'; \
+             raise warning 'second' using detail = 'more'; end $$",
+        )
+        .await;
+
+        assert_eq!(
+            seen.messages,
+            ["NOTICE: first", "WARNING: second\nDETAIL: more"]
+        );
+        assert_eq!(all(&session, "select 1").await.messages, [""; 0]);
+    }
+}
+
+// A server cannot fill the memory with messages.
+// GIVEN a statement that raises 500 notices of 10,000 characters
+// WHEN it is run
+// THEN 200 lines of 2,000 characters are kept
+// AND the last line says that 300 more are left out
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn caps_the_messages() {
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+
+    let seen = all(
+        &session,
+        "do $$ begin for i in 1..500 loop raise notice '%', repeat('x', 10000); end loop; end $$",
+    )
+    .await;
+
+    assert_eq!(seen.messages.len(), 201);
+    assert_eq!(seen.messages[0].chars().count(), 2_000);
+    assert_eq!(seen.messages[200], "300 more messages left out");
+}
+
+// The server's own error for an unknown table leads to the closest name.
+// GIVEN a table shipments
+// WHEN "select * from shipment" fails
+// THEN the fix puts "shipments" where "shipment" stands
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn names_the_closest_table() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    all(&session, "create table if not exists shipments (id int)").await;
+    let catalog = Catalog::load(&session, Engine::Postgres).await.unwrap();
+    let sql = "select * from shipment";
+
+    let seen = all(&session, sql).await;
+    let fix = table_fix(sql, seen.error(), Engine::Postgres, &catalog, "public").unwrap();
+
+    assert_eq!((fix.range, fix.insert.as_str()), (14..22, "shipments"));
 }

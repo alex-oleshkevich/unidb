@@ -7,10 +7,12 @@ use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::catalog::{Catalog, ObjectKind, Table};
-use crate::db::Engine;
+use crate::db::{DbError, Engine};
 use crate::split::{Scan, Token};
 
 const MAX_ITEMS: usize = 200;
+// How alike a table's name must be to be offered for an unknown one, from 0 to 1
+const ALIKE_NAME: f64 = 0.6;
 
 // Words that can follow a table and are not its alias, and that need quotes as a name
 // What PostgreSQL 18 and MySQL 9 list as reserved, and what SQLite and MariaDB 11.8 refuse as a bare name
@@ -172,6 +174,8 @@ struct Relation {
     schema: Option<String>,
     name: String,
     alias: Option<String>,
+    // The tokens of the written name, its schema included
+    written: Range<usize>,
 }
 
 impl Relation {
@@ -297,6 +301,82 @@ pub(crate) fn at_caret(sql: &str, caret: usize, engine: Engine) -> Option<Caret<
         is_literal,
         quote,
     })
+}
+
+// A name in a statement that the server does not know, and what to write in its place
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableFix {
+    pub range: Range<usize>,
+    pub insert: String,
+}
+
+pub fn table_fix(
+    sql: &str,
+    error: &DbError,
+    engine: Engine,
+    catalog: &Catalog,
+    current_schema: &str,
+) -> Option<TableFix> {
+    // PostgreSQL points at the name, the other two only quote it in the message
+    let named = match (engine, error.code.as_deref()?) {
+        (Engine::Postgres, "42P01") => None,
+        (Engine::MySql, "1146") => Some(error.message.split('\'').nth(1)?),
+        (Engine::Sqlite, _) => Some(error.message.strip_prefix("no such table: ")?),
+        _ => return None,
+    };
+    let named = named.map(|name| name.rsplit('.').next().unwrap_or(name));
+    let query = at_caret(sql, 0, engine)?.query;
+    let range_of = |tokens: Range<usize>| {
+        let first = query.tokens.get(tokens.start)?;
+        let last = query.tokens.get(tokens.end.checked_sub(1)?)?;
+        Some(first.range.start..last.range.end)
+    };
+    let relation = query
+        .relations()
+        .0
+        .into_iter()
+        .find(|relation| match named {
+            Some(named) => relation.name.eq_ignore_ascii_case(named),
+            None => error.position.is_some_and(|position| {
+                range_of(relation.written.clone()).is_some_and(|range| range.contains(&position))
+            }),
+        })?;
+
+    let typed = relation.name.to_lowercase();
+    let schema = relation.schema.as_deref();
+    let (_, _, table) = catalog
+        .tables
+        .iter()
+        .filter(|table| schema.is_none_or(|schema| table.schema.eq_ignore_ascii_case(schema)))
+        // A schema read before the table was dropped still lists it
+        .filter(|table| {
+            table.name != relation.name || schema.is_none() && table.schema != current_schema
+        })
+        .map(|table| {
+            let alike = strsim::normalized_damerau_levenshtein(&typed, &table.name.to_lowercase());
+            (alike, table.schema == current_schema, table)
+        })
+        .filter(|(alike, ..)| *alike >= ALIKE_NAME)
+        .max_by(|(one, one_is_near, _), (other, other_is_near, _)| {
+            one.total_cmp(other).then(one_is_near.cmp(other_is_near))
+        })?;
+
+    // A written schema stays as it is, so only the name behind it changes
+    let (range, insert) = if schema.is_some() {
+        let last = relation.written.end.checked_sub(1)?..relation.written.end;
+        (range_of(last)?, quoted(&table.name, engine))
+    } else if table.schema == current_schema {
+        (range_of(relation.written)?, quoted(&table.name, engine))
+    } else {
+        let insert = format!(
+            "{}.{}",
+            quoted(&table.schema, engine),
+            quoted(&table.name, engine)
+        );
+        (range_of(relation.written)?, insert)
+    };
+
+    Some(TableFix { range, insert })
 }
 
 pub fn quoted(name: &str, engine: Engine) -> String {
@@ -689,6 +769,7 @@ impl Query<'_> {
         }
         let is_name = |index: usize| self.name(index).filter(|_| !is_reserved(self.word(index)));
 
+        let first = index;
         let mut name = is_name(index)?;
         let mut schema = None;
         index += 1;
@@ -703,6 +784,7 @@ impl Query<'_> {
             schema = Some(std::mem::replace(&mut name, next));
             index += 2;
         }
+        let written = first..index;
         if self.word(index).eq_ignore_ascii_case("as") {
             index += 1;
         }
@@ -717,6 +799,7 @@ impl Query<'_> {
                 schema,
                 name,
                 alias,
+                written,
             },
             index,
         ))

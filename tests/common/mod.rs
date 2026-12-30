@@ -7,6 +7,7 @@ pub struct Seen {
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
     pub limits: usize,
+    pub messages: Vec<String>,
     pub end: Option<End>,
 }
 
@@ -46,6 +47,7 @@ pub async fn finish(run: &mut Run) -> Seen {
             Event::Columns(columns) => seen.columns = columns,
             Event::Rows(rows) => seen.rows.extend(rows),
             Event::LimitReached => seen.limits += 1,
+            Event::Messages(messages) => seen.messages.extend(messages),
             Event::Finished(end) => seen.end = Some(end),
         }
     }

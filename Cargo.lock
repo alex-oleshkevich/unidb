@@ -8214,6 +8214,7 @@ dependencies = [
  "toml_edit 0.25.22+spec-1.1.0",
  "tree-sitter",
  "tree-sitter-sequel",
+ "unicode-width",
  "url",
  "uuid",
 ]

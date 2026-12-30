@@ -787,10 +787,19 @@ impl TableTab {
                 .item(act("Hide column", Grid::toggle))
         });
         self.set_menu_open(true, cx);
-        self.menu = Some(CellMenu::open(table, menu, window, cx, |this, cx| {
-            this.menu = None;
-            this.set_menu_open(false, cx);
-        }));
+        let focus = table.focus_handle(cx);
+        let position = window.mouse_position();
+        self.menu = Some(CellMenu::open(
+            focus,
+            position,
+            menu,
+            window,
+            cx,
+            |this, cx| {
+                this.menu = None;
+                this.set_menu_open(false, cx);
+            },
+        ));
     }
 
     // The tooltip of a header would cover the menu
@@ -1129,7 +1138,7 @@ async fn read(
         match event {
             Event::Columns(found) => columns = found,
             Event::Rows(batch) => rows.extend(batch),
-            Event::LimitReached => {}
+            Event::LimitReached | Event::Messages(_) => {}
             Event::Finished(End::Failed(error)) => {
                 if error.connection_lost {
                     reader.forget(&session).await;

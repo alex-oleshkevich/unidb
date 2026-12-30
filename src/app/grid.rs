@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
@@ -16,6 +17,7 @@ use serde_json::{Map, Number, Value};
 use super::theme::Colors;
 
 use crate::db::{self, Cell, Row};
+pub use crate::text::shown;
 use crate::value::is_number;
 
 const CHAR_WIDTH: f32 = 8.;
@@ -27,8 +29,6 @@ const ARROW_WIDTH: f32 = 14.;
 const ROW_HEIGHT: f32 = 24.;
 const HEADER_HEIGHT: f32 = 28.;
 const MEASURED_ROWS: usize = 100;
-const SHOWN_CHARS: usize = 300;
-const SHOWN_BYTES: usize = 32;
 const TYPE_CHARS: usize = 200;
 
 #[derive(Clone, Copy)]
@@ -113,7 +113,8 @@ pub struct Grid {
     // The next page keeps the widths of this one
     is_measured: bool,
     widths: Vec<f32>,
-    rows: Vec<Row>,
+    // Shared with the text view, which is written in the background
+    rows: Vec<Arc<Row>>,
 }
 
 impl Grid {
@@ -232,7 +233,7 @@ impl Grid {
                 *current = current.max(width(shown(cell).chars().count()));
             }
         }
-        self.rows.extend(rows);
+        self.rows.extend(rows.into_iter().map(Arc::new));
 
         widths != self.widths
     }
@@ -274,7 +275,14 @@ impl Grid {
     }
 
     pub fn row(&self, row: usize) -> Option<&Row> {
-        self.rows.get(row)
+        self.rows.get(row).map(Arc::as_ref)
+    }
+
+    // The columns, those on the screen in their order, and the first rows
+    pub fn snapshot(&self, rows: usize) -> (Vec<db::Column>, Vec<usize>, Vec<Arc<Row>>) {
+        let first = self.rows[..self.rows.len().min(rows)].to_vec();
+
+        (self.columns.clone(), self.order.clone(), first)
     }
 
     pub fn cell_named(&self, row: usize, name: &str) -> Option<&Cell> {
@@ -585,24 +593,4 @@ pub fn short(name: &str) -> String {
 
 fn width(chars: usize) -> f32 {
     (chars as f32 * CHAR_WIDTH + CELL_PADDING).clamp(MIN_WIDTH, MAX_WIDTH)
-}
-
-pub fn shown(cell: &Cell) -> String {
-    let line = |text: &str| -> String {
-        text.chars()
-            .take(SHOWN_CHARS)
-            .map(|next| if next.is_control() { ' ' } else { next })
-            .collect()
-    };
-
-    match cell {
-        Cell::Null => "NULL".to_string(),
-        Cell::Number(text) | Cell::Text(text) => line(text),
-        Cell::CutText { head, .. } => format!("{}…", line(head)),
-        Cell::Bytes { head, len } => {
-            let hex = hex::encode(&head[..head.len().min(SHOWN_BYTES)]);
-            let more = if *len > SHOWN_BYTES { "…" } else { "" };
-            format!("0x{hex}{more}")
-        }
-    }
 }

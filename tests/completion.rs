@@ -1,6 +1,6 @@
 use unidb::catalog::{Catalog, ForeignKey, ObjectKind, Table, TableColumn};
-use unidb::completion::{complete, quoted};
-use unidb::db::Engine;
+use unidb::completion::{complete, quoted, table_fix};
+use unidb::db::{DbError, Engine};
 
 fn table(schema: &str, name: &str, columns: &[&str]) -> Table {
     Table {
@@ -214,4 +214,52 @@ fn offers_keywords_by_their_beginning() {
     let found = offered("select p|");
     assert!(found.contains(&"primary key".to_string()));
     assert!(found.iter().all(|word| word.starts_with('p')), "{found:?}");
+}
+
+// The statement as it reads once the offered name is written into it
+fn fixed(engine: Engine, sql: &str, error: DbError) -> Option<String> {
+    let fix = table_fix(sql, &error, engine, &shop(), "public")?;
+    let mut sql = sql.to_string();
+    sql.replace_range(fix.range, &fix.insert);
+
+    Some(sql)
+}
+
+fn unknown(sql: &str, name: &str) -> DbError {
+    DbError {
+        code: Some("42P01".into()),
+        position: sql.find(name),
+        ..DbError::default()
+    }
+}
+
+// An unknown table is answered with the closest name, or with nothing.
+// GIVEN the tables public.customers, public.orders and audit.entries
+// WHEN a statement names "ordres", "public.custmers", "entries" or "invoices"
+// THEN the name becomes "orders", "public.customers" and "audit.entries"
+// AND nothing is offered for "invoices", nor for an error that is not about a table
+#[test]
+fn offers_the_closest_table_for_an_unknown_one() {
+    let fix = |sql: &str, name: &str| fixed(Engine::Postgres, sql, unknown(sql, name));
+
+    assert_eq!(
+        fix("select * from ordres o", "ordres").unwrap(),
+        "select * from orders o"
+    );
+    assert_eq!(
+        fix("select 1 from public.custmers", "public").unwrap(),
+        "select 1 from public.customers"
+    );
+    assert_eq!(
+        fix("select * from orders join entries on true", "entries").unwrap(),
+        "select * from orders join audit.entries on true"
+    );
+    assert_eq!(fix("select * from invoices", "invoices"), None);
+
+    let other = DbError {
+        code: Some("42703".into()),
+        position: Some(14),
+        ..DbError::default()
+    };
+    assert_eq!(fixed(Engine::Postgres, "select * from ordres", other), None);
 }

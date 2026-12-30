@@ -4,7 +4,7 @@ use mysql_async::{Conn, Error, Opts, OptsBuilder, SslOpts, Value};
 use secrecy::ExposeSecret as _;
 use tokio::time::timeout;
 
-use super::run::{Cell, Column, Kind, Sink};
+use super::run::{Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
 use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads};
 
 const BINARY_CHARSET: u16 = 63;
@@ -81,6 +81,12 @@ impl MySql {
     pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
         let is_mariadb = self.conn.server_version().0 >= 10;
         let mut result = self.statement(sql, sink).await;
+        // A statement killed at the limit warns only about being killed
+        let was_killed = sink.stopped() && (self.access == Access::ReadOnly || only_reads(sql));
+        if result.is_ok() && !was_killed && self.conn.get_warnings() > 0 {
+            let warnings = self.warnings().await;
+            sink.messages(warnings).await;
+        }
         if let Err(error) = &mut result {
             error.connection_lost |=
                 !is_mariadb && error.code.as_deref() == Some(MYSQL_IDLE_TOO_LONG);
@@ -151,6 +157,28 @@ impl MySql {
             Err(error) => Err(db_error(error, sql)),
             Ok(()) => Ok(None),
         }
+    }
+
+    // Read on the same session once the rows are through; the statement itself is not sent again
+    async fn warnings(&mut self) -> Vec<String> {
+        let total = usize::from(self.conn.get_warnings());
+        let shown = self
+            .conn
+            .query::<(String, u32, Vec<u8>), _>(format!("SHOW WARNINGS LIMIT {MAX_MESSAGES}"))
+            .await;
+        let shown = match shown {
+            Ok(shown) => shown,
+            Err(error) => return vec![format!("The warnings could not be read: {error}")],
+        };
+
+        let mut messages = Messages::default();
+        messages.leave_out(total.saturating_sub(shown.len()));
+        for (level, code, message) in shown {
+            let message = String::from_utf8_lossy(&message);
+            messages.push(&format!("{level} {code}: {message}"));
+        }
+
+        messages.take()
     }
 
     async fn guard(&mut self, sql: &str) -> Result<(), DbError> {

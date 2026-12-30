@@ -1,0 +1,97 @@
+use std::sync::Arc;
+
+use unicode_width::UnicodeWidthStr as _;
+
+use crate::db::{Cell, Column, Row};
+use crate::value::is_number;
+
+const SHOWN_CHARS: usize = 300;
+const SHOWN_BYTES: usize = 32;
+
+// One line, however the value is written
+pub fn line(text: &str) -> String {
+    text.chars()
+        .take(SHOWN_CHARS)
+        .map(|next| if next.is_control() { ' ' } else { next })
+        .collect()
+}
+
+pub fn shown(cell: &Cell) -> String {
+    match cell {
+        Cell::Null => "NULL".to_string(),
+        Cell::Number(text) | Cell::Text(text) => line(text),
+        Cell::CutText { head, .. } => format!("{}…", line(head)),
+        Cell::Bytes { head, len } => {
+            let hex = hex::encode(&head[..head.len().min(SHOWN_BYTES)]);
+            let more = if *len > SHOWN_BYTES { "…" } else { "" };
+            format!("0x{hex}{more}")
+        }
+    }
+}
+
+// The rows as aligned columns, as many of them as fit into max_bytes
+pub fn table(
+    columns: &[Column],
+    order: &[usize],
+    rows: &[Arc<Row>],
+    total: usize,
+    max_bytes: usize,
+) -> String {
+    let names: Vec<String> = order
+        .iter()
+        .map(|column| line(&columns[*column].name))
+        .collect();
+    let numbers: Vec<bool> = order
+        .iter()
+        .map(|column| is_number(&columns[*column].type_name))
+        .collect();
+    let mut widths: Vec<usize> = names.iter().map(|name| name.width()).collect();
+    let mut cells = Vec::new();
+    for row in rows {
+        let next: Vec<String> = order.iter().map(|column| shown(&row[*column])).collect();
+        let wider: Vec<usize> = widths
+            .iter()
+            .zip(&next)
+            .map(|(width, text)| (*width).max(text.width()))
+            .collect();
+        // Padding makes every line as long as the longest
+        let line_bytes = wider.iter().sum::<usize>() + 3 * wider.len();
+        if (cells.len() + 3) * line_bytes > max_bytes {
+            break;
+        }
+        widths = wider;
+        cells.push(next);
+    }
+
+    let write = |values: &[String], numbers: &[bool]| {
+        let padded: Vec<String> = values
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .map(|(place, (value, width))| {
+                let space = " ".repeat(width.saturating_sub(value.width()));
+                if numbers.get(place) == Some(&true) {
+                    format!(" {space}{value} ")
+                } else {
+                    format!(" {value}{space} ")
+                }
+            })
+            .collect();
+        padded.join("|").trim_end().to_string() + "\n"
+    };
+    let rule: Vec<String> = widths.iter().map(|width| "-".repeat(width + 2)).collect();
+
+    let mut text = write(&names, &[]);
+    text.push_str(&rule.join("+"));
+    text.push('\n');
+    for row in &cells {
+        text.push_str(&write(row, &numbers));
+    }
+    text.push_str(&match (cells.len(), total) {
+        (1, 1) => "(1 row)".to_string(),
+        (written, total) if written == total => format!("({total} rows)"),
+        (written, total) => format!("(first {written} of {total} rows)"),
+    });
+
+    text
+}
