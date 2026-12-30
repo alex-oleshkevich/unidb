@@ -10,6 +10,7 @@ default:
 [doc("install the skills pinned in apm.yml and vendored in .apm/skills")]
 install-skills:
     uvx --from apm-cli==0.34.0 apm install --target claude,codex
+    scripts/install-denrei-skill.sh
 
 [doc("build the app; pass --release for frame times")]
 build *args:

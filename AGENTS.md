@@ -23,6 +23,14 @@ workers, `live-run` for running and dogfooding the app, `tokio-patterns` for asy
 `work-loop` skill for every task.** UI work also loads `ui-rules`, `gpui-kit` and
 `gpui-kit-design-guides`.
 
+## Task tracking
+
+Track all work in Denrei, project `UNI`, with the `denrei` MCP tools and the `denrei` skill: no
+markdown task lists. `docs/plan.md` and `docs/features.md` say what the product does; Denrei says
+what is being done. Record a decision that later work must respect with `memory_record`, and read
+`memory_list UNI` when context is missing. The API key stays in your own agent config, never in
+this public repository.
+
 ## Before writing code
 
 Search in this order and stop at the first hit:
@@ -43,7 +51,9 @@ Search in this order and stop at the first hit:
 
 **Skills install for this project only**, through `apm`: pin them in `apm.yml` or vendor them into
 `.apm/skills/`, then run `just install-skills`. `.claude/skills` and `.agents/skills` are
-generated; edit the sources.
+generated; edit the sources. Only `denrei` comes from outside `apm`: the same recipe runs
+`scripts/install-denrei-skill.sh`, which pins its archive by SHA-256. Read a new archive before you
+change that hash.
 
 ## Pull requests and releases
 
