@@ -2,4 +2,49 @@
 
 # unidb
 
-Created in [T3 Code](https://t3.codes).
+A desktop client for PostgreSQL, MySQL/MariaDB and SQLite, written in Rust with GPUI.
+
+Projects are folders. Each project keeps its connections, SQL files and query tabs, and each connection can be read-only.
+
+![unidb showing the orders table with its database tree and filter](assets/screenshot.png)
+
+The screenshot is the design mockup in `docs/mockups/index.html`, not a running build. The app is early: version 0.1.0 covers the project window and table browsing. Filters and the value panel are on `master`. The rest is planned in [docs/features.md](docs/features.md).
+
+## Features
+
+- One window per project, with databases of any supported engine side by side.
+- Read-only connections. Staging and production start read-only, local ones can write.
+- Passwords in the system keyring, never in a file.
+- Tables open in pages of 500 rows.
+- `WHERE` and `ORDER BY` fields with completion of columns, operators and enum values.
+- A side panel with the selected value (up to 8 MiB), its row and the related rows.
+
+Next: SSH tunnels through your own `ssh` setup, export, query history and settings.
+
+## Requirements
+
+- Linux with Wayland. X11 is not supported.
+- Rust 1.100.0, installed by `rustup` from `rust-toolchain.toml`.
+- [`just`](https://github.com/casey/just) to run the project recipes.
+- A system keyring (GNOME Keyring, KWallet or similar).
+
+## Build and run
+
+```sh
+just build            # debug build
+just run              # run the app
+just build --release  # release build, for frame times
+```
+
+Run `just` alone to list all recipes. Tests run with `just test`.
+
+## Layout
+
+- `src/`: the app.
+- `tests/`: integration tests.
+- `docs/plan.md`: design decisions and how read-only works for each engine.
+- `docs/mockups/index.html`: the interactive UI spec. Serve it with `just mockup`.
+
+## Contributing
+
+Work goes through a pull request into `master`. Each PR title starts with the issue key, for example `UNI-5 Browse a table page by page`.

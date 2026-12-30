@@ -14,7 +14,9 @@
 | Цель соединения изменилась в git | 1A | | [changed](mockups/index.html#changed) |
 | Типы local, staging, production | 1A | DB | [connect](mockups/index.html#connect) |
 | TLS: проверка CA и имени, свои сертификаты | 1A | DG | [connect](mockups/index.html#connect) |
+| Вход по клиентскому сертификату, файлы выбираются в диалоге | 1A | DG | |
 | Туннель SSH: агент, ключ, пароль, jump host, проверка по шагам | 1B | DB, DG | [ssh](mockups/index.html#ssh), [offline](mockups/index.html#offline) |
+| Сервер недоступен: пометка в дереве, причина во вкладке, «Reconnect» | 1B | | [offline](mockups/index.html#offline) |
 | SQLite на удалённом хосте | 1B | | [remote](mockups/index.html#remote) |
 | Импорт соединений из DBeaver и DataGrip, без паролей | 3 | | [empty](mockups/index.html#empty) |
 
@@ -58,7 +60,10 @@
 | Отмена, время, ход отмены | 1A | DG | [running](mockups/index.html#running), [stopping](mockups/index.html#stopping) |
 | Лимит строк, продолжение, закрытый результат | 1A | DB, DG | [limit](mockups/index.html#limit), [expired](mockups/index.html#expired) |
 | Ошибка на месте в тексте | 1A | DB, DG | [error](mockups/index.html#error) |
+| Исправление под ошибкой: ближайшее имя таблицы, тот же SQL на соединении с правом записи; ничего не запускается само | 1A | | [error](mockups/index.html#error), [readonly](mockups/index.html#readonly) |
+| Результат текстом, сообщения сервера | 1A | DB, DG | [query](mockups/index.html#query) |
 | Палитра: команды, таблицы, запросы, история | 1A | | [palette](mockups/index.html#palette) |
+| Переход к таблице или запросу отдельно от команд | 1A | DG | [settings](mockups/index.html#settings) |
 | История | 1B | | [history](mockups/index.html#history) |
 | Форматирование, параметры запроса, сниппеты | 2 | DB | |
 | План запроса, с выполнением и без: дерево, граф, flame, текст; время, промах оценки, буферы, сравнение с прошлым | 2 | DB, DG | [plan](mockups/index.html#plan), [plangraph](mockups/index.html#plangraph), [planflame](mockups/index.html#planflame), [plantext](mockups/index.html#plantext) |
@@ -69,6 +74,7 @@
 | Функция | Этап | Где есть | Экран |
 |---|---|---|---|
 | Столбцы, индексы, внешние ключи, DDL до применения | 2 | DB, DG | [structure](mockups/index.html#structure) |
+| SQL таблицы или представления в её вкладке | 2 | DB, DG | [structure](mockups/index.html#structure) |
 | Применилось не всё | 2 | | [ddl](mockups/index.html#ddl) |
 | Сессии, блокировки, медленные запросы, размеры | 2 | DB | [activity](mockups/index.html#activity) |
 | Диаграмма связей: поиск, раскладка, масштаб, картинка | 3 | DB | [diagram](mockups/index.html#diagram) |
@@ -93,6 +99,7 @@
 |---|---|---|
 | Светлая и тёмная тема | 1A | все |
 | Вкладки и раскладка после перезапуска, без повтора SQL | 1B | |
+| Проверка новой версии, выключается | 1B | [settings](mockups/index.html#settings) |
 | Настройки: общие, вид, редактор, таблицы, запросы, ассистент, клавиши, пароли; для себя и для проекта | 1B | [settings](mockups/index.html#settings) |
 
 ## Другие клиенты на GPUI
