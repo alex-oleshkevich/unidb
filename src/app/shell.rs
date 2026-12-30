@@ -10,6 +10,7 @@ use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tree::{TreeEvent, TreeState, tree as kit_tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
@@ -27,7 +28,7 @@ use rever_ui::{
 
 use super::connection_form::{ConnectionForm, FormEvent};
 use super::controls::{heading, menu_item, normal, text_input};
-use super::dialogs::{Changed, DialogEvent, SaveAs};
+use super::dialogs::{Changed, DialogEvent, SaveAs, SignIn};
 use super::finder::{Finder, FinderEvent, Found, Pick};
 use super::frame_stats::FrameStats;
 use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popover};
@@ -42,7 +43,7 @@ use super::window_controls::window_controls;
 use super::{
     CloseTab, CloseWindow, FilterTree, NewConnection, NewProject, NewQuery, NextPane, OpenFinder,
     OpenFolder, OpenRow, Opened, Quit, RunAll, RunStatement, Runtime, SaveQuery, ShowValue,
-    StopStatement, ToggleTheme, ToggleTree, ToggleValue, connection_at, windows,
+    StopStatement, ToggleTheme, ToggleTree, ToggleValue, save_to_project, windows,
 };
 use crate::catalog::{Catalog, Table};
 use crate::completion::quoted;
@@ -64,7 +65,7 @@ pub enum Schema {
     Closed,
     Loading,
     Loaded { catalog: Rc<Catalog> },
-    // The project file points somewhere the user has not agreed to
+    // The project file points somewhere the user has not agreed to, or at a key file
     Changed,
     Failed(DbError),
 }
@@ -99,9 +100,11 @@ impl Entry {
     }
 
     pub fn is_changed(&self) -> bool {
-        self.approval
-            .as_ref()
-            .is_some_and(|approval| !approval.covers(&self.connection))
+        Approval::is_needed(self.approval.as_ref(), &self.connection)
+    }
+
+    pub fn is_known(&self) -> bool {
+        self.approval.is_some()
     }
 }
 
@@ -116,6 +119,7 @@ enum Overlay {
     Form(Entity<ConnectionForm>),
     SaveAs(Entity<SaveAs>),
     Changed(Entity<Changed>),
+    SignIn(Entity<SignIn>),
     Finder(Entity<Finder>),
 }
 
@@ -145,6 +149,7 @@ pub struct Shell {
     entries: Vec<Entry>,
     queries: Vec<PathBuf>,
     home: Option<Home>,
+    scratchpad: PathBuf,
     projects: Vec<KnownProject>,
     project_menu: Entity<ProjectMenu>,
     overlay: Option<(Overlay, Subscription)>,
@@ -219,14 +224,17 @@ impl Shell {
             .connections
             .into_iter()
             .map(|connection| {
-                let approval = home.as_ref().and_then(|home| {
-                    state
-                        .approval(&home.known.project_id, &connection.connection_id)
-                        .cloned()
-                });
-                let access = match &home {
-                    Some(home) => state.access(&home.known.project_id, &connection),
-                    None => connection.kind.default_access(),
+                let (approval, access) = match &home {
+                    Some(home) => {
+                        let project_id = &home.known.project_id;
+                        let approval = state.approval(project_id, &connection.connection_id);
+                        (approval.cloned(), state.access(project_id, &connection))
+                    }
+                    // The user gave the address
+                    None => {
+                        let access = connection.kind.default_access();
+                        (Some(Approval::new(&connection, access)), access)
+                    }
                 };
                 Entry::new(connection, opened.password.clone(), approval, access)
             })
@@ -237,6 +245,7 @@ impl Shell {
             entries,
             queries: opened.queries,
             home,
+            scratchpad: opened.scratchpad,
             projects: state.projects,
             project_menu,
             overlay: None,
@@ -261,7 +270,9 @@ impl Shell {
         };
         if this.entries.len() == 1 {
             this.connect(0, window, cx);
-            if !this.entries[0].is_changed() {
+            if this.home.is_none() {
+                this.open_scratchpad(window, cx);
+            } else if !this.entries[0].is_changed() {
                 this.new_query(0, window, cx);
             }
         }
@@ -340,6 +351,9 @@ impl Shell {
                         _ => {}
                     });
                 }
+                if this.home.is_none() && this.overlay.is_none() {
+                    this.ask_password(index, window, cx);
+                }
                 // The load above can have changed the name's case
                 this.mark_table(cx);
                 cx.notify();
@@ -404,13 +418,10 @@ impl Shell {
 
     fn open_changed(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let entry = &self.entries[index];
-        let Some(approval) = entry.approval.clone() else {
-            return;
-        };
-
+        let approval = entry.approval.clone();
         let connection = entry.connection.clone();
         let previous = window.focused(cx);
-        let dialog = cx.new(|cx| Changed::new(index, connection, &approval, window, cx));
+        let dialog = cx.new(|cx| Changed::new(index, connection, approval.as_ref(), window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
             window,
@@ -427,6 +438,54 @@ impl Shell {
             },
         );
         self.set_overlay(Overlay::Changed(dialog), subscription, previous, cx);
+    }
+
+    fn ask_password(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = &self.entries[index];
+        let error = match &entry.schema {
+            Schema::Failed(error) if error.is_login_refused() => error,
+            _ => return,
+        };
+
+        let refused = entry.password.as_ref().map(|_| {
+            error
+                .message
+                .chars()
+                .take(MESSAGE_CHARS)
+                .collect::<String>()
+        });
+        let connection = entry.connection.clone();
+        let previous = window.focused(cx);
+        let dialog = cx.new(|cx| SignIn::new(&connection, refused.map(Into::into), window, cx));
+        let subscription = cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, _, event: &DialogEvent<Password>, window, cx| {
+                this.close_overlay(window, cx);
+                if let DialogEvent::Done(password) = event {
+                    this.entries[index].password = Some(password.clone());
+                    this.sync_tabs(index, window, cx);
+                    this.refresh(index, window, cx);
+                }
+            },
+        );
+        self.set_overlay(Overlay::SignIn(dialog), subscription, previous, cx);
+    }
+
+    // For a database opened by its address
+    fn choose_kind(&mut self, kind: ConnectionKind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .entries
+            .first_mut()
+            .filter(|it| it.connection.kind != kind)
+        else {
+            return;
+        };
+
+        entry.connection.kind = kind;
+        self.approve(0, kind.default_access(), cx);
+        self.sync_tabs(0, window, cx);
+        self.refresh(0, window, cx);
     }
 
     // The entry keeps the password itself, so a keyring that refuses costs nothing until the restart
@@ -628,39 +687,45 @@ impl Shell {
             return;
         };
 
-        match connection_at(&address) {
-            Ok((connection, password)) => {
-                self.message = None;
-                let access = connection.kind.default_access();
-                self.show_form(Some((connection, access)), password, window, cx);
-            }
-            Err(error) => self.show(format!("{error:#}"), cx),
+        self.message = None;
+        self.show_form(None, None, window, cx);
+        if let Some((Overlay::Form(form), _)) = &self.overlay {
+            form.update(cx, |form, cx| form.paste(&address, window, cx));
         }
     }
 
     // For a database opened by its address
-    fn save_to_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.choose_path(true, window, cx, |this, root, _, cx| {
             let Some(entry) = this.entries.first() else {
                 return;
             };
             let connection = entry.connection.clone();
+            let access = entry.access;
             let password = entry.password.clone();
             let target_root = root.clone();
             let work = cx.background_spawn(async move {
-                Project::open(&target_root)?.save_connection(connection.clone())?;
-                if let Some(password) = password {
-                    SystemKeyring.set(&connection.keyring_account(), &password)?;
-                }
-                anyhow::Ok(())
+                let local = Local::system()?;
+                let password = password.as_ref();
+                save_to_project(
+                    &target_root,
+                    &local,
+                    &SystemKeyring,
+                    &connection,
+                    access,
+                    password,
+                )
             });
             cx.spawn(async move |this, cx| {
                 let saved = work.await;
-                this.update(cx, |this, cx| {
-                    if let Err(error) = saved {
-                        this.show(format!("{error:#}"), cx);
+                this.update(cx, |this, cx| match saved {
+                    Ok(refused) => {
+                        if let Some(error) = refused {
+                            this.show(format!("The password is not stored: {error}"), cx);
+                        }
+                        this.open_project(root, cx);
                     }
-                    this.open_project(root, cx);
+                    Err(error) => this.show(format!("{error:#}"), cx),
                 })
                 .ok();
             })
@@ -1069,10 +1134,8 @@ impl Shell {
     }
 
     fn open_scratchpad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(home) = &self.home {
-            let path = home.local.scratchpad(&home.known.project_id);
-            self.open_file(Source::Scratchpad(path), window, cx);
-        }
+        let path = self.scratchpad.clone();
+        self.open_file(Source::Scratchpad(path), window, cx);
     }
 
     fn open_file(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
@@ -1287,9 +1350,7 @@ impl Shell {
                 .enumerate()
                 .map(|(index, path)| plain(Lucide::FileCode, file_title(path), Pick::Query(index))),
         );
-        if self.home.is_some() {
-            all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
-        }
+        all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
         let commands: [(&str, Box<dyn gpui_kit::Action>); 16] = [
             ("Query: Run", Box::new(RunStatement)),
             ("Query: Run all", Box::new(RunAll)),
@@ -1853,9 +1914,9 @@ impl Shell {
                 .gap(px(2.))
                 .child(switcher)
                 .when(self.home.is_none(), |bar| {
-                    bar.child(
+                    bar.children(self.kind_menu(cx)).child(
                         text_button("save-to-project", "Save to project…", cx).on_click(
-                            cx.listener(|this, _, window, cx| this.save_to_project(window, cx)),
+                            cx.listener(|this, _, window, cx| this.choose_project(window, cx)),
                         ),
                     )
                 })
@@ -1866,6 +1927,33 @@ impl Shell {
                         .on_click(cx.listener(|this, _, window, cx| this.open_finder(window, cx))),
                 )
                 .child(window_controls(window, cx)),
+        )
+    }
+
+    fn kind_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let current = self.entries.first()?.connection.kind;
+        let shell = cx.weak_entity();
+
+        Some(
+            picker("kind", kind_label(current), cx).dropdown_menu(move |menu, _, _| {
+                let kinds = [
+                    ConnectionKind::Local,
+                    ConnectionKind::Staging,
+                    ConnectionKind::Production,
+                ];
+                kinds.into_iter().fold(menu, |menu, kind| {
+                    let shell = shell.clone();
+                    menu.item(
+                        menu_item(kind_label(kind))
+                            .checked(kind == current)
+                            .on_click(move |_, window, cx| {
+                                shell
+                                    .update(cx, |shell, cx| shell.choose_kind(kind, window, cx))
+                                    .ok();
+                            }),
+                    )
+                })
+            }),
         )
     }
 
@@ -2126,6 +2214,7 @@ impl Render for Shell {
                 Overlay::Form(view) => (view.clone().into(), true),
                 Overlay::SaveAs(view) => (view.clone().into(), true),
                 Overlay::Changed(view) => (view.clone().into(), true),
+                Overlay::SignIn(view) => (view.clone().into(), true),
                 Overlay::Finder(view) => (view.clone().into(), false),
             });
 
@@ -2210,6 +2299,14 @@ impl Render for Shell {
                         .size_0(),
                 )
             })
+    }
+}
+
+fn kind_label(kind: ConnectionKind) -> &'static str {
+    match kind {
+        ConnectionKind::Local => "Local",
+        ConnectionKind::Staging => "Staging",
+        ConnectionKind::Production => "Production",
     }
 }
 

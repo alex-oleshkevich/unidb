@@ -21,16 +21,17 @@ mod value_panel;
 mod window_controls;
 mod windows;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::input::ShowCompletions;
 use gpui_kit::{Global, KeyBinding, px, size};
 use rever_ui::Metrics;
 
-use crate::db::{Password, Target};
-use crate::local::{KnownProject, Local, State};
+use crate::db::{Access, Password, Target, Tls};
+use crate::local::{Approval, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
+use crate::secrets::{Keyring, SecretError};
 use windows::Windows;
 
 const APP_ID: &str = "me.aresa.unidb";
@@ -84,6 +85,7 @@ pub struct Opened {
     pub connections: Vec<Connection>,
     pub queries: Vec<PathBuf>,
     pub password: Option<Password>,
+    pub scratchpad: PathBuf,
     // None for a database opened by its address
     pub project: Option<OpenedProject>,
 }
@@ -110,6 +112,7 @@ impl Opened {
             connections: project.connections().to_vec(),
             queries: project.queries()?,
             password: None,
+            scratchpad: local.scratchpad(&known.project_id),
             project: Some(OpenedProject {
                 state: local.read()?,
                 project,
@@ -143,6 +146,7 @@ impl Opened {
 
         Ok(Self {
             name: connection.name.clone(),
+            scratchpad: Local::system()?.scratchpad_of(&connection.target),
             connections: vec![connection],
             queries: Vec::new(),
             password,
@@ -159,7 +163,20 @@ impl Opened {
 
 fn connection_at(address: &str) -> Result<(Connection, Option<Password>)> {
     let (mut target, password) = Target::parse(address)?;
-    if let Target::Sqlite(path) = &mut target {
+    let paths: Vec<&mut PathBuf> = match &mut target {
+        Target::Sqlite(path) => vec![path],
+        Target::Postgres(server) | Target::MySql(server) => {
+            let ca = match &mut server.tls {
+                Tls::Verified { ca: Some(ca) } => Some(&mut ca.path),
+                _ => None,
+            };
+            let client_cert = server.client_cert.iter_mut();
+            ca.into_iter()
+                .chain(client_cert.flat_map(|client| [&mut client.cert.path, &mut client.key]))
+                .collect()
+        }
+    };
+    for path in paths {
         *path = std::path::absolute(&*path)?;
     }
     let name = match &target {
@@ -184,6 +201,24 @@ fn connection_at(address: &str) -> Result<(Connection, Option<Password>)> {
         target,
     };
     Ok((connection, password))
+}
+
+// The password goes to the keyring alone; when that fails, the connection itself is still kept
+pub fn save_to_project(
+    root: &Path,
+    local: &Local,
+    keyring: &dyn Keyring,
+    connection: &Connection,
+    access: Access,
+    password: Option<&Password>,
+) -> Result<Option<SecretError>> {
+    Project::open(root)?.save_connection(connection.clone())?;
+
+    let project_id = local.opened(root)?.project_id;
+    let approval = Approval::new(connection, access);
+    local.update(|state| state.approve(&project_id, &connection.connection_id, approval))?;
+
+    Ok(password.and_then(|password| keyring.set(&connection.keyring_account(), password).err()))
 }
 
 pub fn run(opened: Opened) -> Result<()> {

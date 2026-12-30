@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use unidb::db::{Access, CaFile, Server, Target, Tls};
+use unidb::db::{Access, CertFile, ClientCert, Server, Target, Tls};
 use unidb::project::{Connection, ConnectionKind, Project};
 
 const FILE: &str = r#"# shared with the team
@@ -33,6 +33,7 @@ fn shop() -> Connection {
             user: "ann".into(),
             database: Some("shop".into()),
             tls: Tls::Verified { ca: None },
+            client_cert: None,
         }),
     }
 }
@@ -122,7 +123,7 @@ fn a_replaced_ca_is_a_changed_target() {
     let Target::Postgres(server) = &mut connection.target else {
         unreachable!();
     };
-    let before = CaFile::new(ca.clone());
+    let before = CertFile::new(ca.clone());
     server.tls = Tls::Verified {
         ca: Some(before.clone()),
     };
@@ -139,6 +140,75 @@ fn a_replaced_ca_is_a_changed_target() {
     assert!(before.read().is_err());
 }
 
+// The certificate, its bytes and the path of the key are all part of the target.
+// GIVEN a connection with the client certificate ann.pem and the key ann.key
+// WHEN the project is saved and opened again, unchanged and then changed in one of the three
+// THEN unchanged it is the same target
+// AND each change is another target and another keyring entry
+#[test]
+fn a_replaced_client_certificate_is_a_changed_target() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["ann.pem", "bob.pem"] {
+        fs::write(dir.path().join(name), name).unwrap();
+    }
+    let mut connection = shop();
+    let Target::Postgres(server) = &mut connection.target else {
+        unreachable!();
+    };
+    server.client_cert = Some(ClientCert {
+        cert: CertFile::new(dir.path().join("ann.pem")),
+        key: dir.path().join("ann.key"),
+    });
+    let mut project = Project::open(dir.path()).unwrap();
+    project.save_connection(connection.clone()).unwrap();
+    let opened = || Project::open(dir.path()).unwrap().connections()[0].clone();
+    assert_eq!(opened(), connection);
+
+    let path = dir.path().join("unidb.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut changed = Vec::new();
+    for (from, to) in [("ann.pem", "bob.pem"), ("ann.key", "bob.key")] {
+        fs::write(&path, text.replace(from, to)).unwrap();
+        changed.push(opened());
+    }
+    fs::write(&path, &text).unwrap();
+    fs::write(dir.path().join("ann.pem"), "other bytes").unwrap();
+    changed.push(opened());
+
+    for changed in changed {
+        assert_ne!(changed.details(), connection.details());
+        assert_ne!(changed.keyring_account(), connection.keyring_account());
+    }
+}
+
+// An update of unidb still finds the passwords stored by the version before it.
+// GIVEN connections as version 0.1.0 stored them
+// WHEN their keyring entries are named
+// THEN the names are the ones 0.1.0 used
+#[test]
+fn keeps_the_names_of_stored_passwords() {
+    assert_eq!(
+        shop().keyring_account(),
+        r#"postgres production "db.acme.dev" 5432 "ann" Some("shop") Verified { ca: None }"#
+    );
+
+    let mut own_ca = shop();
+    let Target::Postgres(server) = &mut own_ca.target else {
+        unreachable!();
+    };
+    server.tls = Tls::Verified {
+        ca: Some(CertFile {
+            path: PathBuf::from("/ca.pem"),
+            sha256: Some("ab".into()),
+        }),
+    };
+    assert!(
+        own_ca
+            .keyring_account()
+            .ends_with(r#"Verified { ca: Some(CaFile { path: "/ca.pem", sha256: Some("ab") }) }"#)
+    );
+}
+
 // A stored password is found only for the exact target it was saved for.
 // GIVEN the connection "shop"
 // WHEN the host, port, user, database, TLS mode or kind changes
@@ -147,7 +217,7 @@ fn a_replaced_ca_is_a_changed_target() {
 #[test]
 fn a_changed_target_does_not_find_the_password() {
     let account = shop().keyring_account();
-    let changes: [fn(&mut Server); 6] = [
+    let changes: [fn(&mut Server); 7] = [
         |server| server.host = "evil.dev".into(),
         |server| server.port = 6432,
         |server| server.user = "bob".into(),
@@ -155,8 +225,14 @@ fn a_changed_target_does_not_find_the_password() {
         |server| server.tls = Tls::Off,
         |server| {
             server.tls = Tls::Verified {
-                ca: Some(CaFile::new(PathBuf::from("evil.pem"))),
+                ca: Some(CertFile::new(PathBuf::from("evil.pem"))),
             }
+        },
+        |server| {
+            server.client_cert = Some(ClientCert {
+                cert: CertFile::new(PathBuf::from("evil.pem")),
+                key: PathBuf::from("evil.key"),
+            })
         },
     ];
 

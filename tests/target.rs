@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use secrecy::ExposeSecret as _;
-use unidb::db::{CaFile, Server, Target, TargetError, Tls};
+use unidb::db::{CertFile, Server, Target, TargetError, Tls, names_tls};
 
 // A pasted address fills in the whole connection, with the escaped password decoded.
 // GIVEN "postgres://ann:p%40ss@db.acme.dev:6432/shop?sslmode=verify-full"
@@ -21,6 +21,7 @@ fn reads_a_server_address() {
             user: "ann".into(),
             database: Some("shop".into()),
             tls: Tls::Verified { ca: None },
+            client_cert: None,
         })
     );
     assert_eq!(password.unwrap().expose_secret(), "p@ss");
@@ -56,9 +57,58 @@ fn a_ca_file_turns_verification_on() {
             panic!("{address}");
         };
 
-        let ca = Some(CaFile::new(PathBuf::from("ca.pem")));
+        let ca = Some(CertFile::new(PathBuf::from("ca.pem")));
         assert_eq!(server.tls, Tls::Verified { ca }, "{mode}");
     }
+}
+
+// A client certificate in the address is used with its key, and never sent without TLS.
+// GIVEN an address with "sslcert=ann.pem&sslkey=ann.key"
+// WHEN it is parsed for a remote host, for localhost and with "sslmode=disable"
+// THEN both files are taken and the server is verified, even on localhost
+// AND without TLS there is no certificate
+// AND a certificate without its key is an error
+#[test]
+fn reads_a_client_certificate() {
+    let server = |address: &str| match Target::parse(address).unwrap().0 {
+        Target::MySql(server) => server,
+        target => panic!("{target:?}"),
+    };
+
+    for host in ["db.acme.dev", "localhost"] {
+        let server = server(&format!(
+            "mysql://ann@{host}/shop?ssl-cert=ann.pem&ssl-key=ann.key"
+        ));
+        let client_cert = server.client_cert.unwrap();
+        assert_eq!(client_cert.cert.path, PathBuf::from("ann.pem"));
+        assert_eq!(client_cert.key, PathBuf::from("ann.key"));
+        assert_eq!(server.tls, Tls::Verified { ca: None }, "{host}");
+    }
+    let plain = server("mysql://ann@db/shop?sslcert=ann.pem&sslkey=ann.key&sslmode=disable");
+    assert_eq!(plain.client_cert, None);
+    assert_eq!(
+        Target::parse("mysql://ann@db/shop?sslcert=ann.pem").unwrap_err(),
+        TargetError::HalfClientCert
+    );
+}
+
+// The connection form follows the host only while nobody asked for a TLS mode.
+// GIVEN the hosts a person can type and addresses with and without a TLS mode
+// WHEN the default is asked for
+// THEN a remote host is verified; localhost, a loopback address and a socket folder are plain
+// AND an address counts as a choice only when it names TLS
+#[test]
+fn knows_a_choice_from_a_default() {
+    for host in ["db.acme.dev", "10.0.0.7", "localhost.evil.dev"] {
+        assert_eq!(Tls::default_for(host), Tls::Verified { ca: None }, "{host}");
+    }
+    for host in ["localhost", "127.0.0.1", "::1", "/run/postgresql", ""] {
+        assert_eq!(Tls::default_for(host), Tls::Off, "{host}");
+    }
+
+    assert!(names_tls("postgres://ann@db/shop?sslmode=disable"));
+    assert!(names_tls("mysql://ann@db/shop?ssl-ca=ca.pem"));
+    assert!(!names_tls("postgres://ann@db/shop?connect_timeout=5"));
 }
 
 // Anything without a scheme is a SQLite file.

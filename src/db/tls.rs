@@ -6,23 +6,23 @@ use std::sync::Arc;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
 use rustls_platform_verifier::BuilderVerifierExt as _;
 use sha2::{Digest as _, Sha256};
 
-use super::{DbError, Tls};
+use super::{DbError, Server, Tls};
 
-const MAX_CA_BYTES: u64 = 1024 * 1024;
+const MAX_PEM_BYTES: u64 = 1024 * 1024;
 
 // The hash ties what the user agreed to and the stored password to the certificate, not to its path
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CaFile {
+pub struct CertFile {
     pub path: PathBuf,
     pub sha256: Option<String>,
 }
 
-impl CaFile {
+impl CertFile {
     pub fn new(path: PathBuf) -> Self {
         let sha256 = read(&path).ok().map(|pem| fingerprint(&pem));
 
@@ -33,7 +33,7 @@ impl CaFile {
         let pem = read(&self.path).map_err(|error| self.unreadable(&error))?;
         if self.sha256.as_ref() != Some(&fingerprint(&pem)) {
             return Err(DbError::new(format!(
-                "the CA file {} changed, open the project again",
+                "the certificate file {} changed, open the project again",
                 self.path.display()
             )));
         }
@@ -41,10 +41,65 @@ impl CaFile {
         Ok(pem)
     }
 
+    fn certificates(&self, pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, DbError> {
+        let certificates = CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| self.unreadable(&"it is not in the PEM format"))?;
+        if certificates.is_empty() {
+            return Err(self.unreadable(&"it holds no certificate"));
+        }
+
+        Ok(certificates)
+    }
+
     fn unreadable(&self, error: &dyn std::fmt::Display) -> DbError {
         DbError::new(format!(
-            "cannot read the CA file {}: {error}",
+            "cannot read the certificate file {}: {error}",
             self.path.display()
+        ))
+    }
+}
+
+// The key has no hash: it is opened only to connect, never while a project file is read.
+// Another key under the same path does not fit the certificate, and TLS refuses the pair
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientCert {
+    pub cert: CertFile,
+    pub key: PathBuf,
+}
+
+pub struct Identity {
+    pub cert_pem: Vec<u8>,
+    pub key_pem: Vec<u8>,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+}
+
+impl ClientCert {
+    pub fn read(&self) -> Result<Identity, DbError> {
+        let cert_pem = self.cert.read()?;
+        let chain = self.cert.certificates(&cert_pem)?;
+
+        let key_pem = read(&self.key).map_err(|error| self.unreadable_key(&error))?;
+        if String::from_utf8_lossy(&key_pem).contains("ENCRYPTED") {
+            return Err(self.unreadable_key(&"it is protected with a passphrase"));
+        }
+        // The parser's own error quotes a line of the file
+        let key = PrivateKeyDer::from_pem_slice(&key_pem)
+            .map_err(|_| self.unreadable_key(&"it holds no private key in the PEM format"))?;
+
+        Ok(Identity {
+            cert_pem,
+            key_pem,
+            chain,
+            key,
+        })
+    }
+
+    fn unreadable_key(&self, error: &dyn std::fmt::Display) -> DbError {
+        DbError::new(format!(
+            "cannot read the key file {}: {error}",
+            self.key.display()
         ))
     }
 }
@@ -57,9 +112,9 @@ fn read(path: &Path) -> std::io::Result<Vec<u8>> {
 
     let mut pem = Vec::new();
     File::open(path)?
-        .take(MAX_CA_BYTES + 1)
+        .take(MAX_PEM_BYTES + 1)
         .read_to_end(&mut pem)?;
-    if pem.len() as u64 > MAX_CA_BYTES {
+    if pem.len() as u64 > MAX_PEM_BYTES {
         return Err(std::io::Error::other("it is larger than 1 MB"));
     }
 
@@ -70,42 +125,59 @@ fn fingerprint(pem: &[u8]) -> String {
     hex::encode(Sha256::digest(pem))
 }
 
-pub fn client_config(tls: &Tls) -> Result<ClientConfig, DbError> {
+pub fn client_config(server: &Server) -> Result<ClientConfig, DbError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(tls_error)?;
 
-    let config = match tls {
+    let builder = match &server.tls {
         Tls::Off | Tls::Unverified => builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
-            .with_no_client_auth(),
-        Tls::Verified { ca: None } => builder
-            .with_platform_verifier()
-            .map_err(tls_error)?
-            .with_no_client_auth(),
-        Tls::Verified { ca: Some(ca) } => builder
-            .with_root_certificates(roots(ca)?)
-            .with_no_client_auth(),
+            .with_custom_certificate_verifier(Arc::new(AcceptAny(provider))),
+        Tls::Verified { ca: None } => builder.with_platform_verifier().map_err(tls_error)?,
+        Tls::Verified { ca: Some(ca) } => builder.with_root_certificates(roots(ca)?),
     };
 
-    Ok(config)
+    match &server.client_cert {
+        None => Ok(builder.with_no_client_auth()),
+        Some(client_cert) => {
+            let Identity { chain, key, .. } = client_cert.read()?;
+            builder.with_client_auth_cert(chain, key).map_err(tls_error)
+        }
+    }
 }
 
-fn roots(ca: &CaFile) -> Result<RootCertStore, DbError> {
-    let pem = ca.read()?;
-
+fn roots(ca: &CertFile) -> Result<RootCertStore, DbError> {
     let mut store = RootCertStore::empty();
-    for certificate in CertificateDer::pem_slice_iter(&pem) {
-        let certificate = certificate.map_err(|error| ca.unreadable(&error))?;
+    for certificate in ca.certificates(&ca.read()?)? {
         store.add(certificate).map_err(tls_error)?;
-    }
-    if store.is_empty() {
-        return Err(ca.unreadable(&"it holds no certificate"));
     }
 
     Ok(store)
+}
+
+// For a driver that builds its own verifier and stops at the first certificate it can not parse
+pub fn system_roots() -> Result<Vec<Vec<u8>>, DbError> {
+    let found = rustls_native_certs::load_native_certs();
+    let mut store = RootCertStore::empty();
+    let roots: Vec<Vec<u8>> = found
+        .certs
+        .into_iter()
+        .filter(|certificate| store.add(certificate.clone()).is_ok())
+        .map(|certificate| certificate.to_vec())
+        .collect();
+    if roots.is_empty() {
+        let reason = found
+            .errors
+            .first()
+            .map_or_else(|| "it is empty".to_string(), ToString::to_string);
+        return Err(DbError::new(format!(
+            "TLS: no certificates in the system store: {reason}"
+        )));
+    }
+
+    Ok(roots)
 }
 
 fn tls_error(error: Error) -> DbError {

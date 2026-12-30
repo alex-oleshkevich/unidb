@@ -1,11 +1,11 @@
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable as _;
-use mysql_async::{Conn, Error, Opts, OptsBuilder, SslOpts, Value};
+use mysql_async::{ClientIdentity, Conn, Error, Opts, OptsBuilder, SslOpts, Value};
 use secrecy::ExposeSecret as _;
 use tokio::time::timeout;
 
 use super::run::{Cell, Column, Kind, Sink};
-use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads};
+use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads, tls};
 
 const BINARY_CHARSET: u16 = 63;
 
@@ -50,13 +50,27 @@ impl MySql {
                     .with_danger_accept_invalid_certs(true)
                     .with_danger_skip_domain_validation(true),
             ),
-            Tls::Verified { ca: None } => Some(SslOpts::default()),
+            Tls::Verified { ca: None } => {
+                let roots = tls::system_roots()?.into_iter().map(Into::into).collect();
+                Some(
+                    SslOpts::default()
+                        .with_disable_built_in_roots(true)
+                        .with_root_certs(roots),
+                )
+            }
             Tls::Verified { ca: Some(ca) } => Some(
                 SslOpts::default()
                     .with_disable_built_in_roots(true)
                     .with_root_certs(vec![ca.read()?.into()]),
             ),
         };
+        let identity = server
+            .client_cert
+            .as_ref()
+            .map(|client_cert| client_cert.read())
+            .transpose()?
+            .map(|identity| ClientIdentity::new(identity.cert_pem.into(), identity.key_pem.into()));
+        let ssl = ssl.map(|ssl| ssl.with_client_identity(identity));
         let opts = OptsBuilder::default()
             .ip_or_hostname(&server.host)
             .tcp_port(server.port)

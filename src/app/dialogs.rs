@@ -11,7 +11,7 @@ use rever_ui::{Palette, icon_button};
 use super::CloseForm;
 use super::controls::{normal, text_input};
 use super::theme::Colors;
-use crate::db::{Engine, Password, Target};
+use crate::db::{Engine, Password};
 use crate::local::Approval;
 use crate::project::Connection;
 
@@ -140,7 +140,8 @@ impl Render for SaveAs {
 pub struct Changed {
     pub index: usize,
     connection: Connection,
-    approved: Vec<(String, String)>,
+    // None for a connection never opened on this computer
+    approved: Option<Vec<(String, String)>>,
     password: Entity<InputState>,
 }
 
@@ -150,15 +151,15 @@ impl Changed {
     pub fn new(
         index: usize,
         connection: Connection,
-        approval: &Approval,
+        approval: Option<&Approval>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let password = cx.new(|cx| {
-            let host = match &connection.target {
-                Target::Sqlite(_) => String::new(),
-                Target::Postgres(server) | Target::MySql(server) => server.host.clone(),
-            };
+            let host = connection
+                .target
+                .server()
+                .map_or("", |server| server.host.as_str());
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder(format!("Password for {host}"))
@@ -174,7 +175,7 @@ impl Changed {
         Self {
             index,
             connection,
-            approved: approval.target.clone(),
+            approved: approval.map(|approval| approval.target.clone()),
             password,
         }
     }
@@ -192,12 +193,8 @@ impl Render for Changed {
         let colors = *cx.global::<Colors>();
         let mono = cx.theme().mono_font_family.clone();
         let now = self.connection.details();
-        let mut names: Vec<&String> = self
-            .approved
-            .iter()
-            .chain(&now)
-            .map(|(name, _)| name)
-            .collect();
+        let approved = self.approved.as_deref().unwrap_or_default();
+        let mut names: Vec<&String> = approved.iter().chain(&now).map(|(name, _)| name).collect();
         let mut seen = std::collections::HashSet::new();
         names.retain(|name| seen.insert(*name));
         let find = |details: &[(String, String)], name: &str| {
@@ -216,9 +213,9 @@ impl Render for Changed {
                 .border_color(palette.line)
         };
         let rows = names.into_iter().map(|name| {
-            let before = find(&self.approved, name);
+            let before = find(approved, name);
             let after = find(&now, name);
-            let is_changed = before != after;
+            let is_changed = self.approved.is_some() && before != after;
 
             row()
                 .when(is_changed, |row| row.bg(colors.soft))
@@ -248,19 +245,18 @@ impl Render for Changed {
                 )
         });
         let has_password = self.connection.target.engine() != Engine::Sqlite;
+        let title = if self.approved.is_some() {
+            format!("{} changed in unidb.toml", self.connection.name)
+        } else {
+            format!("{} signs in with a key file", self.connection.name)
+        };
 
         dialog_frame(560., cx)
             .key_context("ConnectionForm")
             .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(DialogEvent::Closed)))
             .child(
                 dialog_head(palette)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("{} changed in unidb.toml", self.connection.name)),
-                    )
+                    .child(div().flex_1().min_w_0().truncate().child(title))
                     .child(
                         icon_button("close-changed", IconName::Close, false, cx)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Closed))),
@@ -303,6 +299,99 @@ impl Render for Changed {
                             .primary()
                             .label("Approve and connect")
                             .on_click(cx.listener(|this, _, _, cx| this.approve(cx))),
+                    ),
+            )
+    }
+}
+
+// A database opened by its address has no form to type the password into
+pub struct SignIn {
+    title: SharedString,
+    error: Option<SharedString>,
+    password: Entity<InputState>,
+}
+
+impl EventEmitter<DialogEvent<Password>> for SignIn {}
+
+impl SignIn {
+    pub fn new(
+        connection: &Connection,
+        error: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let title = connection
+            .target
+            .server()
+            .map(|server| format!("Password for {} at {}", server.user, server.host))
+            .unwrap_or_default();
+        let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        password.update(cx, |password, cx| password.focus(window, cx));
+        cx.subscribe(&password, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => this.connect(cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        })
+        .detach();
+
+        Self {
+            title: title.into(),
+            error,
+            password,
+        }
+    }
+
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        let password = self.password.read(cx).value();
+        if !password.is_empty() {
+            cx.emit(DialogEvent::Done(Password::from(password.to_string())));
+        }
+    }
+}
+
+impl Render for SignIn {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *cx.global::<Palette>();
+        let is_empty = self.password.read(cx).value().is_empty();
+
+        dialog_frame(400., cx)
+            .key_context("ConnectionForm")
+            .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(DialogEvent::Closed)))
+            .child(
+                dialog_head(palette).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(self.title.clone()),
+                ),
+            )
+            .child(
+                v_flex()
+                    .p(px(12.))
+                    .gap(px(8.))
+                    .child(text_input(&self.password).aria_label("Password"))
+                    .children(
+                        self.error
+                            .clone()
+                            .map(|error| div().text_color(palette.error).child(error)),
+                    ),
+            )
+            .child(
+                dialog_foot(palette)
+                    .child(div().flex_1())
+                    .child(
+                        normal(Button::new("cancel"))
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Closed))),
+                    )
+                    .child(
+                        normal(Button::new("connect"))
+                            .primary()
+                            .label("Connect")
+                            .disabled(is_empty)
+                            .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
                     ),
             )
     }

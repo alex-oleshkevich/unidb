@@ -7,7 +7,7 @@ use atomic_write_file::AtomicWriteFile;
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
-use crate::db::{Access, CaFile, Engine, Server, Target, Tls};
+use crate::db::{Access, CertFile, ClientCert, Engine, Server, Target, Tls};
 
 pub const FILE: &str = "unidb.toml";
 const QUERIES: &str = "queries";
@@ -77,12 +77,18 @@ impl Connection {
                 ),
             ]),
         }
-        if let Target::Postgres(Server { tls, .. }) | Target::MySql(Server { tls, .. }) =
-            &self.target
-            && let Tls::Verified { ca: Some(ca) } = tls
-        {
-            let sha256 = ca.sha256.clone().unwrap_or_else(|| "–".to_string());
-            details.push(("CA SHA-256", sha256));
+        let hash = |file: &CertFile| file.sha256.clone().unwrap_or_else(|| "–".to_string());
+        if let Some(server) = self.target.server() {
+            if let Tls::Verified { ca: Some(ca) } = &server.tls {
+                details.push(("CA SHA-256", hash(ca)));
+            }
+            if let Some(ClientCert { cert, key }) = &server.client_cert {
+                details.extend([
+                    ("Client cert", cert.path.display().to_string()),
+                    ("Cert SHA-256", hash(cert)),
+                    ("Client key", key.display().to_string()),
+                ]);
+            }
         }
 
         details
@@ -101,15 +107,31 @@ impl Connection {
 
         match &self.target {
             Target::Sqlite(path) => format!("sqlite {kind} {path:?}"),
-            Target::Postgres(server) | Target::MySql(server) => format!(
-                "{} {kind} {:?} {} {:?} {:?} {:?}",
-                engine_name(self.target.engine()),
-                server.host.to_ascii_lowercase(),
-                server.port,
-                server.user,
-                server.database,
-                server.tls,
-            ),
+            Target::Postgres(server) | Target::MySql(server) => {
+                // Stored passwords are found by this text, so a renamed type must not change it
+                let tls = match &server.tls {
+                    Tls::Off => "Off".to_string(),
+                    Tls::Unverified => "Unverified".to_string(),
+                    Tls::Verified { ca: None } => "Verified { ca: None }".to_string(),
+                    Tls::Verified { ca: Some(ca) } => format!(
+                        "Verified {{ ca: Some(CaFile {{ path: {:?}, sha256: {:?} }}) }}",
+                        ca.path, ca.sha256
+                    ),
+                };
+                let mut account = format!(
+                    "{} {kind} {:?} {} {:?} {:?} {tls}",
+                    engine_name(self.target.engine()),
+                    server.host.to_ascii_lowercase(),
+                    server.port,
+                    server.user,
+                    server.database,
+                );
+                if let Some(ClientCert { cert, key }) = &server.client_cert {
+                    account += &format!(" {:?} {:?} {key:?}", cert.path, cert.sha256);
+                }
+
+                account
+            }
         }
     }
 }
@@ -135,6 +157,8 @@ struct StoredConnection {
     database: Option<String>,
     tls: Option<String>,
     ca: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
 }
 
 pub struct Project {
@@ -320,7 +344,7 @@ fn connection(stored: StoredConnection, root: &Path) -> Result<Connection> {
     let target = match stored.engine.as_str() {
         "sqlite" => Target::Sqlite(root.join(stored.path.with_context(|| missing("path"))?)),
         engine @ ("postgres" | "mysql") => {
-            let ca = stored.ca.map(|ca| CaFile::new(root.join(ca)));
+            let ca = stored.ca.map(|ca| CertFile::new(root.join(ca)));
             let tls = match stored.tls.as_deref() {
                 Some("off") => Tls::Off,
                 Some("unverified") => Tls::Unverified,
@@ -329,12 +353,22 @@ fn connection(stored: StoredConnection, root: &Path) -> Result<Connection> {
                     bail!("the connection {name:?} in {FILE} has the TLS mode {other:?}")
                 }
             };
+            let client_cert = match (stored.cert, stored.key) {
+                (None, None) => None,
+                (Some(cert), Some(key)) => Some(ClientCert {
+                    cert: CertFile::new(root.join(cert)),
+                    key: root.join(key),
+                }),
+                (Some(_), None) => bail!(missing("key")),
+                (None, Some(_)) => bail!(missing("cert")),
+            };
             let is_postgres = engine == "postgres";
             let server = Server {
                 host: stored.host.with_context(|| missing("host"))?,
                 port: stored.port.unwrap_or(if is_postgres { 5432 } else { 3306 }),
                 user: stored.user.with_context(|| missing("user"))?,
                 database: stored.database,
+                client_cert: client_cert.filter(|_| tls != Tls::Off),
                 tls,
             };
             if is_postgres {
@@ -399,6 +433,15 @@ fn write_connection(table: &mut Table, connection: &Connection, root: &Path) -> 
         _ => None,
     };
     set(table, "ca", ca);
+    let client_cert = server.and_then(|server| server.client_cert.as_ref());
+    let cert = client_cert
+        .map(|client_cert| relative(&client_cert.cert.path, root))
+        .transpose()?;
+    set(table, "cert", cert);
+    let key = client_cert
+        .map(|client_cert| relative(&client_cert.key, root))
+        .transpose()?;
+    set(table, "key", key);
 
     Ok(())
 }
