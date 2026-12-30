@@ -9,12 +9,12 @@
 | Несколько проектов, переключатель | 1A | DB, DG | [projects](mockups/index.html#projects) |
 | Несколько баз разных СУБД в проекте | 1A | DB, DG | [data](mockups/index.html#data) |
 | Форма соединения, проверка, вставка URL, открытие файла SQLite | 1A | DB, DG | [connect](mockups/index.html#connect), [empty](mockups/index.html#empty) |
-| Запуск сразу с базой: `unidb --db postgres://…` или `unidb --db ./till.db`, без проекта, потом «Save to project» | 1A | | [quick](mockups/index.html#quick) |
+| Запуск сразу с базой: `unidb --db postgres://…` или `unidb --db ./till.db`, без проекта, потом «Save to project»; пароль спрашивается, тип выбирается, скретчпад свой | 1A | | [quick](mockups/index.html#quick), [signin](mockups/index.html#signin) |
 | Пароли в системном хранилище | 1A | | [connect](mockups/index.html#connect) |
-| Цель соединения изменилась в git | 1A | | [changed](mockups/index.html#changed) |
+| Цель соединения изменилась в git, проект просит ключ | 1A | | [changed](mockups/index.html#changed), [keyfile](mockups/index.html#keyfile) |
 | Типы local, staging, production | 1A | DB | [connect](mockups/index.html#connect) |
 | TLS: проверка CA и имени, свои сертификаты | 1A | DG | [connect](mockups/index.html#connect) |
-| Вход по клиентскому сертификату, файлы выбираются в диалоге | 1A | DG | |
+| Вход по клиентскому сертификату, файлы выбираются в диалоге | 1A | DG | [connect](mockups/index.html#connect) |
 | Туннель SSH: агент, ключ, пароль, jump host, проверка по шагам | 1B | DB, DG | [ssh](mockups/index.html#ssh), [offline](mockups/index.html#offline) |
 | Сервер недоступен: пометка в дереве, причина во вкладке, «Reconnect» | 1B | | [offline](mockups/index.html#offline) |
 | SQLite на удалённом хосте | 1B | | [remote](mockups/index.html#remote) |
