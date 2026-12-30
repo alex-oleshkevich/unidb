@@ -806,6 +806,8 @@ impl QueryTab {
             .update(cx, |grid, _| grid.delegate_mut().is_done = true);
         let millis = elapsed(&pane.state);
         if let End::Failed(error) = &end {
+            // The offers under an error are drawn with it, not in the text views
+            self.view = View::Rows;
             if error.connection_lost {
                 self.session = None;
             }
