@@ -42,20 +42,11 @@ pub fn complete_field(
         table,
     };
     let values = place.enum_column();
-    let mut replace = at.replace;
-    if let Some(literal) = at.literal {
+    if at.literal.is_some() {
         values?;
-        // The field closes a quote by itself, and an edited value ends behind the caret
-        let rest = &text[caret..literal.end];
-        let is_value = rest.strip_suffix('\'').is_some_and(|rest| {
-            rest.chars()
-                .all(|next| next.is_alphanumeric() || next == '_')
-        });
-        if is_value {
-            replace.end = literal.end;
-        }
     }
 
+    let replace = at.replace;
     let typed = text[replace.start..caret].trim_start_matches(['"', '`', '[', '\'']);
     let (mut items, is_short) = match values {
         Some(column) => (enum_values(column, engine), true),
@@ -271,14 +262,18 @@ pub fn mistake(
             let (field, offset) = sql.field_at(position)?;
             (field, name_at(page.text(field), offset, engine))
         }
-        // MySQL names the column but not its place
+        // MySQL names the column and the clause, but not the place
         None if is_unknown => {
-            let name = error.message.split('\'').nth(1)?.rsplit('.').next()?;
-            [Field::Filter, Field::Order]
-                .into_iter()
-                .find_map(|field| {
-                    find_name(page.text(field), name, engine).map(|range| (field, range))
-                })?
+            let mut quotes = error.message.split('\'').skip(1).step_by(2);
+            let name = quotes.next()?.rsplit('.').next()?;
+            let clause = quotes.next().unwrap_or_default().to_ascii_lowercase();
+            let field = if clause.starts_with("order") {
+                Field::Order
+            } else {
+                Field::Filter
+            };
+
+            (field, find_name(page.text(field), name, engine)?)
         }
         None => return None,
     };
@@ -327,15 +322,23 @@ fn name_at(text: &str, offset: usize, engine: Engine) -> Range<usize> {
 
 fn find_name(text: &str, name: &str, engine: Engine) -> Option<Range<usize>> {
     let mut scan = Scan::new(text, engine);
+    let mut found = Vec::new();
+    let mut has_subquery = false;
     while let Some(token) = scan.next() {
         let range = scan.start..scan.offset;
+        let word = &text[range.clone()];
         let is_name = matches!(token, Token::Word(_) | Token::Name);
-        if is_name && unquoted(&text[range.clone()]).eq_ignore_ascii_case(name) {
-            return Some(range);
+        has_subquery |= word.eq_ignore_ascii_case("select");
+        if is_name && unquoted(word).eq_ignore_ascii_case(name) {
+            found.push(range);
         }
     }
 
-    None
+    // The same name can be right in the subquery and wrong outside it
+    if has_subquery && found.len() > 1 {
+        return None;
+    }
+    found.into_iter().next()
 }
 
 impl Mistake {

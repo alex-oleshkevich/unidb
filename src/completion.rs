@@ -196,14 +196,14 @@ pub(crate) struct Caret<'a> {
 }
 
 pub fn complete(sql: &str, caret: usize, engine: Engine, catalog: &Catalog) -> Option<Completions> {
-    let caret = at_caret(sql, caret, engine)?;
-    if caret.literal.is_some() {
+    let at = at_caret(sql, caret, engine)?;
+    if at.literal.is_some() {
         return None;
     }
 
-    let replace = caret.replace;
-    let typed = sql[replace.clone()].trim_start_matches(['"', '`', '[']);
-    let mut items = caret.query.items(catalog);
+    let replace = at.replace;
+    let typed = sql[replace.start..caret].trim_start_matches(['"', '`', '[']);
+    let mut items = at.query.items(catalog);
     rank(&mut items, typed);
 
     (!items.is_empty()).then_some(Completions { replace, items })
@@ -233,13 +233,15 @@ pub(crate) fn at_caret(sql: &str, caret: usize, engine: Engine) -> Option<Caret<
                     prefix = Some(range.start..caret);
                     continue;
                 }
-                // An open quote runs to the end of the text; only what is typed so far counts
                 Token::Name if caret < range.end || !is_closed(&sql[range.clone()]) => {
-                    prefix = Some(range.start..caret);
+                    let is_whole = is_closed(&sql[range.clone()]) && ends_quote(sql, range.end);
+                    prefix = Some(range.start..if is_whole { range.end } else { caret });
                     continue;
                 }
                 Token::Literal if caret < range.end || is_open_string(&sql[range.clone()]) => {
-                    prefix = Some(range.start..caret);
+                    let is_whole =
+                        !is_open_string(&sql[range.clone()]) && ends_quote(sql, range.end);
+                    prefix = Some(range.start..if is_whole { range.end } else { caret });
                     literal = Some(range);
                     continue;
                 }
@@ -755,6 +757,11 @@ fn is_closed(name: &str) -> bool {
     };
 
     name.len() > 1 && name.ends_with(close)
+}
+
+// An open quote runs on to the next one, which then stands right before a word
+fn ends_quote(sql: &str, end: usize) -> bool {
+    !sql[end..].starts_with(|next: char| next.is_alphanumeric() || next == '_')
 }
 
 fn is_open_string(literal: &str) -> bool {

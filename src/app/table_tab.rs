@@ -43,6 +43,7 @@ enum Load {
     Idle,
     Running {
         since: Instant,
+        filter: String,
     },
     Ready,
     Failed {
@@ -147,7 +148,7 @@ impl TableTab {
     }
 
     pub fn status(&self) -> Vec<String> {
-        if let Load::Running { since } = self.load {
+        if let Load::Running { since, .. } = self.load {
             return vec![format!("{:.1} s", since.elapsed().as_secs_f32())];
         }
 
@@ -389,8 +390,20 @@ impl TableTab {
 
     fn set_order(&mut self, order: String, window: &mut Window, cx: &mut Context<Self>) {
         self.order
-            .update(cx, |field, cx| field.set_value(order, window, cx));
-        self.apply(window, cx);
+            .update(cx, |field, cx| field.set_value(order.clone(), window, cx));
+
+        // A condition being typed waits for Enter
+        let filter = match (&self.load, &self.shown) {
+            (Load::Running { filter, .. }, _) => filter,
+            (Load::Idle, _) | (_, None) => &self.first.filter,
+            (_, Some(shown)) => &shown.page.filter,
+        };
+        let page = Page {
+            filter: filter.clone(),
+            order,
+            number: 0,
+        };
+        self.load(page, window, cx);
     }
 
     fn load(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -449,7 +462,10 @@ impl TableTab {
         };
 
         let since = Instant::now();
-        self.load = Load::Running { since };
+        self.load = Load::Running {
+            since,
+            filter: page.filter.clone(),
+        };
         self._clock = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(CLOCK).await;
@@ -709,7 +725,8 @@ impl TableTab {
     }
 
     fn toolbar(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let is_slow = matches!(self.load, Load::Running { since } if since.elapsed() >= STOP_AFTER);
+        let is_slow =
+            matches!(self.load, Load::Running { since, .. } if since.elapsed() >= STOP_AFTER);
         let grid = self.grid.clone();
         let this = cx.weak_entity();
         let columns_menu = icon_button("columns", Lucide::Columns3, false, cx)

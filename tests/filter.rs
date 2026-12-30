@@ -104,7 +104,14 @@ fn replaces_the_whole_value() {
 
     assert_eq!(replaced("status = '|'"), "''");
     assert_eq!(replaced("status = 'p|aid' and id = 1"), "'paid'");
+    assert_eq!(
+        replaced("status = 'i|t''s late' and id = 1"),
+        "'it''s late'"
+    );
     assert_eq!(replaced("status = 'p| and id = 1"), "'p");
+    assert_eq!(replaced("status = 'p| and note = 'x'"), "'p");
+    assert_eq!(replaced("\"Pl|aced\" > 1"), "\"Placed\"");
+    assert_eq!(replaced("\"Placed| At\""), "\"Placed At\"");
 }
 
 // After a column in ORDER BY come only the orders the engine knows.
@@ -189,6 +196,34 @@ fn finds_the_place_mysql_does_not_give() {
         mistake.fixed(&page, Engine::MySql).unwrap(),
         "total = 'state' and orders.status = 'paid'"
     );
+}
+
+// The same name can stand in both fields and in a subquery, and only one of them is wrong.
+// GIVEN a subquery with a valid column state, and a wrong state elsewhere
+// WHEN MySQL blames the order clause, and then the where clause
+// THEN the first mistake is in ORDER BY
+// AND no place is guessed when the name stands twice in WHERE
+#[test]
+fn guesses_no_place_in_a_subquery() {
+    let error = |clause: &str| DbError {
+        message: format!("Unknown column 'state' in '{clause}'"),
+        code: Some("1054".into()),
+        ..DbError::default()
+    };
+    let page = Page {
+        filter: "status in (select state from shipments)".into(),
+        order: "state".into(),
+        number: 0,
+    };
+
+    let mistake = found(Engine::MySql, &page, error("order clause")).unwrap();
+    assert_eq!((mistake.field, mistake.range), (Field::Order, 0..5));
+
+    let page = Page {
+        filter: "id in (select state from shipments) and state = 1".into(),
+        ..Page::default()
+    };
+    assert_eq!(found(Engine::MySql, &page, error("where clause")), None);
 }
 
 async fn check(session: &Session, engine: Engine) {

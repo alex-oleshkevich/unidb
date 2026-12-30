@@ -2,6 +2,8 @@ use crate::db::{Cell, DbError, End, Engine, Event, Session};
 use crate::split::{Scan, Token};
 
 const MAX_ROWS: usize = 200_000;
+const MAX_VALUES: usize = 1_000;
+const MAX_TYPE_CHARS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectKind {
@@ -133,15 +135,18 @@ impl Catalog {
                 });
             }
             if let Some(table) = tables.last_mut().filter(|_| !column.is_empty()) {
+                let mut values = match engine {
+                    Engine::MySql => listed(&type_name),
+                    Engine::Postgres | Engine::Sqlite => {
+                        serde_json::from_str(&values).unwrap_or_default()
+                    }
+                };
+                values.truncate(MAX_VALUES);
                 table.columns.push(TableColumn {
                     name: column,
-                    values: match engine {
-                        Engine::MySql => listed(&type_name),
-                        Engine::Postgres | Engine::Sqlite => {
-                            serde_json::from_str(&values).unwrap_or_default()
-                        }
-                    },
-                    type_name,
+                    values,
+                    // Every offer of a column carries it, and MySQL lists the values in it
+                    type_name: type_name.chars().take(MAX_TYPE_CHARS).collect(),
                     nullable: nullable == "1",
                     key_place: key_place.parse().ok(),
                 });

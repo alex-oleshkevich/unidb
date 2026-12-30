@@ -237,6 +237,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(main_key!("shift-enter"), RunAll, Some("Query > Input")),
         // Ctrl on macOS too: Cmd+Space opens Spotlight
         KeyBinding::new("ctrl-space", ShowCompletions, Some("Query > Input")),
+        KeyBinding::new("ctrl-space", ShowCompletions, Some("Table > Input")),
         KeyBinding::new(main_key!("c"), CopyCell, Some("Query > DataTable")),
         KeyBinding::new(main_key!("c"), CopyCell, Some("Table > DataTable")),
         KeyBinding::new("alt-pagedown", NextPage, Some("Table")),
