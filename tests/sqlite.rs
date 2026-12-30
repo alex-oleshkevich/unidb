@@ -213,3 +213,24 @@ async fn a_finished_query_leaves_the_next_one_alone() {
         assert!(seen.is_complete(), "{number}: {:?}", seen.end);
     }
 }
+
+// A server decides how long its error is, not how much a screen lays out.
+// GIVEN a statement whose error repeats a name of 5,000 characters
+// WHEN it fails
+// THEN the message is cut
+#[tokio::test(flavor = "multi_thread")]
+async fn cuts_a_long_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shop.db");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("create table first (id integer)")
+        .unwrap();
+    let session = Session::open(Target::Sqlite(path), None, Access::ReadOnly)
+        .await
+        .unwrap();
+
+    let seen = all(&session, &format!("select * from {}", "x".repeat(5_000))).await;
+
+    assert_eq!(seen.error().message.chars().count(), 2_000);
+}

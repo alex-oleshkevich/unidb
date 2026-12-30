@@ -327,7 +327,7 @@ impl ConnectionForm {
             labels,
             selected,
             cx,
-            move |this: &mut Self, index, cx| {
+            move |this: &mut Self, index, _, cx| {
                 choose(this, index);
                 this.check = Check::None;
                 cx.notify();
@@ -480,7 +480,7 @@ impl Render for ConnectionForm {
                         pages,
                         usize::from(shows_tls),
                         cx,
-                        |this: &mut Self, index, cx| {
+                        |this: &mut Self, index, _, cx| {
                             this.shows_tls = index == 1;
                             cx.notify();
                         },

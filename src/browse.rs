@@ -6,6 +6,7 @@ use crate::db::Engine;
 use crate::split::{Scan, Token};
 
 pub const PAGE_ROWS: usize = 500;
+const SORTED_CHARS: usize = 1_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Page {
@@ -50,8 +51,15 @@ impl PageSql {
             }
         }
 
+        let invisible = table.columns.iter().filter(|column| column.is_invisible);
+        let columns: Vec<String> = ["*".to_string()]
+            .into_iter()
+            .chain(invisible.map(|column| quoted(&column.name, engine)))
+            .chain(identity(table, engine))
+            .collect();
         let mut text = format!(
-            "select * from {}.{}",
+            "select {} from {}.{}",
+            columns.join(", "),
             quoted(&table.schema, engine),
             quoted(&table.name, engine)
         );
@@ -103,24 +111,52 @@ impl PageSql {
     }
 }
 
+// What finds a row again; a page reads it behind the columns
+pub fn identity(table: &Table, engine: Engine) -> Vec<String> {
+    if table.kind == ObjectKind::View {
+        return Vec::new();
+    }
+
+    // A column can take the name
+    let rowid = ["rowid", "_rowid_", "oid"].into_iter().find(|name| {
+        !table
+            .columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(name))
+    });
+    let key = table.key();
+    match (engine, rowid) {
+        (Engine::Sqlite, Some(rowid)) if table.has_rowid => vec![rowid.into()],
+        // Two partitions can hold the same ctid
+        (Engine::Postgres, _) if key.is_empty() => vec!["tableoid".into(), "ctid".into()],
+        _ => key.into_iter().map(|name| quoted(name, engine)).collect(),
+    }
+}
+
 // Without a full order a row could stand on two pages or on none
 fn ties(table: &Table, engine: Engine, order: &str) -> String {
     let key = table.key();
     let names: Vec<String> = if !key.is_empty() {
         key.into_iter().map(|name| quoted(name, engine)).collect()
-    } else if table.kind == ObjectKind::View {
-        Vec::new()
+    } else if table.kind == ObjectKind::Table && identity(table, engine).is_empty() {
+        table
+            .columns
+            .iter()
+            .map(|column| {
+                let name = quoted(&column.name, engine);
+                let is_long = ["text", "blob", "json"]
+                    .iter()
+                    .any(|long| column.type_name.ends_with(long));
+                // Longer values overflow the sort buffer, and the sort reads no further anyway
+                if engine == Engine::MySql && is_long {
+                    format!("left({name}, {SORTED_CHARS})")
+                } else {
+                    name
+                }
+            })
+            .collect()
     } else {
-        match engine {
-            // Two partitions can hold the same ctid
-            Engine::Postgres => vec!["tableoid".to_string(), "ctid".to_string()],
-            Engine::Sqlite => vec!["rowid".to_string()],
-            Engine::MySql => table
-                .columns
-                .iter()
-                .map(|column| quoted(&column.name, engine))
-                .collect(),
-        }
+        identity(table, engine)
     };
     // The direction of the last term lets an index on it serve the whole order
     let direction = if ends_descending(order, engine) {

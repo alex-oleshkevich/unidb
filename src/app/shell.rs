@@ -15,7 +15,7 @@ use gpui_kit::component::tree::{TreeEvent, TreeState, tree as kit_tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyView, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
+    AnyView, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
     Focusable as _, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     PathPromptOptions, PromptButton, PromptLevel, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, px,
@@ -37,11 +37,12 @@ use super::suggest::SharedCatalog;
 use super::tab::OpenTab;
 use super::table_tab::TableTab;
 use super::tree::{self, Node, TreeRows, connection_row, group_row, schema_row};
+use super::value_panel::ValuePanel;
 use super::window_controls::window_controls;
 use super::{
     CloseTab, CloseWindow, FilterTree, NewConnection, NewProject, NewQuery, NextPane, OpenFinder,
-    OpenFolder, OpenRow, Opened, Quit, RunAll, RunStatement, Runtime, SaveQuery, StopStatement,
-    ToggleTheme, ToggleTree, connection_at, windows,
+    OpenFolder, OpenRow, Opened, Quit, RunAll, RunStatement, Runtime, SaveQuery, ShowValue,
+    StopStatement, ToggleTheme, ToggleTree, ToggleValue, connection_at, windows,
 };
 use crate::catalog::{Catalog, Table};
 use crate::completion::quoted;
@@ -49,6 +50,7 @@ use crate::db::{Access, DbError, Password, Target};
 use crate::local::{Approval, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, Project};
 use crate::secrets::{Keyring as _, SystemKeyring};
+use crate::value::Related;
 
 const MESSAGE_CHARS: usize = 500;
 const PATH_CHARS: usize = 28;
@@ -158,6 +160,7 @@ pub struct Shell {
     active: usize,
     untitled: usize,
     workbench: Entity<WorkbenchState>,
+    value_panel: Entity<ValuePanel>,
     focus: FocusHandle,
     frame_stats: Option<Rc<RefCell<FrameStats>>>,
 }
@@ -173,7 +176,7 @@ impl Shell {
                 Panels {
                     left: panel(true, 252.),
                     bottom: panel(false, 200.),
-                    right: panel(false, 320.),
+                    right: panel(false, 372.),
                 },
                 cx,
             )
@@ -249,6 +252,10 @@ impl Shell {
             active: 0,
             untitled: 0,
             workbench,
+            value_panel: {
+                let shell = cx.entity();
+                cx.new(|cx| ValuePanel::new(&shell, window, cx))
+            },
             focus,
             frame_stats: std::env::var_os("UNIDB_FRAME_STATS").map(|_| Rc::default()),
         };
@@ -966,11 +973,76 @@ impl Shell {
             return;
         }
 
+        self.add_table(index, table, String::new(), window, cx);
+    }
+
+    // The user's own filter in an open tab stays: another row opens another tab
+    pub fn open_related(
+        &mut self,
+        connection_id: &str,
+        related: &Related,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.connection.connection_id == connection_id);
+        let Some(index) = index else {
+            return;
+        };
+        let found = self.entries[index]
+            .shared
+            .borrow()
+            .as_ref()
+            .and_then(|(engine, catalog)| {
+                catalog
+                    .table(*engine, &related.schema, &related.table)
+                    .cloned()
+            });
+        let Some(table) = found else {
+            return;
+        };
+
+        let open = self.tabs.iter().position(|tab| match tab {
+            OpenTab::Table(tab) => {
+                let tab = tab.read(cx);
+                tab.shows(connection_id, &table) && tab.has_filter(&related.filter)
+            }
+            OpenTab::Query(_) => false,
+        });
+        match open {
+            Some(open) => self.activate(open, window, cx),
+            None => self.add_table(index, table, related.filter.clone(), window, cx),
+        }
+    }
+
+    fn add_table(
+        &mut self,
+        index: usize,
+        table: Table,
+        filter: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = &self.entries[index];
         let shell = cx.weak_entity();
-        let tab = cx.new(|cx| TableTab::new(table, entry, shell, window, cx));
+        let tab = cx.new(|cx| TableTab::new(table, filter, entry, shell, window, cx));
         cx.observe(&tab, |_, _, cx| cx.notify()).detach();
         self.tabs.push(OpenTab::Table(tab));
         self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    fn toggle_value(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench
+            .update(cx, |state, cx| state.toggle(Side::Right, window, cx));
+        cx.notify();
+    }
+
+    // None while the panel is closed, so that it reads nothing
+    pub fn inspected_tab(&self, cx: &App) -> Option<OpenTab> {
+        let is_open = self.workbench.read(cx).panels().right.open;
+        self.tabs.get(self.active).filter(|_| is_open).cloned()
     }
 
     fn query_table(&mut self, node: Node, window: &mut Window, cx: &mut Context<Self>) {
@@ -1218,7 +1290,7 @@ impl Shell {
         if self.home.is_some() {
             all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
         }
-        let commands: [(&str, Box<dyn gpui_kit::Action>); 15] = [
+        let commands: [(&str, Box<dyn gpui_kit::Action>); 16] = [
             ("Query: Run", Box::new(RunStatement)),
             ("Query: Run all", Box::new(RunAll)),
             ("Query: Stop", Box::new(StopStatement)),
@@ -1229,6 +1301,7 @@ impl Shell {
             ("Project: New", Box::new(NewProject)),
             ("Project: Open folder…", Box::new(OpenFolder)),
             ("View: Databases", Box::new(ToggleTree)),
+            ("View: Value", Box::new(ToggleValue)),
             ("View: Next pane", Box::new(NextPane)),
             ("View: Switch theme", Box::new(ToggleTheme)),
             ("Window: Close", Box::new(CloseWindow)),
@@ -2099,13 +2172,23 @@ impl Render for Shell {
                 this.workbench
                     .update(cx, |state, cx| state.toggle(Side::Left, window, cx))
             }))
+            .on_action(cx.listener(|this, _: &ToggleValue, window, cx| {
+                this.toggle_value(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowValue, window, cx| {
+                if !this.workbench.read(cx).panels().right.open {
+                    this.toggle_value(window, cx);
+                }
+                this.value_panel
+                    .update(cx, |panel, cx| panel.show_value(window, cx));
+            }))
             .child(title)
             .child(div().flex_1().min_h_0().child(workbench(
                 &self.workbench,
                 tree,
                 center,
                 div(),
-                div(),
+                self.value_panel.clone(),
                 bottom_max,
                 cx,
             )))

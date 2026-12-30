@@ -8,6 +8,7 @@ fn table(schema: &str, name: &str, columns: &[&str]) -> Table {
         name: name.into(),
         kind: ObjectKind::Table,
         estimated_rows: None,
+        has_rowid: true,
         columns: columns
             .iter()
             .map(|column| TableColumn {
@@ -15,6 +16,7 @@ fn table(schema: &str, name: &str, columns: &[&str]) -> Table {
                 type_name: "bigint".into(),
                 nullable: false,
                 key_place: (*column == "id").then_some(1),
+                is_invisible: false,
                 values: Vec::new(),
             })
             .collect(),
@@ -31,12 +33,14 @@ fn shop() -> Catalog {
             table("public", "stock", &["Unit"]),
         ],
         foreign_keys: vec![ForeignKey {
+            constraint: "link".into(),
             schema: "public".into(),
             table: "orders".into(),
             column: "customer_id".into(),
             target_schema: "public".into(),
             target_table: "customers".into(),
             target_column: "id".into(),
+            has_collation: false,
         }],
         ..Catalog::default()
     }

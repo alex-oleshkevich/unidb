@@ -14,12 +14,14 @@ fn table(key: &[(&str, u32)]) -> Table {
         name: "Orders".into(),
         kind: ObjectKind::Table,
         estimated_rows: None,
+        has_rowid: true,
         columns: ["id", "line", "total"]
             .iter()
             .map(|name| TableColumn {
                 name: name.to_string(),
                 type_name: "bigint".into(),
                 nullable: false,
+                is_invisible: false,
                 key_place: key
                     .iter()
                     .find(|(column, _)| column == name)
@@ -57,11 +59,11 @@ fn orders_a_page_by_the_key() {
 
     assert_eq!(
         sql(&table, Engine::Postgres, &third),
-        "select * from public.\"Orders\"\norder by line, id\nlimit 501 offset 1000"
+        "select *, line, id from public.\"Orders\"\norder by line, id\nlimit 501 offset 1000"
     );
     assert_eq!(
         sql(&table, Engine::Postgres, &page("total > 1", "total desc")),
-        "select * from public.\"Orders\"\nwhere (total > 1\n)\n\
+        "select *, line, id from public.\"Orders\"\nwhere (total > 1\n)\n\
          order by total desc\n, line desc, id desc\nlimit 501 offset 0"
     );
 }

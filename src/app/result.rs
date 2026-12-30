@@ -3,7 +3,7 @@ use std::time::Instant;
 use gpui_kit::component::table::TableState;
 use gpui_kit::{App, AppContext as _, Context, Entity, SharedString, Window};
 
-use super::grid::Grid;
+use super::grid::{Grid, grid_state};
 use super::query_tab::QueryTab;
 use crate::db::{Control, End};
 
@@ -34,12 +34,7 @@ pub struct ResultPane {
 
 impl ResultPane {
     pub fn new(statement: Statement, window: &mut Window, cx: &mut Context<QueryTab>) -> Self {
-        let grid = cx.new(|cx| {
-            TableState::new(Grid::default(), window, cx)
-                .cell_selectable(true)
-                .row_header(false)
-                .sortable(false)
-        });
+        let grid = cx.new(|cx| grid_state(Grid::default(), window, cx));
         cx.subscribe_in(&grid, window, QueryTab::on_grid_event)
             .detach();
         let label: String = statement

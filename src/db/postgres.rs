@@ -5,10 +5,11 @@ use secrecy::ExposeSecret as _;
 use tokio::time::timeout;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::{ErrorPosition, Severity};
+use tokio_postgres::types::Type;
 use tokio_postgres::{CancelToken, Client, Config, Error, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use super::run::{Cell, Column, Sink};
+use super::run::{Cell, Column, Kind, Sink};
 use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads, tls};
 
 pub struct Postgres {
@@ -114,6 +115,11 @@ impl Postgres {
             })
             .collect();
         let width = columns.len();
+        let kinds: Vec<Kind> = prepared
+            .columns()
+            .iter()
+            .map(|column| kind(column.type_()))
+            .collect();
         if width > 0 {
             sink.columns(columns).await;
         }
@@ -130,9 +136,9 @@ impl Postgres {
                 Ok(SimpleQueryMessage::Row(row)) => {
                     let cells = (0..row.len())
                         .map(|index| match row.try_get(index) {
-                            Ok(Some(value)) => Cell::text(value),
+                            Ok(Some(value)) => cell(value, kinds[index], sink.cell_bytes),
                             Ok(None) => Cell::Null,
-                            Err(error) => Cell::text(&error.to_string()),
+                            Err(error) => Cell::text(&error.to_string(), sink.cell_bytes),
                         })
                         .collect();
                     let was_stopped = sink.stopped();
@@ -160,6 +166,71 @@ impl Postgres {
 
         Ok(affected)
     }
+}
+
+fn kind(column_type: &Type) -> Kind {
+    match *column_type {
+        Type::BYTEA => Kind::Bytes,
+        Type::INT2
+        | Type::INT4
+        | Type::INT8
+        | Type::OID
+        | Type::NUMERIC
+        | Type::FLOAT4
+        | Type::FLOAT8 => Kind::Number,
+        _ => Kind::Text,
+    }
+}
+
+fn cell(value: &str, kind: Kind, cap: usize) -> Cell {
+    match kind {
+        Kind::Text => return Cell::text(value, cap),
+        Kind::Number => return Cell::number(value, cap),
+        Kind::Bytes => {}
+    }
+    // The other form of bytea_output writes a backslash twice, so it never begins like this
+    let Some(digits) = value.strip_prefix("\\x") else {
+        return unescaped(value, cap);
+    };
+
+    let end = digits.len().min(cap * 2);
+    match digits
+        .get(..end)
+        .and_then(|digits| hex::decode(digits).ok())
+    {
+        Some(head) => Cell::Bytes {
+            head,
+            len: digits.len() / 2,
+        },
+        None => Cell::text(value, cap),
+    }
+}
+
+// bytea_output = escape: \\ is a backslash and \001 a byte in octal
+fn unescaped(value: &str, cap: usize) -> Cell {
+    let mut rest = value.as_bytes();
+    let mut head = Vec::new();
+    let mut len = 0;
+    while let [first, after @ ..] = rest {
+        let (byte, after) = match rest {
+            [b'\\', b'\\', after @ ..] => (b'\\', after),
+            [
+                b'\\',
+                a @ b'0'..=b'3',
+                b @ b'0'..=b'7',
+                c @ b'0'..=b'7',
+                after @ ..,
+            ] => ((a - b'0') << 6 | (b - b'0') << 3 | (c - b'0'), after),
+            _ => (*first, after),
+        };
+        if len < cap {
+            head.push(byte);
+        }
+        len += 1;
+        rest = after;
+    }
+
+    Cell::Bytes { head, len }
 }
 
 fn db_error(error: &Error, sql: &str) -> DbError {

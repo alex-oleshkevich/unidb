@@ -2,16 +2,17 @@ use std::path::Path;
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, Error, ErrorCode, InterruptHandle, OpenFlags};
+use rusqlite::{Connection, Error, ErrorCode, InterruptHandle, OpenFlags, Statement};
 use tokio::runtime::Handle;
 use tokio::task::block_in_place;
 
 use super::run::{Cell, Column, Sink};
 use super::{Access, DbError};
 
-const READING_PRAGMAS: [&str; 9] = [
+const READING_PRAGMAS: [&str; 10] = [
     "table_info",
     "table_xinfo",
+    "table_list",
     "index_list",
     "index_info",
     "index_xinfo",
@@ -65,22 +66,20 @@ impl Sqlite {
             let runtime = Handle::current();
             let mut statement = self.conn.prepare(sql).map_err(db_error)?;
             let writes = !statement.readonly();
-            let columns: Vec<Column> = statement
-                .columns()
-                .map(|column| Column {
-                    name: column.name().to_string(),
-                    type_name: column.decl_type().unwrap_or_default().to_lowercase(),
-                })
-                .collect();
-            let width = columns.len();
-            if width > 0 {
-                runtime.block_on(sink.columns(columns));
-            }
+            let mut width = None;
 
             let mut rows = statement.raw_query();
             while let Some(row) = rows.next().map_err(db_error)? {
+                // The first step compiles the statement again when the schema has changed,
+                // so its columns are known only now
+                let width = *width.get_or_insert_with(|| {
+                    let columns = columns(row.as_ref());
+                    let width = columns.len();
+                    runtime.block_on(sink.columns(columns));
+                    width
+                });
                 let cells = (0..width)
-                    .map(|index| row.get_ref(index).map(cell))
+                    .map(|index| row.get_ref(index).map(|value| cell(value, sink.cell_bytes)))
                     .collect::<Result<_, _>>()
                     .map_err(db_error)?;
                 if !runtime.block_on(sink.row(cells)) && !writes {
@@ -88,6 +87,15 @@ impl Sqlite {
                 }
             }
             drop(rows);
+
+            let width = width.unwrap_or_else(|| {
+                let columns = columns(&statement);
+                let width = columns.len();
+                if width > 0 {
+                    runtime.block_on(sink.columns(columns));
+                }
+                width
+            });
             drop(statement);
 
             Ok((width == 0 && writes).then(|| self.conn.changes()))
@@ -95,13 +103,23 @@ impl Sqlite {
     }
 }
 
-fn cell(value: ValueRef<'_>) -> Cell {
+fn columns(statement: &Statement<'_>) -> Vec<Column> {
+    statement
+        .columns()
+        .map(|column| Column {
+            name: column.name().to_string(),
+            type_name: column.decl_type().unwrap_or_default().to_lowercase(),
+        })
+        .collect()
+}
+
+fn cell(value: ValueRef<'_>, cap: usize) -> Cell {
     match value {
         ValueRef::Null => Cell::Null,
-        ValueRef::Integer(value) => Cell::text(&value.to_string()),
-        ValueRef::Real(value) => Cell::text(&format!("{value:?}")),
-        ValueRef::Text(value) => Cell::text(&String::from_utf8_lossy(value)),
-        ValueRef::Blob(value) => Cell::bytes(value),
+        ValueRef::Integer(value) => Cell::Number(value.to_string()),
+        ValueRef::Real(value) => Cell::Number(format!("{value:?}")),
+        ValueRef::Text(value) => Cell::text(&String::from_utf8_lossy(value), cap),
+        ValueRef::Blob(value) => Cell::bytes(value, cap),
     }
 }
 

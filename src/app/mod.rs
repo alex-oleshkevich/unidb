@@ -17,6 +17,7 @@ mod tab;
 mod table_tab;
 mod theme;
 mod tree;
+mod value_panel;
 mod window_controls;
 mod windows;
 
@@ -66,6 +67,8 @@ gpui_kit::actions!(
         OpenRow,
         FilterTree,
         ToggleTree,
+        ToggleValue,
+        ShowValue,
         NextPane,
         ToggleTheme,
         Quit
@@ -255,6 +258,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(main_key!("t"), NewQuery, None),
         KeyBinding::new(main_key!("w"), CloseTab, None),
         KeyBinding::new(main_key!("b"), ToggleTree, None),
+        KeyBinding::new(main_key!("alt-b"), ToggleValue, None),
         KeyBinding::new("f6", NextPane, None),
         KeyBinding::new(main_key!("q"), Quit, None),
     ]

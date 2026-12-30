@@ -25,7 +25,7 @@ async fn shows_any_type_as_text() {
     assert_eq!(
         seen.rows,
         [vec![
-            Cell::Text("1.50".into()),
+            Cell::Number("1.50".into()),
             Cell::Text("{\"a\": 1}".into()),
             Cell::Text("2026-12-28".into()),
             Cell::Text("é".into()),

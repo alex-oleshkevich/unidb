@@ -4,7 +4,7 @@ use mysql_async::{Conn, Error, Opts, OptsBuilder, SslOpts, Value};
 use secrecy::ExposeSecret as _;
 use tokio::time::timeout;
 
-use super::run::{Cell, Column, Sink};
+use super::run::{Cell, Column, Kind, Sink};
 use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads};
 
 const BINARY_CHARSET: u16 = 63;
@@ -109,10 +109,10 @@ impl MySql {
                 type_name: type_name(column.column_type(), column.character_set()).to_string(),
             })
             .collect();
-        let binary: Vec<bool> = result
+        let kinds: Vec<Kind> = result
             .columns_ref()
             .iter()
-            .map(|column| is_binary(column.column_type(), column.character_set()))
+            .map(|column| kind(column.column_type(), column.character_set()))
             .collect();
         if columns.is_empty() {
             let affected = result.affected_rows();
@@ -131,8 +131,8 @@ impl MySql {
                     let cells = row
                         .unwrap()
                         .into_iter()
-                        .zip(&binary)
-                        .map(|(value, binary)| cell(value, *binary))
+                        .zip(&kinds)
+                        .map(|(value, kind)| cell(value, *kind, sink.cell_bytes))
                         .collect();
                     if !sink.row(cells).await
                         && droppable
@@ -177,12 +177,33 @@ impl MySql {
     }
 }
 
-fn cell(value: Value, binary: bool) -> Cell {
+fn cell(value: Value, kind: Kind, cap: usize) -> Cell {
     match value {
         Value::NULL => Cell::Null,
-        Value::Bytes(bytes) if binary => Cell::bytes(&bytes),
-        Value::Bytes(bytes) => Cell::text(&String::from_utf8_lossy(&bytes)),
-        value => Cell::text(value.as_sql(true).trim_matches('\'')),
+        Value::Bytes(bytes) => match kind {
+            Kind::Bytes => Cell::bytes(&bytes, cap),
+            Kind::Number => Cell::number(&String::from_utf8_lossy(&bytes), cap),
+            Kind::Text => Cell::text(&String::from_utf8_lossy(&bytes), cap),
+        },
+        value => Cell::text(value.as_sql(true).trim_matches('\''), cap),
+    }
+}
+
+fn kind(column_type: ColumnType, charset: u16) -> Kind {
+    use ColumnType::*;
+
+    match column_type {
+        MYSQL_TYPE_TINY
+        | MYSQL_TYPE_SHORT
+        | MYSQL_TYPE_INT24
+        | MYSQL_TYPE_LONG
+        | MYSQL_TYPE_LONGLONG
+        | MYSQL_TYPE_DECIMAL
+        | MYSQL_TYPE_NEWDECIMAL
+        | MYSQL_TYPE_FLOAT
+        | MYSQL_TYPE_DOUBLE => Kind::Number,
+        _ if is_binary(column_type, charset) => Kind::Bytes,
+        _ => Kind::Text,
     }
 }
 
