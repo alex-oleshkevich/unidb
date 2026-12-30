@@ -108,7 +108,7 @@ pub fn group_row(index: usize, schema: &str, group: &str) -> SharedString {
 }
 
 pub fn table_row(index: usize, table: &Table) -> SharedString {
-    format!("table {index} {} {}", table.schema, table.name).into()
+    format!("table {index} {:?} {:?}", table.schema, table.name).into()
 }
 
 impl Builder<'_> {

@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -7,7 +6,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
-use gpui_kit::component::table::{DataTable, TableEvent, TableState};
+use gpui_kit::component::table::{DataTable, TableDelegate as _, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -18,9 +17,9 @@ use gpui_kit::{
 };
 use rever_ui::{Palette, icon_button};
 
-use super::cell_menu::{CellMenu, copies, copy_items, copy_selected, focus_rows};
+use super::cell_menu::{CellMenu, column_moved, copies, copy_items, copy_selected, focus_rows};
 use super::controls::{menu_item, normal, segments, small};
-use super::grid::{Grid, GridEvent, HEADER_HEIGHT, Header, ROW_HEIGHT};
+use super::grid::{Grid, GridEvent, HEADER_HEIGHT, Header, ROW_HEIGHT, short};
 use super::query_tab::{CLOCK, open};
 use super::result::{duration, grouped};
 use super::shell::{Entry, SharedReader, Shell};
@@ -28,7 +27,7 @@ use super::suggest::SharedCatalog;
 use super::{CopyCell, NextPage, PreviousPage, ReloadRows, Runtime};
 use crate::browse::{PAGE_ROWS, Page, PageSql, next_order, sorted};
 use crate::catalog::Table;
-use crate::db::{Access, Column, DbError, End, Event, Password, Row, Session};
+use crate::db::{Access, Column, DbError, End, Event, Password, Row};
 use crate::project::Connection;
 
 const MESSAGE_CHARS: usize = 2_000;
@@ -40,6 +39,7 @@ enum Load {
     Running { since: Instant },
     Ready,
     Failed(SharedString),
+    Stopped,
 }
 
 struct Shown {
@@ -190,7 +190,7 @@ impl TableTab {
         self.load = if self.shown.is_some() {
             Load::Ready
         } else {
-            Load::Failed("Stopped".into())
+            Load::Stopped
         };
         cx.notify();
     }
@@ -292,6 +292,8 @@ impl TableTab {
             return;
         }
 
+        // Its rows must not replace what this request shows, not even an error
+        self._load = None;
         if let Some((_, catalog)) = &*self.catalog.borrow()
             && let Some(table) = catalog
                 .tables
@@ -375,6 +377,7 @@ impl TableTab {
                 grid.clear_selection(cx);
             } else {
                 let (row, column) = selected.unwrap_or((0, 1));
+                let column = column.min(grid.delegate().columns_count(cx).saturating_sub(1));
                 let row = if is_same_page { row.min(count - 1) } else { 0 };
                 grid.set_selected_cell(row, column, cx);
                 if !is_same_page {
@@ -442,7 +445,7 @@ impl TableTab {
                 cx.notify();
             }),
             // The kit can drop a column before the row numbers, which stay first
-            TableEvent::MoveColumn(..) => grid.update(cx, |grid, cx| grid.refresh(cx)),
+            TableEvent::MoveColumn(..) => column_moved(grid, cx),
             TableEvent::RightClickedCell(row, column) => {
                 self.open_menu(Some(*row), *column, window, cx);
             }
@@ -485,11 +488,14 @@ impl TableTab {
         let this = cx.weak_entity();
 
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
-            let act = |label: &'static str, run: Act| {
+            let act = |label: &'static str, change: fn(&mut Grid, &str)| {
                 let this = this.clone();
-                menu_item(label).on_click(move |_, window, cx| {
-                    this.update(cx, |this, cx| run(this, column, window, cx))
-                        .ok();
+                let name = name.clone();
+                menu_item(label).on_click(move |_, _, cx| {
+                    this.update(cx, |this, cx| {
+                        this.change_columns(cx, |grid| change(grid, &name));
+                    })
+                    .ok();
                 })
             };
             let order = |label: &'static str, order: String| {
@@ -523,17 +529,9 @@ impl TableTab {
                     } else {
                         "Pin column"
                     },
-                    |this, column, _, cx| {
-                        this.change_columns(cx, |grid| grid.toggle_pin(column));
-                    },
+                    Grid::toggle_pin,
                 ))
-                .item(act("Hide column", |this, column, _, cx| {
-                    this.change_columns(cx, |grid| {
-                        if let Some(column) = grid.data_column(column) {
-                            grid.toggle(column);
-                        }
-                    });
-                }))
+                .item(act("Hide column", Grid::toggle))
         });
         self.set_menu_open(true, cx);
         self.menu = Some(CellMenu::open(table, menu, window, cx, |this, cx| {
@@ -562,25 +560,24 @@ impl TableTab {
 
     fn toolbar(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let is_slow = matches!(self.load, Load::Running { since } if since.elapsed() >= STOP_AFTER);
-        let columns = self.grid.read(cx).delegate().all_columns();
+        let grid = self.grid.clone();
         let this = cx.weak_entity();
         let columns_menu = icon_button("columns", Lucide::Columns3, false, cx)
             .tooltip("Columns")
-            .dropdown_menu(move |menu, _, _| {
-                columns.iter().enumerate().fold(
-                    menu.scrollable(true),
-                    |menu, (index, (name, is_shown))| {
+            .dropdown_menu(move |menu, _, cx| {
+                let columns = grid.read(cx).delegate().all_columns();
+                columns
+                    .into_iter()
+                    .fold(menu.scrollable(true), |menu, (name, is_shown)| {
                         let this = this.clone();
-                        menu.item(menu_item(name.clone()).checked(*is_shown).on_click(
-                            move |_, _, cx| {
-                                this.update(cx, |this, cx| {
-                                    this.change_columns(cx, |grid| grid.toggle(index));
-                                })
-                                .ok();
-                            },
-                        ))
-                    },
-                )
+                        let item = menu_item(short(&name)).checked(is_shown);
+                        menu.item(item.on_click(move |_, _, cx| {
+                            this.update(cx, |this, cx| {
+                                this.change_columns(cx, |grid| grid.toggle(&name));
+                            })
+                            .ok();
+                        }))
+                    })
             });
 
         h_flex()
@@ -687,8 +684,12 @@ impl TableTab {
                 .with_size(px(ROW_HEIGHT))
                 .into_any_element();
         }
-        let Load::Failed(message) = &self.load else {
-            return div().into_any_element();
+        let (message, color) = match &self.load {
+            Load::Failed(message) => (message.clone(), palette.error),
+            Load::Stopped => ("Stopped".into(), palette.muted),
+            Load::Idle | Load::Running { .. } | Load::Ready => {
+                return div().into_any_element();
+            }
         };
 
         v_flex()
@@ -703,8 +704,8 @@ impl TableTab {
                 div()
                     .max_w(px(560.))
                     .font_family(mono)
-                    .text_color(palette.error)
-                    .child(message.clone()),
+                    .text_color(color)
+                    .child(message),
             )
             .child(
                 normal(Button::new("again"))
@@ -715,8 +716,6 @@ impl TableTab {
             .into_any_element()
     }
 }
-
-type Act = fn(&mut TableTab, usize, &mut Window, &mut Context<TableTab>);
 
 impl Render for TableTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -768,17 +767,17 @@ async fn read(
     password: Option<Password>,
     sql: String,
 ) -> Result<(Vec<Column>, Vec<Row>), DbError> {
-    let existing = reader.borrow().clone();
-    let session = match existing {
-        Some(session) => session,
+    // Held while connecting, so that a second tab waits for the same session
+    let mut shared = reader.lock().await;
+    let session = match &*shared {
+        Some(session) => session.clone(),
         None => {
             // A table is only read here, whatever the connection allows
             let session = open(runtime, connection, password, Access::ReadOnly, None).await?;
-            let session = Rc::new(session);
-            reader.replace(Some(session.clone()));
-            session
+            shared.insert(Rc::new(session)).clone()
         }
     };
+    drop(shared);
 
     let mut run = session.run_closed(sql, PAGE_ROWS + 1);
     let mut columns = Vec::new();
@@ -790,7 +789,9 @@ async fn read(
             Event::LimitReached => {}
             Event::Finished(End::Failed(error)) => {
                 if error.connection_lost {
-                    forget(&reader, &session);
+                    // Another tab may have connected again already
+                    let mut shared = reader.lock().await;
+                    shared.take_if(|shared| Rc::ptr_eq(shared, &session));
                 }
                 return Err(error);
             }
@@ -799,14 +800,4 @@ async fn read(
     }
 
     Ok((columns, rows))
-}
-
-fn forget(reader: &RefCell<Option<Rc<Session>>>, lost: &Rc<Session>) {
-    let is_lost = reader
-        .borrow()
-        .as_ref()
-        .is_some_and(|session| Rc::ptr_eq(session, lost));
-    if is_lost {
-        reader.replace(None);
-    }
 }

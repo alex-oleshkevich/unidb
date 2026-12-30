@@ -91,6 +91,18 @@ pub fn copy_selected(table: &Entity<TableState<Grid>>, cx: &mut App) {
     }
 }
 
+// The kit keeps the old place of the selected cell, and a copy would read another column
+pub fn column_moved(table: &Entity<TableState<Grid>>, cx: &mut App) {
+    table.update(cx, |grid, cx| {
+        grid.refresh(cx);
+        if grid.selected_cell().is_some()
+            && let Some((row, column)) = grid.delegate().selected
+        {
+            grid.set_selected_cell(row, column, cx);
+        }
+    });
+}
+
 // False when there is nothing to select, or when the rows have the focus already
 pub fn focus_rows(table: &Entity<TableState<Grid>>, window: &mut Window, cx: &mut App) -> bool {
     let focus = table.focus_handle(cx);

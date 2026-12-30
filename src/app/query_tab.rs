@@ -26,7 +26,7 @@ use gpui_kit::{
 };
 use rever_ui::{Palette, icon_button, menu_entry, picker};
 
-use super::cell_menu::{CellMenu, copies, copy_items, copy_selected, focus_rows};
+use super::cell_menu::{CellMenu, column_moved, copies, copy_items, copy_selected, focus_rows};
 use super::controls::{menu_item, normal, segments, small, text_input};
 use super::grid::{Grid, HEADER_HEIGHT, ROW_HEIGHT};
 use super::result::{ResultPane, RunState, Statement};
@@ -414,7 +414,7 @@ impl QueryTab {
                 cx.notify();
             }),
             // The kit can drop a column before the row numbers, which stay first
-            TableEvent::MoveColumn(..) => grid.update(cx, |grid, cx| grid.refresh(cx)),
+            TableEvent::MoveColumn(..) => column_moved(grid, cx),
             TableEvent::RightClickedCell(row, column) => {
                 self.open_menu(*row, *column, window, cx);
             }

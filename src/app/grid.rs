@@ -103,15 +103,20 @@ impl Grid {
     }
 
     // Every column with its name and whether it is shown
-    pub fn all_columns(&self) -> Vec<(SharedString, bool)> {
+    pub fn all_columns(&self) -> Vec<(String, bool)> {
         self.columns
             .iter()
             .enumerate()
-            .map(|(index, column)| (short(&column.name).into(), self.order.contains(&index)))
+            .map(|(index, column)| (column.name.clone(), self.order.contains(&index)))
             .collect()
     }
 
-    pub fn toggle(&mut self, column: usize) {
+    // Rows that came since the menu opened may no longer have the column
+    pub fn toggle(&mut self, name: &str) {
+        let Some(column) = self.columns.iter().position(|column| column.name == name) else {
+            return;
+        };
+
         let place = self.order.iter().position(|shown| *shown == column);
         match place {
             Some(_) if self.order.len() == 1 => {}
@@ -134,11 +139,8 @@ impl Grid {
         (1..=self.pinned).contains(&shown_column)
     }
 
-    pub fn toggle_pin(&mut self, shown_column: usize) {
-        let Some(place) = shown_column
-            .checked_sub(1)
-            .filter(|place| *place < self.order.len())
-        else {
+    pub fn toggle_pin(&mut self, name: &str) {
+        let Some(place) = self.place_of(name).map(|place| place - 1) else {
             return;
         };
 
@@ -211,7 +213,11 @@ impl Grid {
         Some(Value::Object(object).to_string())
     }
 
-    pub fn data_column(&self, shown_column: usize) -> Option<usize> {
+    fn place_of(&self, name: &str) -> Option<usize> {
+        (1..=self.order.len()).find(|place| self.column_name(*place) == Some(name))
+    }
+
+    fn data_column(&self, shown_column: usize) -> Option<usize> {
         self.order.get(shown_column.checked_sub(1)?).copied()
     }
 
@@ -468,7 +474,7 @@ pub fn whole(cell: &Cell) -> Option<String> {
     }
 }
 
-fn short(name: &str) -> String {
+pub fn short(name: &str) -> String {
     name.chars().take(TYPE_CHARS).collect()
 }
 

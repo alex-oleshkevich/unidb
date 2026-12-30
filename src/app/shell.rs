@@ -58,7 +58,7 @@ type Act = fn(&mut Shell, Node, &mut Window, &mut Context<Shell>);
 type ActOnConnection = fn(&mut Shell, usize, &mut Window, &mut Context<Shell>);
 
 // The tree and the table tabs of a connection read through one session
-pub type SharedReader = Rc<RefCell<Option<Rc<Session>>>>;
+pub type SharedReader = Rc<tokio::sync::Mutex<Option<Rc<Session>>>>;
 
 pub enum Schema {
     Closed,
@@ -309,7 +309,10 @@ impl Shell {
                         this.open.insert(schema_row(index, &catalog.current_schema));
                         this.open
                             .insert(group_row(index, &catalog.current_schema, "Tables"));
-                        entry.reader.replace(Some(Rc::new(session)));
+                        // A tab that is connecting right now brings a session of its own
+                        if let Ok(mut reader) = entry.reader.try_lock() {
+                            *reader = Some(Rc::new(session));
+                        }
                         Schema::Loaded { catalog }
                     }
                     Err(error) => Schema::Failed(error),
@@ -1345,9 +1348,8 @@ impl Shell {
             return;
         };
         self.tree.update(cx, |tree, cx| {
-            if let Some(row) = tree.index_of(&row_id) {
-                tree.set_selected_index(Some(row), cx);
-            }
+            let row = tree.index_of(&row_id);
+            tree.set_selected_index(row, cx);
         });
     }
 
