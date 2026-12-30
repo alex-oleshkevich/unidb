@@ -782,7 +782,7 @@ impl Shell {
             &[PromptButton::ok("Remove"), PromptButton::cancel("Cancel")],
             cx,
         );
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
                 return;
             }
@@ -798,16 +798,21 @@ impl Shell {
                     anyhow::Ok(())
                 })
                 .await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 match removed {
-                    Ok(()) => this
-                        .entries
-                        .retain(|entry| entry.connection.connection_id != connection_id),
-                    Err(error) => this.show(format!("{error:#}"), cx),
+                    Ok(()) => {
+                        this.entries
+                            .retain(|entry| entry.connection.connection_id != connection_id);
+                    }
+                    Err(error) => {
+                        this.show(format!("{error:#}"), cx);
+                        return;
+                    }
                 }
                 // Rows are named by place, and the places have moved
                 this.open.clear();
                 this.build_tree(cx);
+                this.close_tables(&connection_id, window, cx);
                 cx.notify();
             })
             .ok();
@@ -1461,6 +1466,23 @@ impl Shell {
             .position(|tab| tab.entity_id() == active_id)
             .unwrap_or(0);
         cx.notify();
+    }
+
+    fn close_tables(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.tabs.get(self.active).cloned();
+        self.tabs.retain(|tab| match tab {
+            OpenTab::Table(tab) => tab.read(cx).connection.connection_id != connection_id,
+            OpenTab::Query(_) => true,
+        });
+        let place = self
+            .tabs
+            .iter()
+            .position(|tab| Some(tab) == active.as_ref());
+        if place.is_none() {
+            self.focus.focus(window, cx);
+        }
+        let last = self.tabs.len().saturating_sub(1);
+        self.activate(place.unwrap_or(self.active.min(last)), window, cx);
     }
 
     // A tab with unsaved text stays: closing many at once must not lose any
