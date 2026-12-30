@@ -15,6 +15,7 @@ fn table(schema: &str, name: &str, columns: &[&str]) -> Table {
                 type_name: "bigint".into(),
                 nullable: false,
                 key_place: (*column == "id").then_some(1),
+                values: Vec::new(),
             })
             .collect(),
     }

@@ -24,6 +24,7 @@ fn table(key: &[(&str, u32)]) -> Table {
                     .iter()
                     .find(|(column, _)| column == name)
                     .map(|(_, place)| *place),
+                values: Vec::new(),
             })
             .collect(),
     }
