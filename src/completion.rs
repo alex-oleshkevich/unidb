@@ -330,29 +330,13 @@ pub fn table_fix(
         let last = query.tokens.get(tokens.end.checked_sub(1)?)?;
         Some(first.range.start..last.range.end)
     };
-    let mut pointed = query
-        .relations()
-        .0
-        .into_iter()
-        .filter(|relation| match named {
-            // SQLite repeats what was written. MySQL names the database even where it was not
-            Some(named) => {
-                let assumed = (engine == Engine::MySql).then_some(current_schema);
-                let written = match relation.schema.as_deref().or(assumed) {
-                    Some(schema) => format!("{schema}.{}", relation.name),
-                    None => relation.name.clone(),
-                };
-                written.eq_ignore_ascii_case(named)
-            }
-            None => error.position.is_some_and(|position| {
-                range_of(relation.written.clone()).is_some_and(|range| range.contains(&position))
-            }),
-        });
-    let relation = pointed.next()?;
-    // With two places the server could mean, neither is changed
-    if pointed.next().is_some() {
-        return None;
-    }
+    let position = match named {
+        Some(named) => query.sole_mention(named, engine, current_schema)?,
+        None => error.position?,
+    };
+    let relation = query.relations().0.into_iter().find(|relation| {
+        range_of(relation.written.clone()).is_some_and(|range| range.contains(&position))
+    })?;
 
     let typed = relation.name.to_lowercase();
     let schema = relation.schema.as_deref();
@@ -712,6 +696,47 @@ impl Query<'_> {
         }
 
         false
+    }
+
+    // Where the statement writes the name the server missed, if it does so in one place only.
+    // Every token is counted: the list of relations does not know every shape of SQL
+    fn sole_mention(&self, named: &str, engine: Engine, current_schema: &str) -> Option<usize> {
+        let is = |index: usize, name: &str| {
+            self.name(index)
+                .is_some_and(|written| written.eq_ignore_ascii_case(name))
+        };
+        let tokens = 0..self.tokens.len();
+        let bare = |name: &str| {
+            let found = tokens.clone().filter(|index| is(*index, name));
+            found.collect::<Vec<_>>()
+        };
+        let qualified = |schema: &str, name: &str| {
+            let found = tokens.clone().filter(|index| {
+                is(*index, name)
+                    && *index >= 2
+                    && self.is_symbol(index - 1, '.')
+                    && is(index - 2, schema)
+            });
+            found.collect::<Vec<_>>()
+        };
+
+        let found = match (engine, named.split_once('.')) {
+            // MySQL names the database even where the statement did not
+            (Engine::MySql, Some((schema, name)))
+                if schema.eq_ignore_ascii_case(current_schema) =>
+            {
+                bare(name)
+            }
+            (Engine::MySql, Some((schema, name))) => qualified(schema, name),
+            // SQLite repeats what was written, and a quoted name can hold a dot itself
+            (_, Some((schema, name))) => [bare(named), qualified(schema, name)].concat(),
+            (_, None) => bare(named),
+        };
+        let [index] = found[..] else {
+            return None;
+        };
+
+        self.tokens.get(index).map(|placed| placed.range.start)
     }
 
     // Every relation of the statement, and the ones a name at the caret can refer to

@@ -343,3 +343,41 @@ fn changes_the_reference_the_error_points_at() {
         None
     );
 }
+
+// A name the statement writes in more than one place is never replaced.
+// GIVEN "ordres" as a CTE and, in brackets, as a table the list of relations does not see
+// WHEN the server cannot find "ordres"
+// THEN nothing is offered, in any engine
+// AND the same holds for a column written behind the name
+// AND the name inside a string or a comment does not count
+#[test]
+fn offers_nothing_for_a_name_written_twice() {
+    let hidden = "select * from (with ordres as (select 1) select * from ordres) a join (ordres) b";
+    let lite = |sql: &str| {
+        let error = DbError {
+            code: Some("1".into()),
+            message: "no such table: ordres".into(),
+            ..DbError::default()
+        };
+        fixed(Engine::Sqlite, sql, error)
+    };
+    let my = DbError {
+        code: Some("1146".into()),
+        message: "Table 'public.ordres' doesn't exist".into(),
+        ..DbError::default()
+    };
+    let pg = DbError {
+        code: Some("42P01".into()),
+        position: hidden.rfind("ordres"),
+        ..DbError::default()
+    };
+
+    assert_eq!(lite(hidden), None);
+    assert_eq!(fixed(Engine::MySql, hidden, my), None);
+    assert_eq!(fixed(Engine::Postgres, hidden, pg), None);
+    assert_eq!(lite("select ordres.id from ordres"), None);
+    assert_eq!(
+        lite("select 'ordres' from ordres -- ordres").unwrap(),
+        "select 'ordres' from orders -- ordres"
+    );
+}
