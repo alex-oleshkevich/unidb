@@ -1413,6 +1413,7 @@ impl QueryTab {
                     .label(format!("Use {}", name(&fix.insert)))
                     .on_click(cx.listener(|this, _, window, cx| this.rename_table(window, cx))),
                 Offer::OpenOn { name: other, .. } => normal(Button::new("elsewhere"))
+                    .ghost()
                     .label(format!("Open on {}", name(other)))
                     .on_click(cx.listener(|this, _, window, cx| this.open_elsewhere(window, cx))),
             }

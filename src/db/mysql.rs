@@ -166,12 +166,15 @@ impl MySql {
             .conn
             .query::<(String, u32, Vec<u8>), _>(format!("SHOW WARNINGS LIMIT {MAX_MESSAGES}"))
             .await;
+        let mut messages = Messages::default();
         let shown = match shown {
             Ok(shown) => shown,
-            Err(error) => return vec![format!("The warnings could not be read: {error}")],
+            Err(error) => {
+                messages.push(&format!("The warnings could not be read: {error}"));
+                return messages.take();
+            }
         };
 
-        let mut messages = Messages::default();
         messages.leave_out(total.saturating_sub(shown.len()));
         for (level, code, message) in shown {
             let message = String::from_utf8_lossy(&message);

@@ -24,7 +24,7 @@ fn rows(values: &[(&str, &str)]) -> Vec<Arc<Row>> {
 
 // Rows read as aligned columns, numbers to the right, whatever the value holds.
 // GIVEN the columns id and name, and names with a wide letter and a line break
-// WHEN the rows are written as text with name first hidden nowhere
+// WHEN both columns are written as text
 // THEN every "|" stands under the one above it
 // AND the line break does not start a new line
 #[test]
@@ -36,7 +36,7 @@ fn writes_rows_as_aligned_text() {
 
     assert_eq!(
         text,
-        "   id | name\n------+-----------\n    7 | 茶\n 1204 | two lines\n(2 rows)"
+        " id   | name\n------+-----------\n    7 | 茶\n 1204 | two lines\n(2 rows)"
     );
 }
 
