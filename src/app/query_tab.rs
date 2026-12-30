@@ -8,7 +8,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
-    Editor, EditorState, InputEvent, InputState, Position, RopeExt as _,
+    Editor, EditorState, IndentInline, InputEvent, InputState, Position, RopeExt as _,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::popover::Popover;
@@ -31,7 +31,7 @@ use super::controls::{menu_item, normal, segments, small, text_input};
 use super::grid::{Grid, HEADER_HEIGHT, ROW_HEIGHT};
 use super::result::{ResultPane, RunState, Statement};
 use super::shell::{Entry, Shell};
-use super::suggest::{SharedCatalog, SqlCompletion};
+use super::suggest::{SharedCatalog, SqlCompletion, accept};
 use super::tree::engine_badge;
 use super::{CopyCell, RunAll, RunStatement, Runtime, SaveQuery};
 use crate::completion::matched;
@@ -1115,10 +1115,21 @@ impl Render for QueryTab {
                                 .size(px(EDITOR_HEIGHT))
                                 .size_range(px(EDITOR_MIN)..Pixels::MAX)
                                 .child(
-                                    Editor::new(&self.editor)
-                                        .appearance(false)
-                                        .h(relative(1.))
-                                        .line_height(px(22.)),
+                                    div()
+                                        .size_full()
+                                        .capture_action(cx.listener(
+                                            |this, _: &IndentInline, window, cx| {
+                                                if accept(&this.editor, window, cx) {
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            Editor::new(&self.editor)
+                                                .appearance(false)
+                                                .h(relative(1.))
+                                                .line_height(px(22.)),
+                                        ),
                                 ),
                         )
                         .child(
@@ -1171,7 +1182,7 @@ fn elapsed(state: &RunState) -> u128 {
 }
 
 fn underline(editor: &mut EditorState, start: usize, message: String) {
-    let text = editor.text().clone();
+    let text = editor.text();
     let start = start.min(text.len());
     let word: usize = text
         .to_string()
@@ -1183,8 +1194,12 @@ fn underline(editor: &mut EditorState, start: usize, message: String) {
         .sum();
     // A mark on a bracket or an operator still has to be seen
     let end = (start + word.max(1)).min(text.len());
-    let range = text.offset_to_position(start)..text.offset_to_position(end);
+    mark(editor, start..end, message);
+}
 
+pub fn mark(editor: &mut EditorState, range: Range<usize>, message: String) {
+    let text = editor.text().clone();
+    let range = text.offset_to_position(range.start)..text.offset_to_position(range.end);
     if let Some(diagnostics) = editor.diagnostics_mut() {
         diagnostics.reset(&text);
         diagnostics.push(Diagnostic::new(range, message).with_severity(DiagnosticSeverity::Error));

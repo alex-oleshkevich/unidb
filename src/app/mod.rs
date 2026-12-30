@@ -3,6 +3,7 @@ mod connection_form;
 mod controls;
 mod dialogs;
 mod finder;
+mod fragment;
 mod frame_stats;
 mod grid;
 mod project_menu;
