@@ -184,6 +184,12 @@ impl TableTab {
         }
     }
 
+    pub fn fail_first(&mut self, message: String, cx: &mut Context<Self>) {
+        if matches!(self.load, Load::Idle) {
+            self.fail(message, cx);
+        }
+    }
+
     // The first look at a table is what loads it
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.load_first(window, cx);
@@ -300,6 +306,19 @@ impl TableTab {
 
         // Its rows must not replace what this request shows, not even an error
         self._load = None;
+        if self.catalog.borrow().is_none() {
+            self.first = page;
+            self.load = Load::Idle;
+            let shell = self.shell.clone();
+            let connection_id = self.connection.connection_id.clone();
+            window.defer(cx, move |window, cx| {
+                shell
+                    .update(cx, |shell, cx| shell.load_tree(&connection_id, window, cx))
+                    .ok();
+            });
+            cx.notify();
+            return;
+        }
         if let Some((_, catalog)) = &*self.catalog.borrow()
             && let Some(table) = catalog
                 .tables

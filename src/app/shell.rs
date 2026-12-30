@@ -320,13 +320,19 @@ impl Shell {
                 }
                 this.build_tree(cx);
                 this.mark_table(cx);
-                // Its connection was edited, and its keys are known only now
                 let entry = &this.entries[index];
-                if let Some(OpenTab::Table(tab)) = this.tabs.get(this.active)
-                    && tab.read(cx).connection.connection_id == entry.connection.connection_id
-                    && matches!(entry.schema, Schema::Loaded { .. })
-                {
-                    tab.update(cx, |tab, cx| tab.load_first(window, cx));
+                for (place, tab) in this.tabs.iter().enumerate() {
+                    let OpenTab::Table(tab) = tab else {
+                        continue;
+                    };
+                    if tab.read(cx).connection.connection_id != entry.connection.connection_id {
+                        continue;
+                    }
+                    tab.update(cx, |tab, cx| match &entry.schema {
+                        Schema::Failed(error) => tab.fail_first(error.message.clone(), cx),
+                        _ if place == this.active => tab.load_first(window, cx),
+                        _ => {}
+                    });
                 }
                 cx.notify();
             })
@@ -456,6 +462,19 @@ impl Shell {
             .position(|entry| entry.connection.connection_id == connection_id);
         if let Some(index) = index {
             self.open_changed(index, window, cx);
+        }
+    }
+
+    // A table waits for the tree, because its key comes from there
+    pub fn load_tree(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.connection.connection_id == connection_id);
+        if let Some(index) = index
+            && !matches!(self.entries[index].schema, Schema::Loading)
+        {
+            self.refresh(index, window, cx);
         }
     }
 
