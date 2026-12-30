@@ -4,7 +4,7 @@ use futures_util::StreamExt as _;
 use secrecy::ExposeSecret as _;
 use tokio::time::timeout;
 use tokio_postgres::config::SslMode;
-use tokio_postgres::error::ErrorPosition;
+use tokio_postgres::error::{ErrorPosition, Severity};
 use tokio_postgres::{CancelToken, Client, Config, Error, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -191,6 +191,9 @@ fn db_error(error: &Error, sql: &str) -> DbError {
                 .map(|(offset, _)| offset),
             _ => None,
         },
-        connection_lost: false,
+        connection_lost: matches!(
+            server.parsed_severity(),
+            Some(Severity::Fatal | Severity::Panic)
+        ),
     }
 }

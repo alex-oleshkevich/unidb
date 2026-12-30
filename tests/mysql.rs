@@ -147,3 +147,20 @@ async fn names_a_refused_password() {
         assert!(error.is_login_refused(), "{error:?}");
     }
 }
+
+// A session the server has ended is known to be lost, so that the next read connects again.
+// GIVEN a session that the server ends after one idle second
+// WHEN a statement runs three seconds later
+// THEN the error says that the connection is lost
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn knows_an_ended_session() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    let seen = all(&session, "set session wait_timeout = 1").await;
+    assert!(seen.is_complete(), "{seen:?}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let seen = all(&session, "select 1").await;
+
+    assert!(seen.error().connection_lost, "{seen:?}");
+}

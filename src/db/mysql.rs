@@ -19,6 +19,9 @@ pub struct Canceller {
     thread_id: u32,
 }
 
+// The server shuts down, the session was killed (MariaDB, MySQL), it was idle for too long
+const ENDS_SESSION: [u16; 4] = [1053, 1927, 3169, 4031];
+
 impl Canceller {
     pub async fn cancel(self) {
         let request = async {
@@ -247,6 +250,7 @@ fn db_error(error: Error, sql: &str) -> DbError {
         position,
         code: Some(server.code.to_string()),
         message: server.message,
+        connection_lost: ENDS_SESSION.contains(&server.code),
         ..DbError::default()
     }
 }

@@ -261,3 +261,17 @@ async fn names_a_refused_password() {
         assert!(error.is_login_refused(), "{error:?}");
     }
 }
+
+// A session the server has ended is known to be lost, so that the next read connects again.
+// GIVEN an open session
+// WHEN the server terminates it during a statement
+// THEN the error says that the connection is lost
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn knows_an_ended_session() {
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+
+    let seen = all(&session, "select pg_terminate_backend(pg_backend_pid())").await;
+
+    assert!(seen.error().connection_lost, "{seen:?}");
+}
