@@ -103,14 +103,11 @@ impl Db {
 
 impl Canceller {
     async fn cancel(self) {
-        let request = async {
-            match self {
-                Self::Postgres(canceller) => canceller.cancel().await,
-                Self::MySql(canceller) => canceller.cancel().await,
-                Self::Sqlite(canceller) => canceller.cancel(),
-            }
-        };
-        let _ = tokio::time::timeout(CANCEL_TIMEOUT, request).await;
+        match self {
+            Self::Postgres(canceller) => canceller.cancel().await,
+            Self::MySql(canceller) => canceller.cancel().await,
+            Self::Sqlite(canceller) => canceller.cancel(),
+        }
     }
 }
 

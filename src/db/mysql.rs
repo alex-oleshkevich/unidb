@@ -2,9 +2,10 @@ use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable as _;
 use mysql_async::{Conn, Error, Opts, OptsBuilder, SslOpts, Value};
 use secrecy::ExposeSecret as _;
+use tokio::time::timeout;
 
 use super::run::{Cell, Column, Sink};
-use super::{Access, DbError, Password, Server, Tls, only_reads};
+use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads};
 
 const BINARY_CHARSET: u16 = 63;
 
@@ -20,12 +21,13 @@ pub struct Canceller {
 
 impl Canceller {
     pub async fn cancel(self) {
-        if let Ok(mut conn) = Conn::new(self.opts).await {
-            let _ = conn
-                .query_drop(format!("KILL QUERY {}", self.thread_id))
-                .await;
-            let _ = conn.disconnect().await;
-        }
+        let request = async {
+            let mut conn = Conn::new(self.opts).await?;
+            conn.query_drop(format!("KILL QUERY {}", self.thread_id))
+                .await?;
+            conn.disconnect().await
+        };
+        let _ = timeout(CANCEL_TIMEOUT, request).await;
     }
 }
 
