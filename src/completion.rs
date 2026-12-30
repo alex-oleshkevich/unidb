@@ -13,7 +13,7 @@ use crate::split::{Scan, Token};
 const MAX_ITEMS: usize = 200;
 
 // Words that can follow a table and are not its alias, and that need quotes as a name
-// What PostgreSQL 18 and MySQL 9 list as reserved, and what only SQLite and MariaDB reserve
+// What PostgreSQL 18 and MySQL 9 list as reserved, and what SQLite and MariaDB 11.8 refuse as a bare name
 static NEEDS_QUOTES: LazyLock<HashSet<&str>> =
     LazyLock::new(|| include_str!("reserved.txt").lines().collect());
 

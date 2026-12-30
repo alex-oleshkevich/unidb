@@ -62,6 +62,7 @@ default
 deferrable
 delayed
 delete
+delete_domain_id
 dense_rank
 desc
 describe
@@ -70,6 +71,7 @@ distinct
 distinctrow
 div
 do
+do_domain_ids
 double
 drop
 dual
@@ -113,6 +115,7 @@ hour_minute
 hour_second
 if
 ignore
+ignore_domain_ids
 ilike
 in
 index
@@ -162,6 +165,8 @@ longblob
 longtext
 loop
 low_priority
+master_demote_to_replica
+master_demote_to_slave
 match
 maxvalue
 mediumblob
@@ -197,14 +202,17 @@ outfile
 over
 overlaps
 page_checksum
+parse_vcol_expr
 partition
 percent_rank
 placing
+portion
 precision
 primary
 procedure
 purge
 qualify
+raise
 range
 rank
 read
@@ -212,6 +220,7 @@ read_write
 reads
 real
 recursive
+ref_system_id
 references
 regexp
 release
@@ -247,6 +256,8 @@ some
 spatial
 specific
 sql
+sql_after_gtids
+sql_before_gtids
 sql_big_result
 sql_calc_found_rows
 sql_small_result
@@ -255,6 +266,9 @@ sqlstate
 sqlwarning
 ssl
 starting
+stats_auto_recalc
+stats_persistent
+stats_sample_pages
 stored
 straight_join
 symmetric

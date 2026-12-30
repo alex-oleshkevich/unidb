@@ -163,6 +163,7 @@ fn quotes_names() {
     assert_eq!(quoted("Orders", Engine::MySql), "Orders");
     assert_eq!(quoted("order", Engine::MySql), "`order`");
     assert_eq!(quoted("user", Engine::Postgres), "\"user\"");
+    assert_eq!(quoted("portion", Engine::MySql), "`portion`");
     assert_eq!(quoted("a\"b", Engine::Sqlite), "\"a\"\"b\"");
     assert_eq!(quoted("a`; drop", Engine::MySql), "`a``; drop`");
 }
