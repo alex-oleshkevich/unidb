@@ -69,7 +69,8 @@ fn counts_bytes_not_screen_width() {
     let marks = "\u{301}".repeat(300);
     let columns = vec![column(&marks, "text"); 20];
     let order: Vec<usize> = (0..20).collect();
-    let rows = vec![Arc::new(vec![Cell::Text(marks.clone()); 20]); 100];
+    let row = Arc::new(vec![Cell::Text(marks.clone()); 20]);
+    let rows = vec![row; 100];
 
     let text = table(&columns, &order, &rows, 100, 100_000);
 
