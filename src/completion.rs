@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::LazyLock;
 
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -12,6 +13,10 @@ use crate::split::{Scan, Token};
 const MAX_ITEMS: usize = 200;
 
 // Words that can follow a table and are not its alias, and that need quotes as a name
+// What PostgreSQL 18 and MySQL 9 list as reserved, and what only SQLite and MariaDB reserve
+static NEEDS_QUOTES: LazyLock<HashSet<&str>> =
+    LazyLock::new(|| include_str!("reserved.txt").lines().collect());
+
 const RESERVED: [&str; 46] = [
     "and",
     "as",
@@ -252,7 +257,7 @@ pub fn quoted(name: &str, engine: Engine) -> String {
             .all(|next| next.is_ascii_alphanumeric() || next == '_'),
     } && !name.starts_with(|first: char| first.is_ascii_digit())
         && !name.is_empty()
-        && !is_reserved(name);
+        && !NEEDS_QUOTES.contains(name.to_ascii_lowercase().as_str());
     if is_plain {
         return name.to_string();
     }
