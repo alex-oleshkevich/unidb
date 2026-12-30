@@ -89,7 +89,10 @@ impl<'a> Place<'a> {
             Field::Order => match word.as_str() {
                 "asc" | "desc" if engine != Engine::MySql => &["nulls first", "nulls last"],
                 "nulls" if engine != Engine::MySql => &["first", "last"],
-                "asc" | "desc" | "nulls" | "first" | "last" => &[],
+                "asc" | "desc" | "nulls" => &[],
+                "first" | "last" if before.is_some_and(|index| is_word(query, index, "nulls")) => {
+                    &[]
+                }
                 _ if self.expects_value(last, &word) => {
                     return (self.values(field, catalog), false);
                 }

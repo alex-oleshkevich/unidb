@@ -151,6 +151,8 @@ fn offers_directions_in_order_by() {
     );
     assert!(order("total desc |", Engine::MySql).is_empty());
     assert!(order("total desc nulls |", Engine::MySql).is_empty());
+    assert!(order("total desc nulls last |", Engine::Postgres).is_empty());
+    assert_eq!(order("last |", Engine::Postgres)[0], "asc");
     assert_eq!(order("total desc, |", Engine::MySql)[0], "id");
 }
 

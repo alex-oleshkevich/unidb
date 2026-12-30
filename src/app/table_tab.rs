@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Editor, EditorState, IndentInline, InputEvent, OutdentInline};
+use gpui_kit::component::input::{
+    Editor, EditorState, Enter, IndentInline, InputEvent, OutdentInline,
+};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::table::{DataTable, TableDelegate as _, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
@@ -102,15 +104,11 @@ impl TableTab {
         cx.subscribe_in(&grid, window, Self::on_grid_event).detach();
         let [filter, order] = [Field::Filter, Field::Order].map(|field| {
             let field = cx.new(|cx| line_editor(field, window, cx));
-            cx.subscribe_in(
-                &field,
-                window,
-                |this, field, event, window, cx| match event {
-                    InputEvent::PressEnter { .. } => this.apply(window, cx),
-                    InputEvent::Change => this.edited(field, window, cx),
-                    _ => {}
-                },
-            )
+            cx.subscribe_in(&field, window, |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.apply(window, cx),
+                InputEvent::Change => this.edited(cx),
+                _ => {}
+            })
             .detach();
             field
         });
@@ -239,24 +237,7 @@ impl TableTab {
         }
     }
 
-    fn edited(&mut self, field: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
-        // Pasted text can hold line breaks, and the field shows one line
-        let text = field.read(cx).value();
-        if text.contains(['\n', '\r']) {
-            let line = one_line(&text, self.connection.target.engine());
-            if line != *text {
-                field.update(cx, |field, cx| {
-                    let is_shorter = line.len() < text.len();
-                    let caret = if is_shorter {
-                        line.len()
-                    } else {
-                        field.cursor()
-                    };
-                    field.replace_all(line, window, cx);
-                    field.set_selected_range(caret..caret, cx);
-                });
-            }
-        }
+    fn edited(&mut self, cx: &mut Context<Self>) {
         self.clear_marks(cx);
         // Its place in the text is gone
         if let Load::Failed { fix, .. } = &mut self.load {
@@ -799,12 +780,19 @@ impl TableTab {
     ) -> impl IntoElement + use<> {
         let mono = cx.theme().mono_font_family.clone();
         let size = cx.theme().mono_font_size;
+        let engine = self.connection.target.engine();
         let field = |label: &'static str, state: &Entity<EditorState>| {
             let has_focus = state.focus_handle(cx).is_focused(window);
             h_flex()
                 .h(px(30.))
                 .min_w_0()
                 // An editor would indent with Tab
+                // The editor would start a second line, which the field cannot show
+                .capture_action(|enter: &Enter, _, cx| {
+                    if enter.shift {
+                        cx.stop_propagation();
+                    }
+                })
                 .capture_action({
                     let state = state.clone();
                     move |_: &IndentInline, window, cx| {
@@ -845,6 +833,18 @@ impl TableTab {
                             .line_height(px(28.))
                             .xsmall()
                             .text_size(size)
+                            .on_paste({
+                                let state = state.clone();
+                                move |item, window, cx| {
+                                    let Some(text) = item.text() else {
+                                        return false;
+                                    };
+                                    let line = one_line(&text, engine);
+                                    state.update(cx, |state, cx| state.replace(line, window, cx));
+
+                                    true
+                                }
+                            })
                             .aria_label(label),
                     ),
                 )
