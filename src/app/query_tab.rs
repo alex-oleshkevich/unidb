@@ -100,6 +100,7 @@ pub struct QueryTab {
     allow_focus: FocusHandle,
     _run: Option<Task<()>>,
     _output: Option<Task<()>>,
+    _fix: Option<Task<()>>,
     _clock: Option<Task<()>>,
     _autosave: Option<Task<()>>,
 }
@@ -189,6 +190,7 @@ impl QueryTab {
             allow_focus: cx.focus_handle(),
             _run: None,
             _output: None,
+            _fix: None,
             _clock: None,
             _autosave: None,
         }
@@ -209,6 +211,7 @@ impl QueryTab {
                 diagnostics.clear();
             }
         });
+        self._fix = None;
         for pane in &mut self.results {
             if matches!(pane.offer, Some(Offer::Rename(_))) {
                 pane.offer = None;
@@ -358,6 +361,7 @@ impl QueryTab {
         self.session = None;
         // Dropping the task stops its query, and a connection still opening is never stored
         self._run = None;
+        self._fix = None;
         self.results.retain_mut(|pane| {
             pane.control = None;
             pane.offer = None;
@@ -649,7 +653,7 @@ impl QueryTab {
             .collect();
         self.shown = 0;
         self.menu = None;
-        self.refresh_output(window, cx);
+        self._fix = None;
         self.notice = is_cut.then(|| format!("Only the first {count} statements run").into());
         self.editor.update(cx, |editor, cx| {
             if let Some(diagnostics) = editor.diagnostics_mut() {
@@ -657,7 +661,7 @@ impl QueryTab {
             }
             cx.notify();
         });
-        self.begin(0);
+        self.begin(0, window, cx);
         self._clock = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(CLOCK).await;
@@ -703,13 +707,13 @@ impl QueryTab {
                 } else {
                     session.run(sql, PAGE)
                 };
-                let started = this.update(cx, |this, cx| {
+                let started = this.update_in(cx, |this, window, cx| {
                     let was_stopped = matches!(
                         this.results[index].state,
                         RunState::Running { stopping: true, .. }
                     );
                     if !was_stopped {
-                        this.begin(index);
+                        this.begin(index, window, cx);
                     }
                     this.results[index].control = Some(run.control());
                     if was_stopped {
@@ -752,12 +756,14 @@ impl QueryTab {
         cx.notify();
     }
 
-    fn begin(&mut self, index: usize) {
+    fn begin(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = index;
         self.results[index].state = RunState::Running {
             since: Instant::now(),
             stopping: false,
         };
+        // The text of the result shown before must not stay under this one
+        self.refresh_output(window, cx);
     }
 
     fn receive(&mut self, index: usize, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -796,7 +802,7 @@ impl QueryTab {
         // Only the last statement of a run is held open at the limit
         let is_last = index + 1 == self.results.len();
         let offer = match &end {
-            End::Failed(error) => self.offer(index, error, cx),
+            End::Failed(error) => self.open_on_offer(error, cx),
             _ => None,
         };
         let pane = &mut self.results[index];
@@ -831,60 +837,76 @@ impl QueryTab {
             },
             end => RunState::Finished { end, millis },
         };
+        self.find_rename(cx);
         self.refresh_output(window, cx);
         cx.notify();
     }
 
-    fn offer(&self, index: usize, error: &DbError, cx: &App) -> Option<Offer> {
-        if self.access == Access::ReadOnly && refuses_writes(error) {
-            let (connection_id, name) = self
-                .shell
-                .read_with(cx, |shell, _| shell.writable_like(&self.connection))
-                .ok()??;
-            return Some(Offer::OpenOn {
-                connection_id,
-                name,
-            });
+    fn open_on_offer(&self, error: &DbError, cx: &App) -> Option<Offer> {
+        if self.access != Access::ReadOnly || !refuses_writes(error) {
+            return None;
         }
+        let (connection_id, name) = self
+            .shell
+            .read_with(cx, |shell, _| shell.writable_like(&self.connection))
+            .ok()??;
 
-        self.rename_offer(index, error, cx)
+        Some(Offer::OpenOn {
+            connection_id,
+            name,
+        })
     }
 
-    fn rename_offer(&self, index: usize, error: &DbError, cx: &App) -> Option<Offer> {
-        let statement = &self.results[index].statement;
-        let engine = self.connection.target.engine();
-        // The text can have changed since the statement was sent
-        let text = self.editor.read(cx).value();
-        let is_there = statements(&text, engine)
-            .into_iter()
-            .any(|range| range.start == statement.start && text[range] == statement.sql);
-        let catalog = self.catalog.borrow();
-        let (_, catalog) = catalog.as_ref()?;
-        let schema = self.schema.borrow();
-        let schema = schema.as_ref().unwrap_or(&catalog.current_schema);
-
-        table_fix(&statement.sql, error, engine, catalog, schema)
-            .filter(|_| is_there)
-            .map(Offer::Rename)
-    }
-
-    // A statement can fail before the names to compare it with were read
-    pub fn catalog_loaded(&mut self, cx: &mut Context<Self>) {
-        for index in 0..self.results.len() {
-            let pane = &self.results[index];
+    // The closest name is found off the main thread: it reads the whole catalog
+    fn find_rename(&mut self, cx: &mut Context<Self>) {
+        let failed = self.results.iter().enumerate().find_map(|(index, pane)| {
             let RunState::Finished {
                 end: End::Failed(error),
                 ..
             } = &pane.state
             else {
-                continue;
+                return None;
             };
-            if pane.offer.is_none() {
-                let offer = self.rename_offer(index, error, cx);
-                self.results[index].offer = offer;
-            }
-        }
-        cx.notify();
+            pane.offer
+                .is_none()
+                .then(|| (index, pane.statement.clone(), error.clone()))
+        });
+        let Some((index, statement, error)) = failed else {
+            return;
+        };
+        let Some((engine, catalog)) = self.catalog.borrow().clone() else {
+            return;
+        };
+        let schema = self.schema.borrow().clone();
+        let text = self.editor.read(cx).value();
+
+        let work = cx.background_spawn(async move {
+            let schema = schema.as_ref().unwrap_or(&catalog.current_schema);
+            let fix = table_fix(&statement.sql, &error, engine, &catalog, schema)?;
+            // The text can have changed since the statement was sent
+            statements(&text, engine)
+                .into_iter()
+                .any(|range| range.start == statement.start && text[range] == statement.sql)
+                .then_some(fix)
+        });
+        // A new run, another connection or an edit drops the task, and its answer with it
+        self._fix = Some(cx.spawn(async move |this, cx| {
+            let Some(fix) = work.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if let Some(pane) = this.results.get_mut(index) {
+                    pane.offer = Some(Offer::Rename(fix));
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    // A statement can fail before the names to compare it with were read
+    pub fn catalog_loaded(&mut self, cx: &mut Context<Self>) {
+        self.find_rename(cx);
     }
 
     fn rename_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -1,4 +1,5 @@
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
@@ -73,7 +74,7 @@ pub struct ValuePanel {
     grid: Option<(Entity<TableState<Grid>>, Subscription)>,
     place: Option<Place>,
     // The relations come from it, and a refresh replaces it
-    catalog: Option<Rc<Catalog>>,
+    catalog: Option<Arc<Catalog>>,
     view: View,
     content: Content,
     is_raw: bool,
@@ -147,7 +148,7 @@ impl ValuePanel {
             _ => None,
         };
         let is_same_catalog = match (&self.catalog, &catalog) {
-            (Some(old), Some(new)) => Rc::ptr_eq(old, new),
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
             (old, new) => old.is_none() && new.is_none(),
         };
         self.catalog = catalog;

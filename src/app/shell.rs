@@ -63,7 +63,7 @@ type ActOnConnection = fn(&mut Shell, usize, &mut Window, &mut Context<Shell>);
 pub enum Schema {
     Closed,
     Loading,
-    Loaded { catalog: Rc<Catalog> },
+    Loaded { catalog: Arc<Catalog> },
     // The project file points somewhere the user has not agreed to
     Changed,
     Failed(DbError),
@@ -297,7 +297,7 @@ impl Shell {
                 if matches!(&loaded, Err(error) if error.connection_lost) {
                     reader.forget(&session).await;
                 }
-                loaded.map(Rc::new)
+                loaded.map(Arc::new)
             };
             let mut loaded = load().await;
             // The session was open before, and the server may have closed it since

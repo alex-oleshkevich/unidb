@@ -58,3 +58,27 @@ fn cuts_a_long_text_and_says_so() {
     assert!(written > 0);
     assert_eq!(footer, format!("(first {written} of 500 rows)"));
 }
+
+// The room is counted in bytes, whatever width the letters have on screen.
+// GIVEN 20 columns and 100 rows of 300 combining marks each, which take no width
+// WHEN they are written with room for 100,000 bytes
+// THEN the text keeps to the room, the footer aside
+// AND names too long for the room leave only the footer
+#[test]
+fn counts_bytes_not_screen_width() {
+    let marks = "\u{301}".repeat(300);
+    let columns = vec![column(&marks, "text"); 20];
+    let order: Vec<usize> = (0..20).collect();
+    let rows = vec![Arc::new(vec![Cell::Text(marks.clone()); 20]); 100];
+
+    let text = table(&columns, &order, &rows, 100, 100_000);
+
+    let footer = text.lines().last().unwrap();
+    assert!(footer.starts_with("(first "), "{footer}");
+    assert!(text.len() <= 100_000 + footer.len(), "{}", text.len());
+    assert!(text.lines().count() > 3);
+    assert_eq!(
+        table(&columns, &order, &rows, 100, 1_000),
+        "(first 0 of 100 rows)"
+    );
+}

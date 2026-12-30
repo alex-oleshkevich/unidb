@@ -89,10 +89,11 @@ pub(super) struct Messages {
 }
 
 impl Messages {
-    pub fn push(&mut self, line: &str) {
+    // The server sets the length of each part, so only what is kept gets copied
+    pub fn push(&mut self, parts: &[&str]) {
         if self.lines.len() < MAX_MESSAGES {
-            self.lines
-                .push(line.chars().take(MAX_MESSAGE_CHARS).collect());
+            let line = parts.iter().flat_map(|part| part.chars());
+            self.lines.push(line.take(MAX_MESSAGE_CHARS).collect());
         } else {
             self.left_out += 1;
         }

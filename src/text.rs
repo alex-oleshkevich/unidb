@@ -59,6 +59,11 @@ pub fn table(
         .map(|column| is_number(&columns[*column].type_name))
         .collect();
     let mut widths: Vec<usize> = names.iter().map(|name| name.width()).collect();
+    // A mark of no width still takes bytes, so those beyond the width are counted apart
+    let spare = |text: &String| text.len().saturating_sub(text.width());
+    let mut spare_bytes: usize = names.iter().map(spare).sum();
+    let line_bytes = |widths: &[usize]| widths.iter().sum::<usize>() + 3 * widths.len();
+    let is_headed = 2 * line_bytes(&widths) + spare_bytes <= max_bytes;
     let mut cells = Vec::new();
     for row in rows {
         let next: Vec<String> = order.iter().map(|column| shown(&row[*column])).collect();
@@ -68,10 +73,11 @@ pub fn table(
             .map(|(width, text)| (*width).max(text.width()))
             .collect();
         // Padding makes every line as long as the longest
-        let line_bytes = wider.iter().sum::<usize>() + 3 * wider.len();
-        if (cells.len() + 3) * line_bytes > max_bytes {
+        let with_next = spare_bytes + next.iter().map(spare).sum::<usize>();
+        if (cells.len() + 3) * line_bytes(&wider) + with_next > max_bytes {
             break;
         }
+        spare_bytes = with_next;
         widths = wider;
         cells.push(next);
     }
@@ -94,9 +100,12 @@ pub fn table(
     };
     let rule: Vec<String> = widths.iter().map(|width| "-".repeat(width + 2)).collect();
 
-    let mut text = write(&names, &[]);
-    text.push_str(&rule.join("+"));
-    text.push('\n');
+    let mut text = String::new();
+    if is_headed {
+        text.push_str(&write(&names, &[]));
+        text.push_str(&rule.join("+"));
+        text.push('\n');
+    }
     for row in &cells {
         text.push_str(&write(row, &numbers));
     }

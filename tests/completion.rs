@@ -1,3 +1,5 @@
+use std::io::Write as _;
+use std::time::Instant;
 use unidb::catalog::{Catalog, ForeignKey, ObjectKind, Table, TableColumn};
 use unidb::completion::{complete, quoted, table_fix};
 use unidb::db::{DbError, Engine};
@@ -262,4 +264,35 @@ fn offers_the_closest_table_for_an_unknown_one() {
         ..DbError::default()
     };
     assert_eq!(fixed(Engine::Postgres, "select * from ordres", other), None);
+}
+
+// The closest name is found in a very large catalog; how long it takes is printed.
+// GIVEN 200,000 tables, one of them shipments
+// WHEN "select * from shipment" fails
+// THEN the fix puts "shipments" there
+#[test]
+fn finds_the_closest_among_200_000_tables() {
+    let mut catalog = shop();
+    catalog.tables = (0..199_999)
+        .map(|number| table("public", &format!("archive_{number}"), &[]))
+        .chain([table("public", "shipments", &[])])
+        .collect();
+    let sql = "select * from shipment";
+
+    let started = Instant::now();
+    let fix = table_fix(
+        sql,
+        &unknown(sql, "shipment"),
+        Engine::Postgres,
+        &catalog,
+        "public",
+    );
+    // Written past the capture of the test runner, to be read in its log
+    let _ = writeln!(
+        std::io::stderr(),
+        "table_fix over 200,000 tables took {:?}",
+        started.elapsed()
+    );
+
+    assert_eq!(fix.unwrap().insert, "shipments");
 }

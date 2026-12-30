@@ -74,14 +74,14 @@ impl Postgres {
             let mut messages = stream::poll_fn(move |cx| connection.poll_message(cx));
             while let Some(Ok(message)) = messages.next().await {
                 if let AsyncMessage::Notice(notice) = message {
-                    let mut line = format!("{}: {}", notice.severity(), notice.message());
+                    let mut parts = vec![notice.severity(), ": ", notice.message()];
                     if let Some(detail) = notice.detail() {
-                        line.push_str(&format!("\nDETAIL: {detail}"));
+                        parts.extend(["\nDETAIL: ", detail]);
                     }
                     if let Some(hint) = notice.hint() {
-                        line.push_str(&format!("\nHINT: {hint}"));
+                        parts.extend(["\nHINT: ", hint]);
                     }
-                    lock(&heard).push(&line);
+                    lock(&heard).push(&parts);
                 }
             }
         });

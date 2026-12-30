@@ -2,8 +2,10 @@ use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable as _;
 use mysql_async::{Conn, Error, Opts, OptsBuilder, SslOpts, Value};
 use secrecy::ExposeSecret as _;
+use std::borrow::Cow;
 use tokio::time::timeout;
 
+use super::MAX_MESSAGE_CHARS;
 use super::run::{Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
 use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads};
 
@@ -162,26 +164,40 @@ impl MySql {
     // Read on the same session once the rows are through; the statement itself is not sent again
     async fn warnings(&mut self) -> Vec<String> {
         let total = usize::from(self.conn.get_warnings());
-        let shown = self
-            .conn
-            .query::<(String, u32, Vec<u8>), _>(format!("SHOW WARNINGS LIMIT {MAX_MESSAGES}"))
-            .await;
         let mut messages = Messages::default();
-        let shown = match shown {
-            Ok(shown) => shown,
-            Err(error) => {
-                messages.push(&format!("The warnings could not be read: {error}"));
-                return messages.take();
-            }
-        };
-
-        messages.leave_out(total.saturating_sub(shown.len()));
-        for (level, code, message) in shown {
-            let message = String::from_utf8_lossy(&message);
-            messages.push(&format!("{level} {code}: {message}"));
+        if let Err(error) = self.read_warnings(total, &mut messages).await {
+            messages.push(&["The warnings could not be read: ", &error.to_string()]);
         }
 
         messages.take()
+    }
+
+    // One row at a time, so that no more than one long message is held besides the kept ones
+    async fn read_warnings(
+        &mut self,
+        total: usize,
+        messages: &mut Messages,
+    ) -> Result<(), mysql_async::Error> {
+        let mut result = self
+            .conn
+            .query_iter(format!("SHOW WARNINGS LIMIT {MAX_MESSAGES}"))
+            .await?;
+        let mut read = 0;
+        while let Some(row) = result.next().await? {
+            // The text protocol sends every value as bytes; a character has at most four
+            let part = |place| match row.as_ref(place) {
+                Some(Value::Bytes(bytes)) => {
+                    let end = bytes.len().min(4 * MAX_MESSAGE_CHARS);
+                    String::from_utf8_lossy(&bytes[..end])
+                }
+                _ => Cow::Borrowed(""),
+            };
+            messages.push(&[&part(0), " ", &part(1), ": ", &part(2)]);
+            read += 1;
+        }
+        messages.leave_out(total.saturating_sub(read));
+
+        Ok(())
     }
 
     async fn guard(&mut self, sql: &str) -> Result<(), DbError> {
