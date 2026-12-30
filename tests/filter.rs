@@ -4,7 +4,7 @@ use common::{all, open, server};
 use unidb::browse::{Field, Page, PageSql};
 use unidb::catalog::{Catalog, ObjectKind, Table, TableColumn};
 use unidb::db::{Access, DbError, Engine, Session, Target};
-use unidb::filter::{Mistake, complete_field, mistake, one_line};
+use unidb::filter::{Mistake, complete_field, mistake, pasted};
 
 const STATUS: [&str; 3] = ["new", "paid", "it's late"];
 
@@ -267,7 +267,7 @@ fn guesses_no_place_beside_a_subquery() {
 // AND the string keeps its line break
 #[test]
 fn puts_a_condition_on_one_line() {
-    let line = |text| one_line(text, Engine::Postgres);
+    let line = |text| pasted("", 0..0, text, Engine::Postgres).0;
 
     assert_eq!(line("id > 0\r\nand total > 1"), "id > 0  and total > 1");
     assert_eq!(
@@ -278,6 +278,30 @@ fn puts_a_condition_on_one_line() {
     assert_eq!(
         line("note = 'a\n-- b'\nand id > 0"),
         "note = 'a\n-- b' and id > 0"
+    );
+}
+
+// The text around the caret says whether a line of the paste is a comment.
+// GIVEN a caret inside a string, behind a comment, and a selected name
+// WHEN several lines are pasted there
+// THEN the string takes them as they are
+// AND the comment does not hide them
+// AND the caret stands behind the paste
+#[test]
+fn pastes_into_the_text_around_it() {
+    let paste = |text: &str, selected, paste| pasted(text, selected, paste, Engine::Postgres);
+
+    assert_eq!(
+        paste("note = ''", 8..8, "a\n-- b\nc"),
+        ("note = 'a\n-- b\nc'".to_string(), 16)
+    );
+    assert_eq!(
+        paste("id > 0 -- all", 13..13, "\nand total > 1").0,
+        "id > 0  and total > 1"
+    );
+    assert_eq!(
+        paste("sum > 1", 0..3, "total"),
+        ("total > 1".to_string(), 5)
     );
 }
 

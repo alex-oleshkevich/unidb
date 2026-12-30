@@ -342,8 +342,17 @@ fn name_at(text: &str, offset: usize, engine: Engine) -> Range<usize> {
     found
 }
 
+// The whole text and the caret behind the paste: only the text around it tells code from a string
+pub fn pasted(text: &str, selected: Range<usize>, paste: &str, engine: Engine) -> (String, usize) {
+    let after = &text[selected.end..];
+    let line = one_line(&[&text[..selected.start], paste, after].concat(), engine);
+    let caret = line.strip_suffix(after).unwrap_or(&line).len();
+
+    (line, caret)
+}
+
 // Strings keep their line breaks: they are part of the value
-pub fn one_line(text: &str, engine: Engine) -> String {
+fn one_line(text: &str, engine: Engine) -> String {
     let mut scan = Scan::new(text, engine);
     let mut tokens = Vec::new();
     while scan.next().is_some() {

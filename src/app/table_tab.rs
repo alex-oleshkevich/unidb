@@ -34,7 +34,7 @@ use crate::browse::{Field, PAGE_ROWS, Page, PageSql, next_order, sorted};
 use crate::catalog::{Catalog, Table};
 use crate::completion::matched;
 use crate::db::{Access, Column, DbError, End, Event, Password, Row};
-use crate::filter::{Mistake, mistake, one_line};
+use crate::filter::{Mistake, mistake, pasted};
 use crate::project::Connection;
 
 const MESSAGE_CHARS: usize = 2_000;
@@ -836,11 +836,22 @@ impl TableTab {
                             .on_paste({
                                 let state = state.clone();
                                 move |item, window, cx| {
-                                    let Some(text) = item.text() else {
+                                    let text = item.text().unwrap_or_default();
+                                    // The editor pastes at every caret by itself
+                                    let is_plain = !text.contains(['\n', '\r']);
+                                    if is_plain || state.read(cx).selections().len() > 1 {
                                         return false;
-                                    };
-                                    let line = one_line(&text, engine);
-                                    state.update(cx, |state, cx| state.replace(line, window, cx));
+                                    }
+                                    state.update(cx, |state, cx| {
+                                        let (line, caret) = pasted(
+                                            &state.value(),
+                                            state.selected_range(),
+                                            &text,
+                                            engine,
+                                        );
+                                        state.replace_all(line, window, cx);
+                                        state.set_selected_range(caret..caret, cx);
+                                    });
 
                                     true
                                 }
