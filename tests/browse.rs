@@ -154,7 +154,7 @@ fn a_header_steps_through_the_orders() {
 
 // Every row stands on exactly one page, whatever the order leaves undecided.
 // GIVEN 1,200 rows with three grades, in a table with odd names, with and without a key
-// WHEN all pages are read in the order of the grade
+// WHEN all pages are read, in the order of the grade and without an order
 // THEN each row is seen once
 async fn pages_hold_every_row_once(target: Target, password: Option<Password>) {
     let engine = target.engine();
@@ -179,7 +179,13 @@ async fn pages_hold_every_row_once(target: Target, password: Option<Password>) {
         .unwrap();
     let catalog = Catalog::load(&reader, engine).await.unwrap();
 
-    for name in ["With Key", "No Key"] {
+    let by_grade = format!("{grade} desc");
+    for (name, order) in [
+        ("With Key", by_grade.as_str()),
+        ("With Key", ""),
+        ("No Key", &by_grade),
+        ("No Key", ""),
+    ] {
         let table = catalog
             .tables
             .iter()
@@ -189,10 +195,12 @@ async fn pages_hold_every_row_once(target: Target, password: Option<Password>) {
         for number in 0..3 {
             let page = Page {
                 filter: format!("{id} >= 0 -- all"),
-                order: format!("{grade} desc"),
+                order: order.into(),
                 number,
             };
-            let seen = all(&reader, &sql(table, engine, &page)).await;
+            let sql = sql(table, engine, &page);
+            assert!(sql.contains("order by"), "{sql}");
+            let seen = all(&reader, &sql).await;
             assert!(seen.is_complete(), "{:?}", seen.end);
             let rows = seen.texts();
             assert_eq!(rows.len(), [501, 501, 200][number]);

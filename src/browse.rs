@@ -97,11 +97,9 @@ impl PageSql {
 // Without a full order a row could stand on two pages or on none
 fn ties(table: &Table, engine: Engine, order: &str) -> String {
     let key = table.key();
-    let is_ordered = !order.trim().is_empty();
     let names: Vec<String> = if !key.is_empty() {
         key.into_iter().map(|name| quoted(name, engine)).collect()
-    } else if !is_ordered || table.kind == ObjectKind::View {
-        // Sorting would read the whole table to show its first page
+    } else if table.kind == ObjectKind::View {
         Vec::new()
     } else {
         match engine {
