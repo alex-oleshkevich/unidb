@@ -19,8 +19,10 @@ pub struct Canceller {
     thread_id: u32,
 }
 
-// The server shuts down, the session was killed (MariaDB, MySQL), it was idle for too long
-const ENDS_SESSION: [u16; 4] = [1053, 1927, 3169, 4031];
+// The server shuts down, the session was killed (MariaDB, MySQL)
+const ENDS_SESSION: [u16; 3] = [1053, 1927, 3169];
+// MariaDB gives the same number to a missing trigger
+const MYSQL_IDLE_TOO_LONG: &str = "4031";
 
 impl Canceller {
     pub async fn cancel(self) {
@@ -77,6 +79,17 @@ impl MySql {
     }
 
     pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
+        let is_mariadb = self.conn.server_version().0 >= 10;
+        let mut result = self.statement(sql, sink).await;
+        if let Err(error) = &mut result {
+            error.connection_lost |=
+                !is_mariadb && error.code.as_deref() == Some(MYSQL_IDLE_TOO_LONG);
+        }
+
+        result
+    }
+
+    async fn statement(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
         if self.access == Access::ReadOnly {
             self.guard(sql).await?;
         }
