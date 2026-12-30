@@ -69,6 +69,7 @@ fn orders_a_page_by_the_key() {
 // GIVEN filters that close the bracket, add a statement, or leave a quote or a comment open
 // WHEN the page is built
 // THEN each is refused, in WHERE and in ORDER BY
+// AND so is a comment whose text MySQL or MariaDB runs
 // AND brackets, quotes and semicolons that are part of a condition pass
 #[test]
 fn refuses_text_that_leaves_the_field() {
@@ -94,6 +95,14 @@ fn refuses_text_that_leaves_the_field() {
                 "{text}"
             );
         }
+    }
+
+    for text in ["1 /*! ) or (1 */", "1 /*M!100100 ) or (1 */"] {
+        assert_eq!(
+            PageSql::new(&table, Engine::MySql, &page(text, "")),
+            Err(Unbalanced(Field::Filter)),
+            "{text}"
+        );
     }
 
     for text in ["note = ');'", "(a or b) and c", "a -- ) ;", "a /* ( */"] {
@@ -220,6 +229,68 @@ async fn pages_hold_every_row_once_on_postgres() {
     let (target, password) = Target::parse(&server("UNIDB_TEST_POSTGRES")).unwrap();
 
     pages_hold_every_row_once(target, password).await;
+}
+
+// A key can have the name of a function, or carry a column that has no order.
+// GIVEN a table whose key "user" includes a json column, and a table without a key in two partitions
+// WHEN all pages of both are read
+// THEN each row is seen once
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn pages_hold_every_row_once_with_odd_keys() {
+    let (target, password) = Target::parse(&server("UNIDB_TEST_POSTGRES")).unwrap();
+    let writer = Session::open(target.clone(), password.clone(), Access::Write)
+        .await
+        .unwrap();
+    for sql in [
+        "drop schema if exists odd_keys cascade",
+        "create schema odd_keys",
+        "create table odd_keys.included (\"user\" int, note json, primary key (\"user\") include (note))",
+        "insert into odd_keys.included select n, '{}' from generate_series(1199, 0, -1) n",
+        "create table odd_keys.parts (id int, grade int) partition by hash (id)",
+        "create table odd_keys.part_0 partition of odd_keys.parts for values with (modulus 2, remainder 0)",
+        "create table odd_keys.part_1 partition of odd_keys.parts for values with (modulus 2, remainder 1)",
+        "insert into odd_keys.parts select n, 1 from generate_series(0, 1199) n",
+    ] {
+        let seen = all(&writer, sql).await;
+        assert!(seen.is_complete(), "{sql}: {:?}", seen.end);
+    }
+    let reader = Session::open(target, password, Access::ReadOnly)
+        .await
+        .unwrap();
+    let catalog = Catalog::load(&reader, Engine::Postgres).await.unwrap();
+
+    for (name, order, ties) in [
+        ("included", "", "order by \"user\"\n"),
+        ("parts", "grade", "order by grade\n, tableoid, ctid\n"),
+    ] {
+        let table = catalog
+            .tables
+            .iter()
+            .find(|table| table.schema == "odd_keys" && table.name == name)
+            .unwrap();
+        let mut found = Vec::new();
+        for number in 0..3 {
+            let page = Page {
+                number,
+                ..page("", order)
+            };
+            let sql = sql(table, Engine::Postgres, &page);
+            assert!(sql.contains(ties), "{sql}");
+            let seen = all(&reader, &sql).await;
+            assert!(seen.is_complete(), "{:?}", seen.end);
+            let rows = seen.texts();
+            found.extend(
+                rows.iter()
+                    .take(500)
+                    .map(|row| row[0].parse::<usize>().unwrap()),
+            );
+        }
+        found.sort_unstable();
+        assert_eq!(found, (0..ROWS).collect::<Vec<_>>(), "{name}");
+    }
+
+    all(&writer, "drop schema odd_keys cascade").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

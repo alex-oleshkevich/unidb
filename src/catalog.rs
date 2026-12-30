@@ -231,9 +231,9 @@ const POSTGRES: Queries = Queries {
        case when c.relkind in ('v', 'f') or c.reltuples < 0 then null else c.reltuples::bigint end,
        a.attname, format_type(a.atttypid, a.atttypmod),
        case when a.attnotnull then 0 else 1 end,
-       (select k.place from pg_catalog.pg_index i
-        cross join lateral unnest(i.indkey::int2[]) with ordinality as k(attnum, place)
-        where i.indrelid = c.oid and i.indisprimary and k.attnum = a.attnum)
+       (select k.place from pg_catalog.pg_constraint p
+        cross join lateral unnest(p.conkey) with ordinality as k(attnum, place)
+        where p.conrelid = c.oid and p.contype = 'p' and k.attnum = a.attnum)
 from pg_catalog.pg_class c
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
 left join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped

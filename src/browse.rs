@@ -21,7 +21,9 @@ pub enum Field {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("A bracket, a quote or a comment is not closed, or a ; ends the text too early")]
+#[error(
+    "A bracket, a quote or a comment is not closed, a ; ends the text too early, or a /*! comment holds code"
+)]
 pub struct Unbalanced(pub Field);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -103,7 +105,8 @@ fn ties(table: &Table, engine: Engine, order: &str) -> String {
         Vec::new()
     } else {
         match engine {
-            Engine::Postgres => vec!["ctid".to_string()],
+            // Two partitions can hold the same ctid
+            Engine::Postgres => vec!["tableoid".to_string(), "ctid".to_string()],
             Engine::Sqlite => vec!["rowid".to_string()],
             Engine::MySql => table
                 .columns
@@ -155,6 +158,8 @@ fn is_balanced(text: &str, engine: Engine) -> bool {
                 }
             }
             Token::End => return false,
+            // The server runs what stands inside, and the brackets there are not counted
+            Token::Literal if wrapped[scan.start..].starts_with("/*") => return false,
             _ => {}
         }
     }

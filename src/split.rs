@@ -134,8 +134,9 @@ impl<'a> Scan<'a> {
             if rest.starts_with("/*") {
                 let end = self.block_comment_end(rest);
                 self.offset += end;
-                // MySQL runs what stands inside /*! */
-                if self.engine == Engine::MySql && rest.starts_with("/*!") {
+                // MySQL runs what stands inside /*! */, and MariaDB /*M! */ too
+                let runs = rest.starts_with("/*!") || rest.starts_with("/*M!");
+                if self.engine == Engine::MySql && runs {
                     return Some(Token::Literal);
                 }
                 let is_open = !rest[..end].ends_with("*/") || end < 4;
