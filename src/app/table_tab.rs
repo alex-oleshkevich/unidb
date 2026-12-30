@@ -172,11 +172,15 @@ impl TableTab {
         cx.notify();
     }
 
-    // The first look at a table is what loads it
-    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn load_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.load, Load::Idle) {
             self.reload(window, cx);
         }
+    }
+
+    // The first look at a table is what loads it
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_first(window, cx);
         if !self.focus_rows(window, cx) && !self.grid.focus_handle(cx).is_focused(window) {
             self.focus.focus(window, cx);
         }

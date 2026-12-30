@@ -297,7 +297,7 @@ impl Shell {
             if had_session && matches!(&loaded, Err(error) if error.connection_lost) {
                 loaded = load().await;
             }
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 let entry = &mut this.entries[index];
                 // Edited while the old one was loading
                 if entry.connection != connection {
@@ -318,6 +318,13 @@ impl Shell {
                     this.approve(index, access, cx);
                 }
                 this.build_tree(cx);
+                this.mark_table(cx);
+                // Its connection was edited, and its keys are known only now
+                if let Some(OpenTab::Table(tab)) = this.tabs.get(this.active)
+                    && matches!(this.entries[index].schema, Schema::Loaded { .. })
+                {
+                    tab.update(cx, |tab, cx| tab.load_first(window, cx));
+                }
                 cx.notify();
             })
             .ok();
