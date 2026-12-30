@@ -31,7 +31,8 @@ use super::dialogs::{Changed, DialogEvent, SaveAs};
 use super::finder::{Finder, FinderEvent, Found, Pick};
 use super::frame_stats::FrameStats;
 use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popover};
-use super::query_tab::{QueryTab, Source, file_title, open};
+use super::query_tab::{QueryTab, Source, file_title};
+use super::reader::SharedReader;
 use super::suggest::SharedCatalog;
 use super::tab::OpenTab;
 use super::table_tab::TableTab;
@@ -44,7 +45,7 @@ use super::{
 };
 use crate::catalog::{Catalog, Table};
 use crate::completion::quoted;
-use crate::db::{Access, DbError, Password, Session, Target};
+use crate::db::{Access, DbError, Password, Target};
 use crate::local::{Approval, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, Project};
 use crate::secrets::{Keyring as _, SystemKeyring};
@@ -56,9 +57,6 @@ const QUERIES_MAX_HEIGHT: f32 = 220.;
 
 type Act = fn(&mut Shell, Node, &mut Window, &mut Context<Shell>);
 type ActOnConnection = fn(&mut Shell, usize, &mut Window, &mut Context<Shell>);
-
-// The tree and the table tabs of a connection read through one session
-pub type SharedReader = Rc<tokio::sync::Mutex<Option<Rc<Session>>>>;
 
 pub enum Schema {
     Closed,
@@ -276,27 +274,29 @@ impl Shell {
 
         let runtime = cx.global::<Runtime>().0.clone();
         let entry = &mut self.entries[index];
+        let had_session = matches!(entry.schema, Schema::Loaded { .. });
         entry.schema = Schema::Loading;
         let connection = entry.connection.clone();
         let engine = connection.target.engine();
         let password = entry.password.clone();
+        let reader = entry.reader.clone();
 
         cx.spawn_in(window, async move |this, cx| {
-            // The tree only reads, whatever the connection allows
-            let loaded = match open(
-                runtime,
-                connection.clone(),
-                password,
-                Access::ReadOnly,
-                None,
-            )
-            .await
-            {
-                Ok(session) => Catalog::load(&session, engine)
-                    .await
-                    .map(|catalog| (session, Rc::new(catalog))),
-                Err(error) => Err(error),
+            let load = async || {
+                let session = reader
+                    .session(runtime.clone(), connection.clone(), password.clone())
+                    .await?;
+                let loaded = Catalog::load(&session, engine).await;
+                if matches!(&loaded, Err(error) if error.connection_lost) {
+                    reader.forget(&session).await;
+                }
+                loaded.map(Rc::new)
             };
+            let mut loaded = load().await;
+            // The session was open before, and the server may have closed it since
+            if had_session && matches!(&loaded, Err(error) if error.connection_lost) {
+                loaded = load().await;
+            }
             this.update(cx, |this, cx| {
                 let entry = &mut this.entries[index];
                 // Edited while the old one was loading
@@ -304,15 +304,11 @@ impl Shell {
                     return;
                 }
                 entry.schema = match loaded {
-                    Ok((session, catalog)) => {
+                    Ok(catalog) => {
                         entry.shared.replace(Some((engine, catalog.clone())));
                         this.open.insert(schema_row(index, &catalog.current_schema));
                         this.open
                             .insert(group_row(index, &catalog.current_schema, "Tables"));
-                        // A tab that is connecting right now brings a session of its own
-                        if let Ok(mut reader) = entry.reader.try_lock() {
-                            *reader = Some(Rc::new(session));
-                        }
                         Schema::Loaded { catalog }
                     }
                     Err(error) => Schema::Failed(error),
@@ -401,7 +397,7 @@ impl Shell {
                     this.entries[index].password = password.clone();
                     this.approve(index, Access::ReadOnly, cx);
                     this.store_password(index, password.clone(), cx);
-                    this.sync_tabs(index, cx);
+                    this.sync_tabs(index, window, cx);
                     this.refresh(index, window, cx);
                 }
             },
@@ -429,11 +425,11 @@ impl Shell {
     }
 
     // Open tabs follow the connection they were made for
-    fn sync_tabs(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn sync_tabs(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let entry = &self.entries[index];
         for tab in &self.tabs {
             if tab.connection(cx).connection_id == entry.connection.connection_id {
-                tab.connect_to(entry, cx);
+                tab.connect_to(entry, window, cx);
             }
         }
     }
@@ -465,10 +461,16 @@ impl Shell {
             .collect()
     }
 
-    pub fn connect_tab(&mut self, tab_id: EntityId, index: usize, cx: &mut Context<Self>) {
+    pub fn connect_tab(
+        &mut self,
+        tab_id: EntityId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tab = self.tabs.iter().find(|tab| tab.entity_id() == tab_id);
         if let (Some(tab), Some(entry)) = (tab, self.entries.get(index)) {
-            tab.connect_to(entry, cx);
+            tab.connect_to(entry, window, cx);
         }
     }
 
@@ -728,7 +730,7 @@ impl Shell {
                 }
                 this.approve(index, access, cx);
                 this.store_password(index, password, cx);
-                this.sync_tabs(index, cx);
+                this.sync_tabs(index, window, cx);
                 this.refresh(index, window, cx);
             })
             .ok();

@@ -213,7 +213,7 @@ impl Grid {
         Some(Value::Object(object).to_string())
     }
 
-    fn place_of(&self, name: &str) -> Option<usize> {
+    pub fn place_of(&self, name: &str) -> Option<usize> {
         (1..=self.order.len()).find(|place| self.column_name(*place) == Some(name))
     }
 

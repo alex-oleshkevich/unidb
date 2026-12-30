@@ -8,6 +8,7 @@ mod grid;
 mod project_menu;
 mod prompt;
 mod query_tab;
+mod reader;
 mod result;
 mod shell;
 mod suggest;

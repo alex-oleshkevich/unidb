@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
@@ -20,9 +19,10 @@ use rever_ui::{Palette, icon_button};
 use super::cell_menu::{CellMenu, column_moved, copies, copy_items, copy_selected, focus_rows};
 use super::controls::{menu_item, normal, segments, small};
 use super::grid::{Grid, GridEvent, HEADER_HEIGHT, Header, ROW_HEIGHT, short};
-use super::query_tab::{CLOCK, open};
+use super::query_tab::CLOCK;
+use super::reader::SharedReader;
 use super::result::{duration, grouped};
-use super::shell::{Entry, SharedReader, Shell};
+use super::shell::{Entry, Shell};
 use super::suggest::SharedCatalog;
 use super::{CopyCell, NextPage, PreviousPage, ReloadRows, Runtime};
 use crate::browse::{PAGE_ROWS, Page, PageSql, next_order, sorted};
@@ -147,7 +147,13 @@ impl TableTab {
         vec![range, duration(shown.millis)]
     }
 
-    pub fn connect_to(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+    pub fn connect_to(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        // A condition written for one server is not sent to another
+        if self.connection.target != entry.connection.target {
+            for field in [&self.filter, &self.order] {
+                field.update(cx, |field, cx| field.set_value("", window, cx));
+            }
+        }
         self.connection = entry.connection.clone();
         self.access = entry.access;
         self.password = entry.password.clone();
@@ -259,22 +265,12 @@ impl TableTab {
 
         let current = self.order.read(cx).value();
         let order = next_order(&current, &name, self.connection.target.engine());
-        self.set_order(order, shown_column, window, cx);
+        self.set_order(order, window, cx);
     }
 
-    fn set_order(
-        &mut self,
-        order: String,
-        shown_column: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn set_order(&mut self, order: String, window: &mut Window, cx: &mut Context<Self>) {
         self.order
             .update(cx, |field, cx| field.set_value(order, window, cx));
-        // Keeps the sorted column in view
-        self.grid.update(cx, |grid, _| {
-            grid.delegate_mut().selected = Some((0, shown_column))
-        });
         self.apply(window, cx);
     }
 
@@ -360,6 +356,10 @@ impl TableTab {
         rows.truncate(PAGE_ROWS);
         let count = rows.len();
         let is_same_page = self.shown.as_ref().is_some_and(|shown| shown.page == page);
+        let is_same_order = self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.page.order == page.order);
         let headers = self.headers();
         let sorted = sorted(&page.order, self.connection.target.engine());
 
@@ -377,7 +377,12 @@ impl TableTab {
                 grid.clear_selection(cx);
             } else {
                 let (row, column) = selected.unwrap_or((0, 1));
-                let column = column.min(grid.delegate().columns_count(cx).saturating_sub(1));
+                let delegate = grid.delegate();
+                let ordered = delegate.sorted.first().filter(|_| !is_same_order);
+                let column = ordered
+                    .and_then(|(name, _)| delegate.place_of(name))
+                    .unwrap_or(column)
+                    .min(delegate.columns_count(cx).saturating_sub(1));
                 let row = if is_same_page { row.min(count - 1) } else { 0 };
                 grid.set_selected_cell(row, column, cx);
                 if !is_same_page {
@@ -502,7 +507,7 @@ impl TableTab {
                 let this = this.clone();
                 menu_item(label).on_click(move |_, window, cx| {
                     this.update(cx, |this, cx| {
-                        this.set_order(order.clone(), column, window, cx);
+                        this.set_order(order.clone(), window, cx);
                     })
                     .ok();
                 })
@@ -767,17 +772,7 @@ async fn read(
     password: Option<Password>,
     sql: String,
 ) -> Result<(Vec<Column>, Vec<Row>), DbError> {
-    // Held while connecting, so that a second tab waits for the same session
-    let mut shared = reader.lock().await;
-    let session = match &*shared {
-        Some(session) => session.clone(),
-        None => {
-            // A table is only read here, whatever the connection allows
-            let session = open(runtime, connection, password, Access::ReadOnly, None).await?;
-            shared.insert(Rc::new(session)).clone()
-        }
-    };
-    drop(shared);
+    let session = reader.session(runtime, connection, password).await?;
 
     let mut run = session.run_closed(sql, PAGE_ROWS + 1);
     let mut columns = Vec::new();
@@ -789,9 +784,7 @@ async fn read(
             Event::LimitReached => {}
             Event::Finished(End::Failed(error)) => {
                 if error.connection_lost {
-                    // Another tab may have connected again already
-                    let mut shared = reader.lock().await;
-                    shared.take_if(|shared| Rc::ptr_eq(shared, &session));
+                    reader.forget(&session).await;
                 }
                 return Err(error);
             }

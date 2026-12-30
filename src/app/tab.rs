@@ -95,10 +95,10 @@ impl OpenTab {
         }
     }
 
-    pub fn connect_to(&self, entry: &Entry, cx: &mut App) {
+    pub fn connect_to(&self, entry: &Entry, window: &mut Window, cx: &mut App) {
         match self {
             Self::Query(tab) => tab.update(cx, |tab, cx| tab.connect_to(entry, cx)),
-            Self::Table(tab) => tab.update(cx, |tab, cx| tab.connect_to(entry, cx)),
+            Self::Table(tab) => tab.update(cx, |tab, cx| tab.connect_to(entry, window, cx)),
         }
     }
 

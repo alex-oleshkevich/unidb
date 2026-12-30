@@ -755,9 +755,11 @@ impl QueryTab {
                 for (index, (connection_id, name)) in choices.into_iter().enumerate() {
                     let shell = shell.clone();
                     menu = menu.item(menu_item(name).checked(connection_id == current).on_click(
-                        move |_, _, cx| {
+                        move |_, window, cx| {
                             shell
-                                .update(cx, |shell, cx| shell.connect_tab(tab_id, index, cx))
+                                .update(cx, |shell, cx| {
+                                    shell.connect_tab(tab_id, index, window, cx);
+                                })
                                 .ok();
                         },
                     ));
