@@ -107,6 +107,10 @@ pub fn group_row(index: usize, schema: &str, group: &str) -> SharedString {
     format!("group {index} {group} {schema}").into()
 }
 
+pub fn table_row(index: usize, table: &Table) -> SharedString {
+    format!("table {index} {:?} {:?}", table.schema, table.name).into()
+}
+
 impl Builder<'_> {
     fn item(
         &mut self,
@@ -257,7 +261,7 @@ impl Builder<'_> {
     }
 
     fn table(&mut self, index: usize, place: usize, table: &Table, icon: Lucide) -> TreeItem {
-        let row_id: SharedString = format!("table {index} {} {}", table.schema, table.name).into();
+        let row_id = table_row(index, table);
         let node = Node::Table {
             entry: index,
             table: place,

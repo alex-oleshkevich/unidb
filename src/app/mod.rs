@@ -1,3 +1,4 @@
+mod cell_menu;
 mod connection_form;
 mod controls;
 mod dialogs;
@@ -7,9 +8,12 @@ mod grid;
 mod project_menu;
 mod prompt;
 mod query_tab;
+mod reader;
 mod result;
 mod shell;
 mod suggest;
+mod tab;
+mod table_tab;
 mod theme;
 mod tree;
 mod window_controls;
@@ -55,6 +59,9 @@ gpui_kit::actions!(
         CloseForm,
         CloseTab,
         CopyCell,
+        NextPage,
+        PreviousPage,
+        ReloadRows,
         OpenRow,
         FilterTree,
         ToggleTree,
@@ -230,6 +237,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         // Ctrl on macOS too: Cmd+Space opens Spotlight
         KeyBinding::new("ctrl-space", ShowCompletions, Some("Query > Input")),
         KeyBinding::new(main_key!("c"), CopyCell, Some("Query > DataTable")),
+        KeyBinding::new(main_key!("c"), CopyCell, Some("Table > DataTable")),
+        KeyBinding::new("alt-pagedown", NextPage, Some("Table")),
+        KeyBinding::new("alt-pageup", PreviousPage, Some("Table")),
+        KeyBinding::new("f5", ReloadRows, Some("Table")),
         KeyBinding::new("enter", OpenRow, Some("Tree")),
         KeyBinding::new(main_key!("shift-f"), FilterTree, None),
         KeyBinding::new("escape", FilterTree, Some("TreeFilter")),

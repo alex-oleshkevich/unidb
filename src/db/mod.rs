@@ -103,14 +103,11 @@ impl Db {
 
 impl Canceller {
     async fn cancel(self) {
-        let request = async {
-            match self {
-                Self::Postgres(canceller) => canceller.cancel().await,
-                Self::MySql(canceller) => canceller.cancel().await,
-                Self::Sqlite(canceller) => canceller.cancel(),
-            }
-        };
-        let _ = tokio::time::timeout(CANCEL_TIMEOUT, request).await;
+        match self {
+            Self::Postgres(canceller) => canceller.cancel().await,
+            Self::MySql(canceller) => canceller.cancel().await,
+            Self::Sqlite(canceller) => canceller.cancel(),
+        }
     }
 }
 
@@ -217,21 +214,23 @@ async fn perform(db: &mut Db, job: Job) {
 
     let canceller = db.canceller();
     let mut signal = cancelled.clone();
+    let (done, finished) = oneshot::channel::<()>();
     let watcher = tokio::spawn(async move {
-        // An error means the run's owner is gone, which stops the query too
-        let _ = signal.wait_for(|cancelled| *cancelled).await;
+        tokio::select! {
+            biased;
+            _ = finished => return,
+            // An error means the run's owner is gone, which stops the query too
+            _ = signal.wait_for(|cancelled| *cancelled) => {}
+        }
         canceller.cancel().await;
     });
 
     let result = db.run(&sql, &mut sink).await;
 
     let was_cancelled = *cancelled.borrow_and_update() || cancelled.has_changed().is_err();
-    if was_cancelled {
-        // A cancel still on its way would hit the next statement
-        let _ = watcher.await;
-    } else {
-        watcher.abort();
-    }
+    drop(done);
+    // A cancel still on its way would hit the next statement
+    let _ = watcher.await;
 
     let end = match result {
         Ok(_) if sink.stopped() && !was_cancelled => End::Stopped,

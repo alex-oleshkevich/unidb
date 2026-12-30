@@ -199,3 +199,17 @@ async fn stops_a_query_nobody_reads() {
     assert!(next.unwrap().is_complete());
     control.cancel();
 }
+
+// The end of one query never stops the one after it.
+// GIVEN a connection
+// WHEN 20,000 short queries run one after another and nobody cancels any
+// THEN each of them completes
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_query_leaves_the_next_one_alone() {
+    let (_dir, session) = shop(Access::ReadOnly).await;
+
+    for number in 0..20_000 {
+        let seen = all(&session, "select id from orders").await;
+        assert!(seen.is_complete(), "{number}: {:?}", seen.end);
+    }
+}

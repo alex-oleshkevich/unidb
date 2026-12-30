@@ -14,7 +14,7 @@ fn table(schema: &str, name: &str, columns: &[&str]) -> Table {
                 name: column.to_string(),
                 type_name: "bigint".into(),
                 nullable: false,
-                primary_key: *column == "id",
+                key_place: (*column == "id").then_some(1),
             })
             .collect(),
     }
@@ -162,6 +162,8 @@ fn quotes_names() {
     assert_eq!(quoted("Orders", Engine::Postgres), "\"Orders\"");
     assert_eq!(quoted("Orders", Engine::MySql), "Orders");
     assert_eq!(quoted("order", Engine::MySql), "`order`");
+    assert_eq!(quoted("user", Engine::Postgres), "\"user\"");
+    assert_eq!(quoted("portion", Engine::MySql), "`portion`");
     assert_eq!(quoted("a\"b", Engine::Sqlite), "\"a\"\"b\"");
     assert_eq!(quoted("a`; drop", Engine::MySql), "`a``; drop`");
 }

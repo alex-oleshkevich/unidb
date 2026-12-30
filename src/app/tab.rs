@@ -1,0 +1,126 @@
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::{AnyView, App, Entity, EntityId, SharedString, Window};
+
+use super::query_tab::{QueryTab, Source};
+use super::shell::Entry;
+use super::table_tab::TableTab;
+use crate::catalog::ObjectKind;
+use crate::db::Access;
+use crate::project::Connection;
+
+#[derive(Clone, PartialEq)]
+pub enum OpenTab {
+    Query(Entity<QueryTab>),
+    Table(Entity<TableTab>),
+}
+
+impl OpenTab {
+    pub fn entity_id(&self) -> EntityId {
+        match self {
+            Self::Query(tab) => tab.entity_id(),
+            Self::Table(tab) => tab.entity_id(),
+        }
+    }
+
+    pub fn view(&self) -> AnyView {
+        match self {
+            Self::Query(tab) => tab.clone().into(),
+            Self::Table(tab) => tab.clone().into(),
+        }
+    }
+
+    pub fn query(&self) -> Option<&Entity<QueryTab>> {
+        match self {
+            Self::Query(tab) => Some(tab),
+            Self::Table(_) => None,
+        }
+    }
+
+    pub fn source<'a>(&self, cx: &'a App) -> Option<&'a Source> {
+        match self {
+            Self::Query(tab) => Some(&tab.read(cx).source),
+            Self::Table(_) => None,
+        }
+    }
+
+    pub fn title(&self, cx: &App) -> SharedString {
+        match self {
+            Self::Query(tab) => tab.read(cx).title.clone(),
+            Self::Table(tab) => tab.read(cx).title(),
+        }
+    }
+
+    pub fn icon(&self, cx: &App) -> Lucide {
+        match self {
+            Self::Query(tab) => match tab.read(cx).source {
+                Source::Scratchpad(_) => Lucide::Pencil,
+                Source::File(_) | Source::Untitled => Lucide::FileCode,
+            },
+            Self::Table(tab) => match tab.read(cx).table.kind {
+                ObjectKind::Table => Lucide::Table2,
+                ObjectKind::View => Lucide::Eye,
+            },
+        }
+    }
+
+    pub fn connection<'a>(&self, cx: &'a App) -> &'a Connection {
+        match self {
+            Self::Query(tab) => &tab.read(cx).connection,
+            Self::Table(tab) => &tab.read(cx).connection,
+        }
+    }
+
+    pub fn access(&self, cx: &App) -> Access {
+        match self {
+            Self::Query(tab) => tab.read(cx).access,
+            Self::Table(tab) => tab.read(cx).access,
+        }
+    }
+
+    pub fn status(&self, cx: &App) -> Vec<String> {
+        match self {
+            Self::Query(tab) => vec![tab.read(cx).position()],
+            Self::Table(tab) => tab.read(cx).status(),
+        }
+    }
+
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.query().is_some_and(|tab| tab.read(cx).is_dirty())
+    }
+
+    pub fn flush(&self, cx: &mut App) -> anyhow::Result<()> {
+        match self {
+            Self::Query(tab) => tab.update(cx, |tab, cx| tab.flush(cx)),
+            Self::Table(_) => Ok(()),
+        }
+    }
+
+    pub fn connect_to(&self, entry: &Entry, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Query(tab) => tab.update(cx, |tab, cx| tab.connect_to(entry, cx)),
+            Self::Table(tab) => tab.update(cx, |tab, cx| tab.connect_to(entry, window, cx)),
+        }
+    }
+
+    pub fn stop(&self, cx: &mut App) {
+        match self {
+            Self::Query(tab) => tab.update(cx, |tab, cx| tab.stop(cx)),
+            Self::Table(tab) => tab.update(cx, |tab, cx| tab.stop(cx)),
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Query(tab) => tab.update(cx, |tab, cx| tab.focus(window, cx)),
+            Self::Table(tab) => tab.update(cx, |tab, cx| tab.focus(window, cx)),
+        }
+    }
+
+    // False when no rows are shown, or when they have the focus already
+    pub fn focus_result(&self, window: &mut Window, cx: &mut App) -> bool {
+        match self {
+            Self::Query(tab) => tab.update(cx, |tab, cx| tab.focus_result(window, cx)),
+            Self::Table(tab) => tab.update(cx, |tab, cx| tab.focus_rows(window, cx)),
+        }
+    }
+}

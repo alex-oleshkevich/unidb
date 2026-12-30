@@ -2,13 +2,14 @@ use std::pin::pin;
 
 use futures_util::StreamExt as _;
 use secrecy::ExposeSecret as _;
+use tokio::time::timeout;
 use tokio_postgres::config::SslMode;
-use tokio_postgres::error::ErrorPosition;
+use tokio_postgres::error::{ErrorPosition, Severity};
 use tokio_postgres::{CancelToken, Client, Config, Error, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::run::{Cell, Column, Sink};
-use super::{Access, DbError, Password, Server, Tls, only_reads, tls};
+use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads, tls};
 
 pub struct Postgres {
     client: Client,
@@ -23,7 +24,7 @@ pub struct Canceller {
 
 impl Canceller {
     pub async fn cancel(self) {
-        let _ = self.token.cancel_query(self.tls).await;
+        let _ = timeout(CANCEL_TIMEOUT, self.token.cancel_query(self.tls)).await;
     }
 }
 
@@ -190,6 +191,9 @@ fn db_error(error: &Error, sql: &str) -> DbError {
                 .map(|(offset, _)| offset),
             _ => None,
         },
-        connection_lost: false,
+        connection_lost: matches!(
+            server.parsed_severity(),
+            Some(Severity::Fatal | Severity::Panic)
+        ),
     }
 }

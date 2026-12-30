@@ -13,7 +13,8 @@ pub struct TableColumn {
     pub name: String,
     pub type_name: String,
     pub nullable: bool,
-    pub primary_key: bool,
+    // Its place in the primary key, from 1
+    pub key_place: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +51,19 @@ pub struct Catalog {
     pub types: Vec<Named>,
 }
 
+impl Table {
+    pub fn key(&self) -> Vec<&str> {
+        let mut key: Vec<_> = self
+            .columns
+            .iter()
+            .filter_map(|column| Some((column.key_place?, column.name.as_str())))
+            .collect();
+        key.sort_unstable();
+
+        key.into_iter().map(|(_, name)| name).collect()
+    }
+}
+
 impl Catalog {
     // The current one comes first
     pub fn schemas(&self) -> Vec<String> {
@@ -67,6 +81,14 @@ impl Catalog {
         names.dedup();
 
         names
+    }
+
+    pub fn table(&self, engine: Engine, schema: &str, name: &str) -> Option<&Table> {
+        let mut tables = self.tables.iter().filter(|table| table.schema == schema);
+        match engine {
+            Engine::Sqlite => tables.find(|table| table.name.eq_ignore_ascii_case(name)),
+            Engine::Postgres | Engine::MySql => tables.find(|table| table.name == name),
+        }
     }
 
     pub async fn load(session: &Session, engine: Engine) -> Result<Self, DbError> {
@@ -87,7 +109,7 @@ impl Catalog {
             column,
             type_name,
             nullable,
-            primary_key,
+            key_place,
         ] in read(session, queries.columns).await?
         {
             let is_same = tables
@@ -111,7 +133,7 @@ impl Catalog {
                     name: column,
                     type_name,
                     nullable: nullable == "1",
-                    primary_key: primary_key == "1",
+                    key_place: key_place.parse().ok(),
                 });
             }
         }
@@ -217,9 +239,9 @@ const POSTGRES: Queries = Queries {
        case when c.relkind in ('v', 'f') or c.reltuples < 0 then null else c.reltuples::bigint end,
        a.attname, format_type(a.atttypid, a.atttypmod),
        case when a.attnotnull then 0 else 1 end,
-       case when exists (select 1 from pg_catalog.pg_index i
-                         where i.indrelid = c.oid and i.indisprimary and a.attnum = any (i.indkey))
-            then 1 else 0 end
+       (select k.place from pg_catalog.pg_constraint p
+        cross join lateral unnest(p.conkey) with ordinality as k(attnum, place)
+        where p.conrelid = c.oid and p.contype = 'p' and k.attnum = a.attnum)
 from pg_catalog.pg_class c
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
 left join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
@@ -262,10 +284,13 @@ const MYSQL: Queries = Queries {
        case when t.table_type like '%VIEW' then 'view' else 'table' end,
        t.table_rows, c.column_name, c.column_type,
        case when c.is_nullable = 'YES' then 1 else 0 end,
-       case when c.column_key = 'PRI' then 1 else 0 end
+       k.ordinal_position
 from information_schema.tables t
 left join information_schema.columns c
   on c.table_schema = t.table_schema and c.table_name = t.table_name
+left join information_schema.key_column_usage k
+  on k.table_schema = c.table_schema and k.table_name = c.table_name
+  and k.column_name = c.column_name and k.constraint_name = 'PRIMARY'
 where t.table_schema not in ('mysql', 'sys', 'information_schema', 'performance_schema')
 order by t.table_schema, t.table_name, c.ordinal_position",
     foreign_keys: "select table_schema, table_name, column_name,
@@ -285,7 +310,7 @@ const SQLITE: Queries = Queries {
     current_schema: "select 'main'",
     columns: "select 'main', t.name, t.type, null, c.name, lower(c.type),
        case when c.\"notnull\" = 0 and c.pk = 0 then 1 else 0 end,
-       case when c.pk > 0 then 1 else 0 end
+       nullif(c.pk, 0)
 from sqlite_schema t left join pragma_table_xinfo(t.name) c on c.hidden <> 1
 where t.type in ('table', 'view') and t.name not like 'sqlite\\_%' escape '\\'
 order by t.name, c.cid",
