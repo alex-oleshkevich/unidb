@@ -1,4 +1,4 @@
-use unidb::catalog::{Catalog, ObjectKind};
+use unidb::catalog::{Catalog, ObjectKind, Table};
 use unidb::db::{Access, Engine, Session, Target};
 
 // The tree and the completion get tables, views, columns and links from a read-only connection.
@@ -76,4 +76,32 @@ async fn reads_a_key_in_its_own_order() {
     let catalog = Catalog::load(&session, Engine::Sqlite).await.unwrap();
 
     assert_eq!(catalog.tables[0].key(), ["order_id", "line"]);
+}
+
+// An open tab finds its table again on another server, by the rules of that server for names.
+// GIVEN a server with the table users
+// WHEN a tab that showed Users looks for its table
+// THEN SQLite finds users, where PostgreSQL and MySQL have no such table
+// AND no engine finds it in another schema
+#[test]
+fn finds_a_table_by_the_rules_of_the_engine() {
+    let catalog = Catalog {
+        tables: vec![Table {
+            schema: "main".into(),
+            name: "users".into(),
+            kind: ObjectKind::Table,
+            estimated_rows: None,
+            columns: Vec::new(),
+        }],
+        ..Catalog::default()
+    };
+
+    for engine in [Engine::Sqlite, Engine::Postgres, Engine::MySql] {
+        assert_eq!(
+            catalog.table(engine, "main", "Users").is_some(),
+            engine == Engine::Sqlite
+        );
+        assert!(catalog.table(engine, "main", "users").is_some());
+        assert!(catalog.table(engine, "other", "users").is_none());
+    }
 }

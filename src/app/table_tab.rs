@@ -306,7 +306,13 @@ impl TableTab {
 
         // Its rows must not replace what this request shows, not even an error
         self._load = None;
-        if self.catalog.borrow().is_none() {
+        let engine = self.connection.target.engine();
+        let found = self.catalog.borrow().as_ref().map(|(_, catalog)| {
+            catalog
+                .table(engine, &self.table.schema, &self.table.name)
+                .cloned()
+        });
+        let Some(found) = found else {
             self.first = page;
             self.load = Load::Idle;
             let shell = self.shell.clone();
@@ -318,16 +324,17 @@ impl TableTab {
             });
             cx.notify();
             return;
-        }
-        if let Some((_, catalog)) = &*self.catalog.borrow()
-            && let Some(table) = catalog
-                .tables
-                .iter()
-                .find(|table| table.schema == self.table.schema && table.name == self.table.name)
-        {
-            self.table = table.clone();
-        }
-        let sql = match PageSql::new(&self.table, self.connection.target.engine(), &page) {
+        };
+        let Some(table) = found else {
+            let message = format!(
+                "The tree has no table {}.{}",
+                self.table.schema, self.table.name
+            );
+            self.fail(message, cx);
+            return;
+        };
+        self.table = table;
+        let sql = match PageSql::new(&self.table, engine, &page) {
             Ok(sql) => sql,
             Err(error) => {
                 self.fail(error.to_string(), cx);

@@ -319,7 +319,6 @@ impl Shell {
                     this.approve(index, access, cx);
                 }
                 this.build_tree(cx);
-                this.mark_table(cx);
                 let entry = &this.entries[index];
                 for (place, tab) in this.tabs.iter().enumerate() {
                     let OpenTab::Table(tab) = tab else {
@@ -334,6 +333,8 @@ impl Shell {
                         _ => {}
                     });
                 }
+                // The load above can have changed the name's case
+                this.mark_table(cx);
                 cx.notify();
             })
             .ok();

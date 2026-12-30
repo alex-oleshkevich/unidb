@@ -83,6 +83,14 @@ impl Catalog {
         names
     }
 
+    pub fn table(&self, engine: Engine, schema: &str, name: &str) -> Option<&Table> {
+        let mut tables = self.tables.iter().filter(|table| table.schema == schema);
+        match engine {
+            Engine::Sqlite => tables.find(|table| table.name.eq_ignore_ascii_case(name)),
+            Engine::Postgres | Engine::MySql => tables.find(|table| table.name == name),
+        }
+    }
+
     pub async fn load(session: &Session, engine: Engine) -> Result<Self, DbError> {
         let queries = queries(engine);
 
