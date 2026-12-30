@@ -38,20 +38,20 @@ pub fn complete_field(
 ) -> Option<Completions> {
     let at = at_caret(text, caret, engine)?;
     let place = Place {
-        query: at.query,
+        query: &at.query,
         table,
     };
     let values = place.enum_column();
-    if at.literal.is_some() {
+    if at.is_literal {
         values?;
     }
 
-    let replace = at.replace;
-    let typed = text[replace.start..caret].trim_start_matches(['"', '`', '[', '\'']);
+    let typed = text[at.replace.clone()].trim_start_matches(['"', '`', '[', '\'']);
     let (mut items, is_short) = match values {
         Some(column) => (enum_values(column, engine), true),
         None => place.items(field, engine, catalog),
     };
+    let replace = at.replaced(caret, &items);
     if !is_asked {
         let is_whole = items
             .iter()
@@ -66,14 +66,14 @@ pub fn complete_field(
 }
 
 struct Place<'a> {
-    query: Query<'a>,
+    query: &'a Query<'a>,
     table: &'a Table,
 }
 
 impl<'a> Place<'a> {
     // True marks a short list that may open by itself
     fn items(&self, field: Field, engine: Engine, catalog: &Catalog) -> (Vec<Item>, bool) {
-        let query = &self.query;
+        let query = self.query;
         let Some(last) = query.before.checked_sub(1) else {
             return (self.values(field, catalog), false);
         };
@@ -88,8 +88,8 @@ impl<'a> Place<'a> {
         let words: &[&str] = match field {
             Field::Order => match word.as_str() {
                 "asc" | "desc" if engine != Engine::MySql => &["nulls first", "nulls last"],
-                "nulls" => &["first", "last"],
-                "asc" | "desc" | "first" | "last" => &[],
+                "nulls" if engine != Engine::MySql => &["first", "last"],
+                "asc" | "desc" | "nulls" | "first" | "last" => &[],
                 _ if self.expects_value(last, &word) => {
                     return (self.values(field, catalog), false);
                 }
@@ -182,7 +182,7 @@ impl<'a> Place<'a> {
 
     // The enum column whose value stands at the caret
     fn enum_column(&self) -> Option<&'a TableColumn> {
-        let query = &self.query;
+        let query = self.query;
         let mut index = query.before.checked_sub(1)?;
         if self.is_comparison(index) {
             while self.is_comparison(index) {
@@ -266,14 +266,33 @@ pub fn mistake(
         None if is_unknown => {
             let mut quotes = error.message.split('\'').skip(1).step_by(2);
             let name = quotes.next()?.rsplit('.').next()?;
-            let clause = quotes.next().unwrap_or_default().to_ascii_lowercase();
-            let field = if clause.starts_with("order") {
-                Field::Order
-            } else {
-                Field::Filter
-            };
+            let is_order = quotes
+                .next()
+                .is_some_and(|clause| clause.to_ascii_lowercase().starts_with("order"));
 
-            (field, find_name(page.text(field), name, engine)?)
+            let mut found: Vec<(Field, Range<usize>)> = Vec::new();
+            let mut has_subquery = false;
+            for field in [Field::Filter, Field::Order] {
+                let text = page.text(field);
+                let mut scan = Scan::new(text, engine);
+                while let Some(token) = scan.next() {
+                    let range = scan.start..scan.offset;
+                    let word = &text[range.clone()];
+                    has_subquery |= word.eq_ignore_ascii_case("select");
+                    let is_name = matches!(token, Token::Word(_) | Token::Name);
+                    if is_name && unquoted(word).eq_ignore_ascii_case(name) {
+                        found.push((field, range));
+                    }
+                }
+            }
+            // A subquery has clauses of its own, where the same name can be right
+            if has_subquery && found.len() > 1 {
+                return None;
+            }
+
+            let is_blamed = |(field, _): &(Field, _)| (*field == Field::Order) == is_order;
+            let place = found.iter().position(is_blamed).unwrap_or_default();
+            found.into_iter().nth(place)?
         }
         None => return None,
     };
@@ -320,25 +339,33 @@ fn name_at(text: &str, offset: usize, engine: Engine) -> Range<usize> {
     found
 }
 
-fn find_name(text: &str, name: &str, engine: Engine) -> Option<Range<usize>> {
+// Strings keep their line breaks: they are part of the value
+pub fn one_line(text: &str, engine: Engine) -> String {
     let mut scan = Scan::new(text, engine);
-    let mut found = Vec::new();
-    let mut has_subquery = false;
-    while let Some(token) = scan.next() {
-        let range = scan.start..scan.offset;
-        let word = &text[range.clone()];
-        let is_name = matches!(token, Token::Word(_) | Token::Name);
-        has_subquery |= word.eq_ignore_ascii_case("select");
-        if is_name && unquoted(word).eq_ignore_ascii_case(name) {
-            found.push(range);
-        }
+    let mut tokens = Vec::new();
+    while scan.next().is_some() {
+        tokens.push((scan.start..scan.offset, true));
     }
+    // On one line a -- comment would take the rest of the condition along
+    let comments = scan.comments.into_iter().filter_map(|(range, _)| {
+        let is_cut = !text[range.clone()].starts_with("/*") && range.end < text.len();
+        is_cut.then_some((range, false))
+    });
+    let mut pieces: Vec<(Range<usize>, bool)> = tokens.into_iter().chain(comments).collect();
+    pieces.sort_by_key(|(range, _)| range.start);
 
-    // The same name can be right in the subquery and wrong outside it
-    if has_subquery && found.len() > 1 {
-        return None;
+    let mut line = String::new();
+    let mut end = 0;
+    for (range, is_kept) in pieces {
+        line.push_str(&text[end..range.start].replace(['\n', '\r'], " "));
+        if is_kept {
+            line.push_str(&text[range.clone()]);
+        }
+        end = range.end;
     }
-    found.into_iter().next()
+    line.push_str(&text[end..].replace(['\n', '\r'], " "));
+
+    line
 }
 
 impl Mistake {

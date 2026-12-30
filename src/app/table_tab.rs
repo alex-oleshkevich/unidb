@@ -32,7 +32,7 @@ use crate::browse::{Field, PAGE_ROWS, Page, PageSql, next_order, sorted};
 use crate::catalog::{Catalog, Table};
 use crate::completion::matched;
 use crate::db::{Access, Column, DbError, End, Event, Password, Row};
-use crate::filter::{Mistake, mistake};
+use crate::filter::{Mistake, mistake, one_line};
 use crate::project::Connection;
 
 const MESSAGE_CHARS: usize = 2_000;
@@ -101,7 +101,7 @@ impl TableTab {
             .detach();
         cx.subscribe_in(&grid, window, Self::on_grid_event).detach();
         let [filter, order] = [Field::Filter, Field::Order].map(|field| {
-            let field = cx.new(|cx| one_line(field, window, cx));
+            let field = cx.new(|cx| line_editor(field, window, cx));
             cx.subscribe_in(
                 &field,
                 window,
@@ -243,12 +243,19 @@ impl TableTab {
         // Pasted text can hold line breaks, and the field shows one line
         let text = field.read(cx).value();
         if text.contains(['\n', '\r']) {
-            let line = text.replace(['\n', '\r'], " ");
-            field.update(cx, |field, cx| {
-                let caret = field.cursor();
-                field.replace_all(line, window, cx);
-                field.set_selected_range(caret..caret, cx);
-            });
+            let line = one_line(&text, self.connection.target.engine());
+            if line != *text {
+                field.update(cx, |field, cx| {
+                    let is_shorter = line.len() < text.len();
+                    let caret = if is_shorter {
+                        line.len()
+                    } else {
+                        field.cursor()
+                    };
+                    field.replace_all(line, window, cx);
+                    field.set_selected_range(caret..caret, cx);
+                });
+            }
         }
         self.clear_marks(cx);
         // Its place in the text is gone
@@ -967,7 +974,7 @@ impl Render for TableTab {
     }
 }
 
-fn one_line(field: Field, window: &mut Window, cx: &mut Context<EditorState>) -> EditorState {
+fn line_editor(field: Field, window: &mut Window, cx: &mut Context<EditorState>) -> EditorState {
     let mut state = EditorState::new(window, cx)
         .language("sql")
         .line_number(false)

@@ -2,7 +2,8 @@ use crate::db::{Cell, DbError, End, Engine, Event, Session};
 use crate::split::{Scan, Token};
 
 const MAX_ROWS: usize = 200_000;
-const MAX_VALUES: usize = 1_000;
+// The query for PostgreSQL has the same limit: a longer list would not fit into one cell
+const MAX_VALUES: usize = 400;
 const MAX_TYPE_CHARS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,8 +280,9 @@ const POSTGRES: Queries = Queries {
        (select k.place from pg_catalog.pg_constraint p
         cross join lateral unnest(p.conkey) with ordinality as k(attnum, place)
         where p.conrelid = c.oid and p.contype = 'p' and k.attnum = a.attnum),
-       (select json_agg(e.enumlabel order by e.enumsortorder)::text from pg_catalog.pg_enum e
-        where e.enumtypid = a.atttypid)
+       (select json_agg(v.enumlabel order by v.enumsortorder)::text from (
+          select e.enumlabel, e.enumsortorder from pg_catalog.pg_enum e
+          where e.enumtypid = a.atttypid order by e.enumsortorder limit 400) v)
 from pg_catalog.pg_class c
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
 left join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped

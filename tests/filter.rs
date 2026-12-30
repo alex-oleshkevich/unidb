@@ -4,7 +4,7 @@ use common::{all, open, server};
 use unidb::browse::{Field, Page, PageSql};
 use unidb::catalog::{Catalog, ObjectKind, Table, TableColumn};
 use unidb::db::{Access, DbError, Engine, Session, Target};
-use unidb::filter::{Mistake, complete_field, mistake};
+use unidb::filter::{Mistake, complete_field, mistake, one_line};
 
 const STATUS: [&str; 3] = ["new", "paid", "it's late"];
 
@@ -110,8 +110,21 @@ fn replaces_the_whole_value() {
     );
     assert_eq!(replaced("status = 'p| and id = 1"), "'p");
     assert_eq!(replaced("status = 'p| and note = 'x'"), "'p");
+    assert_eq!(replaced("status = 'p| and note = ''"), "'p");
     assert_eq!(replaced("\"Pl|aced\" > 1"), "\"Placed\"");
     assert_eq!(replaced("\"Placed| At\""), "\"Placed At\"");
+    assert_eq!(replaced("\"Pl| = 1 and \"id\" = 2"), "\"Pl");
+}
+
+// Text of any alphabet around the caret is no reason to crash.
+// GIVEN an open MySQL comment that runs code, and a name and a string that end in é
+// WHEN the list is asked for before that letter
+// THEN there is an answer
+#[test]
+fn survives_letters_of_several_bytes() {
+    for text in ["status = /*! |é", "status = '|é", "`|é", "status = '|é'"] {
+        offered(Field::Filter, text, Engine::MySql, true);
+    }
 }
 
 // After a column in ORDER BY come only the orders the engine knows.
@@ -137,6 +150,7 @@ fn offers_directions_in_order_by() {
         ["nulls first", "nulls last"]
     );
     assert!(order("total desc |", Engine::MySql).is_empty());
+    assert!(order("total desc nulls |", Engine::MySql).is_empty());
     assert_eq!(order("total desc, |", Engine::MySql)[0], "id");
 }
 
@@ -199,31 +213,70 @@ fn finds_the_place_mysql_does_not_give() {
 }
 
 // The same name can stand in both fields and in a subquery, and only one of them is wrong.
-// GIVEN a subquery with a valid column state, and a wrong state elsewhere
+// GIVEN the name state in both fields
 // WHEN MySQL blames the order clause, and then the where clause
-// THEN the first mistake is in ORDER BY
-// AND no place is guessed when the name stands twice in WHERE
+// THEN the mistake is in the field that the clause names
+// AND no place is guessed when a subquery could hold the right one
 #[test]
-fn guesses_no_place_in_a_subquery() {
-    let error = |clause: &str| DbError {
-        message: format!("Unknown column 'state' in '{clause}'"),
-        code: Some("1054".into()),
-        ..DbError::default()
-    };
-    let page = Page {
-        filter: "status in (select state from shipments)".into(),
-        order: "state".into(),
-        number: 0,
+fn guesses_no_place_beside_a_subquery() {
+    let blamed = |filter: &str, order: &str, clause: &str| {
+        let page = Page {
+            filter: filter.into(),
+            order: order.into(),
+            number: 0,
+        };
+        let error = DbError {
+            message: format!("Unknown column 'state' in '{clause}'"),
+            code: Some("1054".into()),
+            ..DbError::default()
+        };
+        found(Engine::MySql, &page, error).map(|mistake| (mistake.field, mistake.range))
     };
 
-    let mistake = found(Engine::MySql, &page, error("order clause")).unwrap();
-    assert_eq!((mistake.field, mistake.range), (Field::Order, 0..5));
+    let filter = "state = 1";
+    assert_eq!(
+        blamed(filter, "state", "order clause"),
+        Some((Field::Order, 0..5))
+    );
+    assert_eq!(
+        blamed(filter, "state", "where clause"),
+        Some((Field::Filter, 0..5))
+    );
+    let subquery = "status in (select state from shipments)";
+    assert_eq!(blamed(subquery, "state", "order clause"), None);
+    assert_eq!(
+        blamed(
+            subquery,
+            "(select 1 from t where state = 1)",
+            "where clause"
+        ),
+        None
+    );
+    assert_eq!(
+        blamed(subquery, "id", "where clause"),
+        Some((Field::Filter, 18..23))
+    );
+}
 
-    let page = Page {
-        filter: "id in (select state from shipments) and state = 1".into(),
-        ..Page::default()
-    };
-    assert_eq!(found(Engine::MySql, &page, error("where clause")), None);
+// Pasted text means the same after it is put on one line.
+// GIVEN conditions with line breaks, comments and a string of two lines
+// WHEN they are pasted
+// THEN a -- comment does not hide what follows it
+// AND the string keeps its line break
+#[test]
+fn puts_a_condition_on_one_line() {
+    let line = |text| one_line(text, Engine::Postgres);
+
+    assert_eq!(line("id > 0\r\nand total > 1"), "id > 0  and total > 1");
+    assert_eq!(
+        line("id > 0 -- active only\nand total > 1 -- all"),
+        "id > 0  and total > 1 -- all"
+    );
+    assert_eq!(line("id /* a\nb */ > 0"), "id /* a b */ > 0");
+    assert_eq!(
+        line("note = 'a\n-- b'\nand id > 0"),
+        "note = 'a\n-- b' and id > 0"
+    );
 }
 
 async fn check(session: &Session, engine: Engine) {

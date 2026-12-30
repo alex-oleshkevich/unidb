@@ -191,19 +191,45 @@ pub(crate) struct Query<'a> {
 pub(crate) struct Caret<'a> {
     pub query: Query<'a>,
     pub replace: Range<usize>,
-    // The string around the caret
-    pub literal: Option<Range<usize>>,
+    pub is_literal: bool,
+    // The closed quotes around the caret
+    pub quote: Option<Range<usize>>,
+}
+
+impl Caret<'_> {
+    // An open quote ends at the next one, so text between the two may be no part of it
+    pub fn replaced(&self, caret: usize, items: &[Item]) -> Range<usize> {
+        let sql = self.query.sql;
+        let is_whole = |quote: &&Range<usize>| {
+            let rest = sql[caret..quote.end].strip_suffix(['\'', '"', '`', ']']);
+            let is_word = rest.is_some_and(|rest| {
+                rest.chars()
+                    .all(|next| next.is_alphanumeric() || next == '_')
+            });
+
+            is_word
+                || items
+                    .iter()
+                    .any(|item| item.insert == sql[(*quote).clone()])
+        };
+
+        self.quote
+            .as_ref()
+            .filter(is_whole)
+            .unwrap_or(&self.replace)
+            .clone()
+    }
 }
 
 pub fn complete(sql: &str, caret: usize, engine: Engine, catalog: &Catalog) -> Option<Completions> {
     let at = at_caret(sql, caret, engine)?;
-    if at.literal.is_some() {
+    if at.is_literal {
         return None;
     }
 
-    let replace = at.replace;
-    let typed = sql[replace.start..caret].trim_start_matches(['"', '`', '[']);
+    let typed = sql[at.replace.clone()].trim_start_matches(['"', '`', '[']);
     let mut items = at.query.items(catalog);
+    let replace = at.replaced(caret, &items);
     rank(&mut items, typed);
 
     (!items.is_empty()).then_some(Completions { replace, items })
@@ -214,7 +240,8 @@ pub(crate) fn at_caret(sql: &str, caret: usize, engine: Engine) -> Option<Caret<
     let mut scan = Scan::new(sql, engine);
     let mut tokens: Vec<Placed> = Vec::new();
     let mut prefix = None;
-    let mut literal = None;
+    let mut is_literal = false;
+    let mut quote = None;
     let mut before = 0;
     while let Some(token) = scan.next() {
         let range = scan.start..scan.offset;
@@ -234,15 +261,14 @@ pub(crate) fn at_caret(sql: &str, caret: usize, engine: Engine) -> Option<Caret<
                     continue;
                 }
                 Token::Name if caret < range.end || !is_closed(&sql[range.clone()]) => {
-                    let is_whole = is_closed(&sql[range.clone()]) && ends_quote(sql, range.end);
-                    prefix = Some(range.start..if is_whole { range.end } else { caret });
+                    prefix = Some(range.start..caret);
+                    quote = Some(range).filter(|range| is_closed(&sql[range.clone()]));
                     continue;
                 }
                 Token::Literal if caret < range.end || is_open_string(&sql[range.clone()]) => {
-                    let is_whole =
-                        !is_open_string(&sql[range.clone()]) && ends_quote(sql, range.end);
-                    prefix = Some(range.start..if is_whole { range.end } else { caret });
-                    literal = Some(range);
+                    prefix = Some(range.start..caret);
+                    is_literal = true;
+                    quote = Some(range).filter(|range| !is_open_string(&sql[range.clone()]));
                     continue;
                 }
                 _ => {}
@@ -268,7 +294,8 @@ pub(crate) fn at_caret(sql: &str, caret: usize, engine: Engine) -> Option<Caret<
             before,
         },
         replace: prefix.unwrap_or(caret..caret),
-        literal,
+        is_literal,
+        quote,
     })
 }
 
@@ -757,11 +784,6 @@ fn is_closed(name: &str) -> bool {
     };
 
     name.len() > 1 && name.ends_with(close)
-}
-
-// An open quote runs on to the next one, which then stands right before a word
-fn ends_quote(sql: &str, end: usize) -> bool {
-    !sql[end..].starts_with(|next: char| next.is_alphanumeric() || next == '_')
 }
 
 fn is_open_string(literal: &str) -> bool {
