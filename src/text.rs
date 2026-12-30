@@ -29,6 +29,19 @@ pub fn shown(cell: &Cell) -> String {
     }
 }
 
+pub fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+
+    text
+}
+
 // The rows as aligned columns, as many of them as fit into max_bytes
 pub fn table(
     columns: &[Column],
@@ -89,8 +102,8 @@ pub fn table(
     }
     text.push_str(&match (cells.len(), total) {
         (1, 1) => "(1 row)".to_string(),
-        (written, total) if written == total => format!("({total} rows)"),
-        (written, total) => format!("(first {written} of {total} rows)"),
+        (written, total) if written == total => format!("({} rows)", grouped(total)),
+        (written, total) => format!("(first {} of {} rows)", grouped(written), grouped(total)),
     });
 
     text

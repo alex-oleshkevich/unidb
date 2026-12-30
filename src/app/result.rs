@@ -7,6 +7,7 @@ use super::grid::{Grid, grid_state};
 use super::query_tab::QueryTab;
 use crate::completion::TableFix;
 use crate::db::{Control, End};
+pub use crate::text::grouped;
 
 const LABEL_CHARS: usize = 120;
 
@@ -109,19 +110,6 @@ fn count(rows: usize) -> String {
     } else {
         format!("{} rows", grouped(rows))
     }
-}
-
-pub fn grouped(number: usize) -> String {
-    let digits = number.to_string();
-    let mut text = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            text.push(',');
-        }
-        text.push(digit);
-    }
-
-    text
 }
 
 pub fn duration(millis: u128) -> String {

@@ -327,6 +327,13 @@ impl Shell {
                 }
                 this.build_tree(cx);
                 let entry = &this.entries[index];
+                for tab in &this.tabs {
+                    if let OpenTab::Query(tab) = tab
+                        && tab.read(cx).connection.connection_id == entry.connection.connection_id
+                    {
+                        tab.update(cx, |tab, cx| tab.catalog_loaded(cx));
+                    }
+                }
                 for (place, tab) in this.tabs.iter().enumerate() {
                     let OpenTab::Table(tab) = tab else {
                         continue;

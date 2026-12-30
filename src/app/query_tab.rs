@@ -629,6 +629,17 @@ impl QueryTab {
             return;
         }
 
+        // A tab can run before anyone opened its connection in the tree
+        if self.catalog.borrow().is_none() {
+            let shell = self.shell.clone();
+            let connection_id = self.connection.connection_id.clone();
+            window.defer(cx, move |window, cx| {
+                shell
+                    .update(cx, |shell, cx| shell.load_tree(&connection_id, window, cx))
+                    .ok();
+            });
+        }
+
         let is_cut = queue.len() > MAX_RESULTS;
         queue.truncate(MAX_RESULTS);
         let count = queue.len();
@@ -834,15 +845,17 @@ impl QueryTab {
             });
         }
 
+        self.rename_offer(index, error, cx)
+    }
+
+    fn rename_offer(&self, index: usize, error: &DbError, cx: &App) -> Option<Offer> {
         let statement = &self.results[index].statement;
         let engine = self.connection.target.engine();
-        // The text can have changed while the statement ran
-        let is_there = statements(&self.editor.read(cx).value(), engine)
+        // The text can have changed since the statement was sent
+        let text = self.editor.read(cx).value();
+        let is_there = statements(&text, engine)
             .into_iter()
-            .any(|range| {
-                range.start == statement.start
-                    && self.editor.read(cx).value()[range] == statement.sql
-            });
+            .any(|range| range.start == statement.start && text[range] == statement.sql);
         let catalog = self.catalog.borrow();
         let (_, catalog) = catalog.as_ref()?;
         let schema = self.schema.borrow();
@@ -851,6 +864,25 @@ impl QueryTab {
         table_fix(&statement.sql, error, engine, catalog, schema)
             .filter(|_| is_there)
             .map(Offer::Rename)
+    }
+
+    // A statement can fail before the names to compare it with were read
+    pub fn catalog_loaded(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.results.len() {
+            let pane = &self.results[index];
+            let RunState::Finished {
+                end: End::Failed(error),
+                ..
+            } = &pane.state
+            else {
+                continue;
+            };
+            if pane.offer.is_none() {
+                let offer = self.rename_offer(index, error, cx);
+                self.results[index].offer = offer;
+            }
+        }
+        cx.notify();
     }
 
     fn rename_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
