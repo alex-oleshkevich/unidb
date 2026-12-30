@@ -688,7 +688,7 @@ impl QueryTab {
                     Ok(session) => Rc::new(session),
                     Err(error) => {
                         this.update_in(cx, |this, window, cx| {
-                            this.results.truncate(1);
+                            this.keep(1, window, cx);
                             this.finished(0, End::Failed(error), window, cx);
                         })
                         .ok();
@@ -734,7 +734,7 @@ impl QueryTab {
                     }
                 }
 
-                let goes_on = this.update(cx, |this, cx| {
+                let goes_on = this.update_in(cx, |this, window, cx| {
                     let goes_on = matches!(
                         this.results[index].state,
                         RunState::Finished {
@@ -743,8 +743,7 @@ impl QueryTab {
                         } | RunState::Closed { .. }
                     );
                     if !goes_on {
-                        this.results.truncate(index + 1);
-                        cx.notify();
+                        this.keep(index + 1, window, cx);
                     }
                     goes_on
                 });
@@ -753,6 +752,17 @@ impl QueryTab {
                 }
             }
         }));
+        cx.notify();
+    }
+
+    // The statements after a failed one never run
+    fn keep(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.results.truncate(count);
+        // A later result can have been picked while this one ran
+        if self.shown >= count {
+            self.shown = count - 1;
+            self.refresh_output(window, cx);
+        }
         cx.notify();
     }
 

@@ -219,6 +219,11 @@ pub(super) fn channel(
 }
 
 impl Sink {
+    // A closed run is one that another statement of the same session follows
+    pub fn is_closed(&self) -> bool {
+        self.hold.is_zero()
+    }
+
     pub fn stopped(&self) -> bool {
         self.stopped
     }

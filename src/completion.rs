@@ -324,23 +324,35 @@ pub fn table_fix(
         (Engine::Sqlite, _) => Some(error.message.strip_prefix("no such table: ")?),
         _ => return None,
     };
-    let named = named.map(|name| name.rsplit('.').next().unwrap_or(name));
     let query = at_caret(sql, 0, engine)?.query;
     let range_of = |tokens: Range<usize>| {
         let first = query.tokens.get(tokens.start)?;
         let last = query.tokens.get(tokens.end.checked_sub(1)?)?;
         Some(first.range.start..last.range.end)
     };
-    let relation = query
+    let mut pointed = query
         .relations()
         .0
         .into_iter()
-        .find(|relation| match named {
-            Some(named) => relation.name.eq_ignore_ascii_case(named),
+        .filter(|relation| match named {
+            // SQLite repeats what was written. MySQL names the database even where it was not
+            Some(named) => {
+                let assumed = (engine == Engine::MySql).then_some(current_schema);
+                let written = match relation.schema.as_deref().or(assumed) {
+                    Some(schema) => format!("{schema}.{}", relation.name),
+                    None => relation.name.clone(),
+                };
+                written.eq_ignore_ascii_case(named)
+            }
             None => error.position.is_some_and(|position| {
                 range_of(relation.written.clone()).is_some_and(|range| range.contains(&position))
             }),
-        })?;
+        });
+    let relation = pointed.next()?;
+    // With two places the server could mean, neither is changed
+    if pointed.next().is_some() {
+        return None;
+    }
 
     let typed = relation.name.to_lowercase();
     let schema = relation.schema.as_deref();

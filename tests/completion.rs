@@ -296,3 +296,50 @@ fn finds_the_closest_among_200_000_tables() {
 
     assert_eq!(fix.unwrap().insert, "shipments");
 }
+
+// The name the server points at is the one that changes.
+// GIVEN a table orders, and "ordres" written twice, once with its schema
+// WHEN the server cannot find the one with the schema
+// THEN that one becomes "orders" and the other stays
+// AND with two places it could mean, nothing is offered
+#[test]
+fn changes_the_reference_the_error_points_at() {
+    let lite = |sql: &str, message: &str| {
+        let error = DbError {
+            code: Some("1".into()),
+            message: message.into(),
+            ..DbError::default()
+        };
+        fixed(Engine::Sqlite, sql, error)
+    };
+    let my = DbError {
+        code: Some("1146".into()),
+        message: "Table 'audit.entriez' doesn't exist".into(),
+        ..DbError::default()
+    };
+
+    assert_eq!(
+        lite(
+            "select * from ordres a join public.ordres b",
+            "no such table: public.ordres"
+        )
+        .unwrap(),
+        "select * from ordres a join public.orders b"
+    );
+    assert_eq!(
+        fixed(
+            Engine::MySql,
+            "select * from entriez join audit.entriez",
+            my
+        )
+        .unwrap(),
+        "select * from entriez join audit.entries"
+    );
+    assert_eq!(
+        lite(
+            "select * from ordres a join ordres b",
+            "no such table: ordres"
+        ),
+        None
+    );
+}

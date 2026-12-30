@@ -85,9 +85,18 @@ impl MySql {
         let mut result = self.statement(sql, sink).await;
         // A statement killed at the limit warns only about being killed
         let was_killed = sink.stopped() && (self.access == Access::ReadOnly || only_reads(sql));
-        if result.is_ok() && !was_killed && self.conn.get_warnings() > 0 {
-            let warnings = self.warnings().await;
-            sink.messages(warnings).await;
+        let warned = self.conn.get_warnings();
+        if result.is_ok() && !was_killed && warned > 0 {
+            // SHOW WARNINGS would change what the next statement sees, as in ROW_COUNT()
+            let messages = if sink.is_closed() {
+                let noun = if warned == 1 { "warning" } else { "warnings" };
+                vec![format!(
+                    "{warned} {noun}, not read: another statement follows"
+                )]
+            } else {
+                self.warnings().await
+            };
+            sink.messages(messages).await;
         }
         if let Err(error) = &mut result {
             error.connection_lost |=
@@ -161,23 +170,24 @@ impl MySql {
         }
     }
 
-    // Read on the same session once the rows are through; the statement itself is not sent again
+    // Read once the rows of a run's last statement are through; the statement is not sent again
     async fn warnings(&mut self) -> Vec<String> {
         let total = usize::from(self.conn.get_warnings());
         let mut messages = Messages::default();
         if let Err(error) = self.read_warnings(total, &mut messages).await {
-            messages.push(&["The warnings could not be read: ", &error.to_string()]);
+            // A server's message can be as long as it likes, so it is not copied whole
+            let said = match &error {
+                Error::Server(server) => Cow::Borrowed(server.message.as_str()),
+                other => Cow::Owned(other.to_string()),
+            };
+            messages.push(&["The warnings could not be read: ", &said]);
         }
 
         messages.take()
     }
 
     // One row at a time, so that no more than one long message is held besides the kept ones
-    async fn read_warnings(
-        &mut self,
-        total: usize,
-        messages: &mut Messages,
-    ) -> Result<(), mysql_async::Error> {
+    async fn read_warnings(&mut self, total: usize, messages: &mut Messages) -> Result<(), Error> {
         let mut result = self
             .conn
             .query_iter(format!("SHOW WARNINGS LIMIT {MAX_MESSAGES}"))

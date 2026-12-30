@@ -220,3 +220,24 @@ async fn names_the_closest_table() {
 
     assert_eq!((fix.range, fix.insert.as_str()), (14..22, "shipments"));
 }
+
+// Warnings are left unread where reading them would change what the next statement sees.
+// GIVEN a row that "insert ignore" skips with a warning, and another statement to follow
+// WHEN "select row_count()" runs next on the same session
+// THEN it answers 1, the row the insert added
+// AND the messages of the insert say there was a warning
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn leaves_the_session_to_the_next_statement() {
+    let writer = open(&server(ADDRESS), Access::Write).await;
+    all(&writer, "create temporary table counted (a int unique)").await;
+
+    let insert = "insert ignore into counted values (1), (1)";
+    let seen = finish(&mut writer.run_closed(insert, 10)).await;
+
+    assert_eq!(
+        seen.messages,
+        ["1 warning, not read: another statement follows"]
+    );
+    assert_eq!(all(&writer, "select row_count()").await.texts(), [["1"]]);
+}

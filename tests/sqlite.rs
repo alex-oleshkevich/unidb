@@ -253,3 +253,21 @@ async fn names_the_closest_table() {
 
     assert_eq!((fix.range, fix.insert.as_str()), (14..20, "orders"));
 }
+
+// SQLite names the schema of the table it cannot find, and only that one changes.
+// GIVEN a table orders and a temporary table ordres
+// WHEN "select * from ordres a join main.ordres b" fails
+// THEN the fix puts "orders" behind "main."
+#[tokio::test(flavor = "multi_thread")]
+async fn names_the_table_of_the_schema_it_missed() {
+    let (_dir, session) = shop(Access::Write).await;
+    all(&session, "create temporary table ordres (id integer)").await;
+    let catalog = Catalog::load(&session, Engine::Sqlite).await.unwrap();
+    let sql = "select * from ordres a join main.ordres b";
+
+    let seen = all(&session, sql).await;
+    let current = catalog.current_schema.clone();
+    let fix = table_fix(sql, seen.error(), Engine::Sqlite, &catalog, &current).unwrap();
+
+    assert_eq!((fix.range, fix.insert.as_str()), (33..39, "orders"));
+}
