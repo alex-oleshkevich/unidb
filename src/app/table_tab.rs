@@ -1,9 +1,13 @@
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{
+    Editor, EditorState, Enter, IndentInline, InputEvent, OutdentInline,
+};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::table::{DataTable, TableDelegate as _, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
@@ -18,16 +22,19 @@ use rever_ui::{Palette, icon_button};
 
 use super::cell_menu::{CellMenu, column_moved, copies, copy_items, copy_selected, focus_rows};
 use super::controls::{menu_item, normal, segments, small};
+use super::fragment::highlighter;
 use super::grid::{Grid, GridEvent, HEADER_HEIGHT, Header, ROW_HEIGHT, short};
-use super::query_tab::CLOCK;
+use super::query_tab::{CLOCK, mark};
 use super::reader::SharedReader;
 use super::result::{duration, grouped};
 use super::shell::{Entry, Shell};
-use super::suggest::SharedCatalog;
+use super::suggest::{FieldCompletion, SharedCatalog, accept};
 use super::{CopyCell, NextPage, PreviousPage, ReloadRows, Runtime};
-use crate::browse::{PAGE_ROWS, Page, PageSql, next_order, sorted};
-use crate::catalog::Table;
+use crate::browse::{Field, PAGE_ROWS, Page, PageSql, next_order, sorted};
+use crate::catalog::{Catalog, Table};
+use crate::completion::matched;
 use crate::db::{Access, Column, DbError, End, Event, Password, Row};
+use crate::filter::{Mistake, mistake, pasted};
 use crate::project::Connection;
 
 const MESSAGE_CHARS: usize = 2_000;
@@ -36,9 +43,15 @@ const STOP_AFTER: Duration = Duration::from_millis(300);
 
 enum Load {
     Idle,
-    Running { since: Instant },
+    Running {
+        since: Instant,
+        filter: String,
+    },
     Ready,
-    Failed(SharedString),
+    Failed {
+        message: SharedString,
+        fix: Option<(Page, Mistake)>,
+    },
     Stopped,
 }
 
@@ -59,8 +72,8 @@ pub struct TableTab {
     reader: SharedReader,
     shell: WeakEntity<Shell>,
     grid: Entity<TableState<Grid>>,
-    filter: Entity<InputState>,
-    order: Entity<InputState>,
+    filter: Entity<EditorState>,
+    order: Entity<EditorState>,
     focus: FocusHandle,
     load: Load,
     // What an idle tab reads: only text the user has sent before
@@ -89,12 +102,12 @@ impl TableTab {
         cx.subscribe_in(&grid, window, Self::on_table_event)
             .detach();
         cx.subscribe_in(&grid, window, Self::on_grid_event).detach();
-        let [filter, order] = [(); 2].map(|()| {
-            let field = cx.new(|cx| InputState::new(window, cx));
-            cx.subscribe_in(&field, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.apply(window, cx);
-                }
+        let [filter, order] = [Field::Filter, Field::Order].map(|field| {
+            let field = cx.new(|cx| line_editor(field, window, cx));
+            cx.subscribe_in(&field, window, |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.apply(window, cx),
+                InputEvent::Change => this.edited(cx),
+                _ => {}
             })
             .detach();
             field
@@ -133,7 +146,7 @@ impl TableTab {
     }
 
     pub fn status(&self) -> Vec<String> {
-        if let Load::Running { since } = self.load {
+        if let Load::Running { since, .. } = self.load {
             return vec![format!("{:.1} s", since.elapsed().as_secs_f32())];
         }
 
@@ -217,6 +230,85 @@ impl TableTab {
         cx.notify();
     }
 
+    fn field(&self, field: Field) -> &Entity<EditorState> {
+        match field {
+            Field::Filter => &self.filter,
+            Field::Order => &self.order,
+        }
+    }
+
+    fn edited(&mut self, cx: &mut Context<Self>) {
+        self.clear_marks(cx);
+        // Its place in the text is gone
+        if let Load::Failed { fix, .. } = &mut self.load {
+            *fix = None;
+        }
+        cx.notify();
+    }
+
+    fn clear_marks(&self, cx: &mut Context<Self>) {
+        for field in [&self.filter, &self.order] {
+            field.update(cx, |field, cx| {
+                if let Some(marks) = field.diagnostics_mut() {
+                    marks.clear();
+                }
+                cx.notify();
+            });
+        }
+    }
+
+    fn suggest(&self, catalog: &Rc<Catalog>, cx: &mut Context<Self>) {
+        for field in [Field::Filter, Field::Order] {
+            let provider = FieldCompletion {
+                field,
+                engine: self.connection.target.engine(),
+                table: self.table.clone(),
+                catalog: catalog.clone(),
+                was_deleted: Cell::new(false),
+            };
+            self.field(field).update(cx, |field, _| {
+                field.lsp_mut().completion_provider = Some(Rc::new(provider));
+            });
+        }
+    }
+
+    fn refuse(&mut self, error: DbError, sql: &PageSql, page: Page, cx: &mut Context<Self>) {
+        let engine = self.connection.target.engine();
+        // Text typed since the request has its own places
+        let is_same = self.page(page.number, cx) == page;
+        let found = mistake(&error, sql, &page, engine, &self.table).filter(|_| is_same);
+        if let Some(found) = &found {
+            let message = error.message.chars().take(MESSAGE_CHARS).collect();
+            self.field(found.field).update(cx, |field, cx| {
+                mark(field, found.range.clone(), message);
+                cx.notify();
+            });
+        }
+        self.fail(error.message, cx);
+        if let Load::Failed { fix, .. } = &mut self.load {
+            *fix = found
+                .filter(|found| found.column.is_some())
+                .map(|found| (page, found));
+        }
+    }
+
+    fn fix(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Load::Failed {
+            fix: Some((page, mistake)),
+            ..
+        } = &self.load
+        else {
+            return;
+        };
+        let Some(text) = mistake.fixed(page, self.connection.target.engine()) else {
+            return;
+        };
+
+        self.field(mistake.field)
+            .update(cx, |field, cx| field.replace_all(text, window, cx));
+        self.apply(window, cx);
+    }
+
     fn page(&self, number: usize, cx: &Context<Self>) -> Page {
         Page {
             filter: self.filter.read(cx).value().to_string(),
@@ -232,7 +324,7 @@ impl TableTab {
     // Shows the same page again; text typed since then waits for Enter
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let page = match &self.shown {
-            Some(shown) if !matches!(self.load, Load::Failed(_)) => shown.page.clone(),
+            Some(shown) if !matches!(self.load, Load::Failed { .. }) => shown.page.clone(),
             _ => self.page(0, cx),
         };
         self.load(page, window, cx);
@@ -286,8 +378,20 @@ impl TableTab {
 
     fn set_order(&mut self, order: String, window: &mut Window, cx: &mut Context<Self>) {
         self.order
-            .update(cx, |field, cx| field.set_value(order, window, cx));
-        self.apply(window, cx);
+            .update(cx, |field, cx| field.set_value(order.clone(), window, cx));
+
+        // A condition being typed waits for Enter
+        let filter = match (&self.load, &self.shown) {
+            (Load::Running { filter, .. }, _) => filter,
+            (Load::Idle, _) | (_, None) => &self.first.filter,
+            (_, Some(shown)) => &shown.page.filter,
+        };
+        let page = Page {
+            filter: filter.clone(),
+            order,
+            number: 0,
+        };
+        self.load(page, window, cx);
     }
 
     fn load(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -307,12 +411,12 @@ impl TableTab {
         // Its rows must not replace what this request shows, not even an error
         self._load = None;
         let engine = self.connection.target.engine();
-        let found = self.catalog.borrow().as_ref().map(|(_, catalog)| {
-            catalog
-                .table(engine, &self.table.schema, &self.table.name)
-                .cloned()
-        });
-        let Some(found) = found else {
+        let catalog = self
+            .catalog
+            .borrow()
+            .as_ref()
+            .map(|(_, catalog)| catalog.clone());
+        let Some(catalog) = catalog else {
             self.first = page;
             self.load = Load::Idle;
             let shell = self.shell.clone();
@@ -325,7 +429,8 @@ impl TableTab {
             cx.notify();
             return;
         };
-        let Some(table) = found else {
+        let found = catalog.table(engine, &self.table.schema, &self.table.name);
+        let Some(table) = found.cloned() else {
             let message = format!(
                 "The tree has no table {}.{}",
                 self.table.schema, self.table.name
@@ -334,6 +439,8 @@ impl TableTab {
             return;
         };
         self.table = table;
+        self.suggest(&catalog, cx);
+        self.clear_marks(cx);
         let sql = match PageSql::new(&self.table, engine, &page) {
             Ok(sql) => sql,
             Err(error) => {
@@ -343,7 +450,10 @@ impl TableTab {
         };
 
         let since = Instant::now();
-        self.load = Load::Running { since };
+        self.load = Load::Running {
+            since,
+            filter: page.filter.clone(),
+        };
         self._clock = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(CLOCK).await;
@@ -361,12 +471,12 @@ impl TableTab {
         let connection = self.connection.clone();
         let password = self.password.clone();
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = read(reader, runtime, connection, password, sql.text).await;
+            let result = read(reader, runtime, connection, password, sql.text.clone()).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok((columns, rows)) => {
                     this.show(page, columns, rows, since.elapsed().as_millis(), window, cx);
                 }
-                Err(error) => this.fail(error.message, cx),
+                Err(error) => this.refuse(error, &sql, page, cx),
             })
             .ok();
         }));
@@ -375,7 +485,10 @@ impl TableTab {
 
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
         let message: String = message.chars().take(MESSAGE_CHARS).collect();
-        self.load = Load::Failed(message.into());
+        self.load = Load::Failed {
+            message: message.into(),
+            fix: None,
+        };
         cx.notify();
     }
 
@@ -600,7 +713,8 @@ impl TableTab {
     }
 
     fn toolbar(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let is_slow = matches!(self.load, Load::Running { since } if since.elapsed() >= STOP_AFTER);
+        let is_slow =
+            matches!(self.load, Load::Running { since, .. } if since.elapsed() >= STOP_AFTER);
         let grid = self.grid.clone();
         let this = cx.weak_entity();
         let columns_menu = icon_button("columns", Lucide::Columns3, false, cx)
@@ -666,13 +780,37 @@ impl TableTab {
     ) -> impl IntoElement + use<> {
         let mono = cx.theme().mono_font_family.clone();
         let size = cx.theme().mono_font_size;
-        let field = |label: &'static str, state: &Entity<InputState>| {
+        let engine = self.connection.target.engine();
+        let field = |label: &'static str, state: &Entity<EditorState>| {
             let has_focus = state.focus_handle(cx).is_focused(window);
             h_flex()
                 .h(px(30.))
                 .min_w_0()
+                // An editor would indent with Tab
+                // The editor would start a second line, which the field cannot show
+                .capture_action(|enter: &Enter, _, cx| {
+                    if enter.shift {
+                        cx.stop_propagation();
+                    }
+                })
+                .capture_action({
+                    let state = state.clone();
+                    move |_: &IndentInline, window, cx| {
+                        if !accept(&state, window, cx) {
+                            window.focus_next(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                })
+                .capture_action({
+                    let state = state.clone();
+                    move |_: &OutdentInline, window, cx| {
+                        state.update(cx, |state, cx| state.dismiss_lsp_overlays(cx));
+                        window.focus_prev(cx);
+                        cx.stop_propagation();
+                    }
+                })
                 .pl(px(9.))
-                .gap(px(4.))
                 .font_family(mono.clone())
                 .border_1()
                 .border_color(if has_focus {
@@ -689,10 +827,35 @@ impl TableTab {
                 )
                 .child(
                     div().flex_1().min_w_0().child(
-                        Input::new(state)
+                        Editor::new(state)
                             .appearance(false)
                             .h(px(28.))
+                            .line_height(px(28.))
+                            .xsmall()
                             .text_size(size)
+                            .on_paste({
+                                let state = state.clone();
+                                move |item, window, cx| {
+                                    let text = item.text().unwrap_or_default();
+                                    // The editor pastes at every caret by itself
+                                    let is_plain = !text.contains(['\n', '\r']);
+                                    if is_plain || state.read(cx).selections().len() > 1 {
+                                        return false;
+                                    }
+                                    state.update(cx, |state, cx| {
+                                        let (line, caret) = pasted(
+                                            &state.value(),
+                                            state.selected_range(),
+                                            &text,
+                                            engine,
+                                        );
+                                        state.replace_all(line, window, cx);
+                                        state.set_selected_range(caret..caret, cx);
+                                    });
+
+                                    true
+                                }
+                            })
                             .aria_label(label),
                     ),
                 )
@@ -715,6 +878,24 @@ impl TableTab {
             )
     }
 
+    fn fix_button(&self, cx: &Context<Self>) -> Option<Button> {
+        let Load::Failed {
+            fix: Some((_, mistake)),
+            ..
+        } = &self.load
+        else {
+            return None;
+        };
+        let column = mistake.column.as_ref()?;
+
+        Some(
+            normal(Button::new("fix"))
+                .label(format!("Use {}", short(column)))
+                .font_family(cx.theme().font_family.clone())
+                .on_click(cx.listener(|this, _, window, cx| this.fix(window, cx))),
+        )
+    }
+
     fn body(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mono = cx.theme().mono_font_family.clone();
         if self.grid.read(cx).delegate().has_columns() {
@@ -726,7 +907,7 @@ impl TableTab {
                 .into_any_element();
         }
         let (message, color) = match &self.load {
-            Load::Failed(message) => (message.clone(), palette.error),
+            Load::Failed { message, .. } => (message.clone(), palette.error),
             Load::Stopped => ("Stopped".into(), palette.muted),
             Load::Idle | Load::Running { .. } | Load::Ready => {
                 return div().into_any_element();
@@ -748,6 +929,7 @@ impl TableTab {
                     .text_color(color)
                     .child(message),
             )
+            .children(self.fix_button(cx))
             .child(
                 normal(Button::new("again"))
                     .icon(Lucide::RefreshCw)
@@ -763,7 +945,7 @@ impl Render for TableTab {
         let palette = *cx.global::<Palette>();
         let mono = cx.theme().mono_font_family.clone();
         let strip = match &self.load {
-            Load::Failed(message) if self.shown.is_some() => Some(message.clone()),
+            Load::Failed { message, .. } if self.shown.is_some() => Some(message.clone()),
             _ => None,
         };
 
@@ -781,8 +963,9 @@ impl Render for TableTab {
             .child(self.fields(palette, window, cx))
             .child(div().flex_1().min_h_0().child(self.body(palette, cx)))
             .children(strip.map(|message| {
-                div()
+                h_flex()
                     .id("table-error")
+                    .gap(px(10.))
                     .min_h(px(36.))
                     .max_h(px(120.))
                     .flex_none()
@@ -795,10 +978,34 @@ impl Render for TableTab {
                     .font_family(mono)
                     .text_size(cx.theme().mono_font_size)
                     .text_color(palette.error)
-                    .child(message)
+                    .child(div().flex_1().min_w_0().child(message))
+                    .children(self.fix_button(cx))
             }))
             .children(self.menu.as_ref().map(CellMenu::layer))
     }
+}
+
+fn line_editor(field: Field, window: &mut Window, cx: &mut Context<EditorState>) -> EditorState {
+    let mut state = EditorState::new(window, cx)
+        .language("sql")
+        .line_number(false)
+        .folding(false)
+        .indent_guides(false)
+        .soft_wrap(false)
+        .submit_on_enter(true)
+        .searchable(false)
+        .active_line_only_when_focused(true)
+        .scroll_beyond_last_line(Some(0))
+        .cursor_surrounding_lines(Some(0));
+    state.set_highlighter_factory(highlighter(field), cx);
+    state
+        .lsp_mut()
+        .set_completion_highlighter(Rc::new(|typed, item| {
+            let typed = typed.rsplit('.').next().unwrap_or(typed);
+            matched(typed.trim_start_matches('\''), &item.label)
+        }));
+
+    state
 }
 
 async fn read(

@@ -14,6 +14,15 @@ pub struct Page {
     pub number: usize,
 }
 
+impl Page {
+    pub fn text(&self, field: Field) -> &str {
+        match field {
+            Field::Filter => &self.filter,
+            Field::Order => &self.order,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     Filter,
@@ -211,7 +220,7 @@ fn is_direction(word: &str) -> bool {
         .any(|known| word.eq_ignore_ascii_case(known))
 }
 
-fn unquoted(name: &str) -> String {
+pub(crate) fn unquoted(name: &str) -> String {
     let Some(quote) = name.chars().next().filter(|first| "\"`[".contains(*first)) else {
         return name.to_string();
     };

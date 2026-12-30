@@ -1,17 +1,19 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui_kit::base::input::CompletionProvider;
-use gpui_kit::component::input::{Rope, RopeExt as _};
-use gpui_kit::{App, Result, Task, Window};
+use gpui_kit::component::input::{EditorState, Enter, Rope, RopeExt as _};
+use gpui_kit::{App, Entity, Result, Task, Window};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
     CompletionTriggerKind, Range, TextEdit,
 };
 
-use crate::catalog::Catalog;
-use crate::completion::{ItemKind, complete};
+use crate::browse::Field;
+use crate::catalog::{Catalog, Table};
+use crate::completion::{Completions, ItemKind, complete};
 use crate::db::Engine;
+use crate::filter::complete_field;
 
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 
@@ -89,6 +91,62 @@ impl CompletionProvider for SqlCompletion {
     }
 }
 
+pub struct FieldCompletion {
+    pub field: Field,
+    pub engine: Engine,
+    pub table: Table,
+    pub catalog: Rc<Catalog>,
+    pub was_deleted: Cell<bool>,
+}
+
+impl CompletionProvider for FieldCompletion {
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        context: CompletionContext,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Task<Result<CompletionResponse>> {
+        let is_asked = context.trigger_kind == CompletionTriggerKind::INVOKED;
+        let found = Some(text.to_string())
+            .filter(|sql| sql.len() <= MAX_TEXT_BYTES)
+            .and_then(|sql| {
+                let (engine, table) = (self.engine, &self.table);
+                complete_field(
+                    self.field,
+                    &sql,
+                    offset,
+                    engine,
+                    table,
+                    &self.catalog,
+                    is_asked,
+                )
+            })
+            // Deleting a word is no request for the next one
+            .filter(|found| is_asked || !found.replace.is_empty() || !self.was_deleted.get());
+        let items = found.map(|found| list(text, found)).unwrap_or_default();
+
+        Task::ready(Ok(CompletionResponse::Array(items)))
+    }
+
+    fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
+        self.was_deleted.set(new_text.is_empty());
+
+        true
+    }
+}
+
+pub fn accept(editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) -> bool {
+    let enter = Enter {
+        secondary: false,
+        shift: false,
+    };
+    editor.update(cx, |editor, cx| {
+        editor.route_overlay_action(Box::new(enter), window, cx)
+    })
+}
+
 fn items(
     text: &Rope,
     offset: usize,
@@ -106,6 +164,10 @@ fn items(
         return Vec::new();
     }
 
+    list(text, found)
+}
+
+fn list(text: &Rope, found: Completions) -> Vec<CompletionItem> {
     let range = Range::new(
         text.offset_to_position(found.replace.start),
         text.offset_to_position(found.replace.end),
@@ -124,6 +186,7 @@ fn items(
                 ItemKind::Function => CompletionItemKind::FUNCTION,
                 ItemKind::Condition => CompletionItemKind::SNIPPET,
                 ItemKind::Keyword => CompletionItemKind::KEYWORD,
+                ItemKind::Value => CompletionItemKind::ENUM_MEMBER,
             }),
             text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                 range,

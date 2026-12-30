@@ -1,6 +1,10 @@
 use crate::db::{Cell, DbError, End, Engine, Event, Session};
+use crate::split::{Scan, Token};
 
 const MAX_ROWS: usize = 200_000;
+// The query for PostgreSQL has the same limit: a longer list would not fit into one cell
+const MAX_VALUES: usize = 400;
+const MAX_TYPE_CHARS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectKind {
@@ -15,6 +19,8 @@ pub struct TableColumn {
     pub nullable: bool,
     // Its place in the primary key, from 1
     pub key_place: Option<u32>,
+    // What an enum allows, empty for any other type
+    pub values: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +116,7 @@ impl Catalog {
             type_name,
             nullable,
             key_place,
+            values,
         ] in read(session, queries.columns).await?
         {
             let is_same = tables
@@ -129,9 +136,18 @@ impl Catalog {
                 });
             }
             if let Some(table) = tables.last_mut().filter(|_| !column.is_empty()) {
+                let mut values = match engine {
+                    Engine::MySql => listed(&type_name),
+                    Engine::Postgres | Engine::Sqlite => {
+                        serde_json::from_str(&values).unwrap_or_default()
+                    }
+                };
+                values.truncate(MAX_VALUES);
                 table.columns.push(TableColumn {
                     name: column,
-                    type_name,
+                    values,
+                    // Every offer of a column carries it, and MySQL lists the values in it
+                    type_name: type_name.chars().take(MAX_TYPE_CHARS).collect(),
                     nullable: nullable == "1",
                     key_place: key_place.parse().ok(),
                 });
@@ -170,6 +186,28 @@ impl Catalog {
             types,
         })
     }
+}
+
+// MySQL keeps the values in the name of the type: enum('new','paid')
+fn listed(type_name: &str) -> Vec<String> {
+    if !type_name.starts_with("enum(") {
+        return Vec::new();
+    }
+
+    // Quotes are doubled there and a backslash stands for itself, as in SQLite
+    let mut scan = Scan::new(type_name, Engine::Sqlite);
+    let mut found = Vec::new();
+    while let Some(token) = scan.next() {
+        let text = &type_name[scan.start..scan.offset];
+        let inner = text
+            .strip_prefix('\'')
+            .and_then(|text| text.strip_suffix('\''));
+        if let (Token::Literal, Some(inner)) = (token, inner) {
+            found.push(inner.replace("''", "'"));
+        }
+    }
+
+    found
 }
 
 async fn named(session: &Session, sql: Option<&str>) -> Result<Vec<Named>, DbError> {
@@ -241,7 +279,10 @@ const POSTGRES: Queries = Queries {
        case when a.attnotnull then 0 else 1 end,
        (select k.place from pg_catalog.pg_constraint p
         cross join lateral unnest(p.conkey) with ordinality as k(attnum, place)
-        where p.conrelid = c.oid and p.contype = 'p' and k.attnum = a.attnum)
+        where p.conrelid = c.oid and p.contype = 'p' and k.attnum = a.attnum),
+       (select json_agg(v.enumlabel order by v.enumsortorder)::text from (
+          select e.enumlabel, e.enumsortorder from pg_catalog.pg_enum e
+          where e.enumtypid = a.atttypid order by e.enumsortorder limit 400) v)
 from pg_catalog.pg_class c
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
 left join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
@@ -284,7 +325,7 @@ const MYSQL: Queries = Queries {
        case when t.table_type like '%VIEW' then 'view' else 'table' end,
        t.table_rows, c.column_name, c.column_type,
        case when c.is_nullable = 'YES' then 1 else 0 end,
-       k.ordinal_position
+       k.ordinal_position, null
 from information_schema.tables t
 left join information_schema.columns c
   on c.table_schema = t.table_schema and c.table_name = t.table_name
@@ -310,7 +351,7 @@ const SQLITE: Queries = Queries {
     current_schema: "select 'main'",
     columns: "select 'main', t.name, t.type, null, c.name, lower(c.type),
        case when c.\"notnull\" = 0 and c.pk = 0 then 1 else 0 end,
-       nullif(c.pk, 0)
+       nullif(c.pk, 0), null
 from sqlite_schema t left join pragma_table_xinfo(t.name) c on c.hidden <> 1
 where t.type in ('table', 'view') and t.name not like 'sqlite\\_%' escape '\\'
 order by t.name, c.cid",
