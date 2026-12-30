@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use secrecy::ExposeSecret as _;
-use unidb::db::{CertFile, Server, Target, TargetError, Tls, names_tls};
+use unidb::db::{CertFile, Server, Target, TargetError, Tls, TlsMode, names_tls};
 
 // A pasted address fills in the whole connection, with the escaped password decoded.
 // GIVEN "postgres://ann:p%40ss@db.acme.dev:6432/shop?sslmode=verify-full"
@@ -57,7 +57,7 @@ fn a_ca_file_turns_verification_on() {
             panic!("{address}");
         };
 
-        let ca = Some(CertFile::new(PathBuf::from("ca.pem")));
+        let ca = Some(CertFile::named(PathBuf::from("ca.pem")));
         assert_eq!(server.tls, Tls::Verified { ca }, "{mode}");
     }
 }
@@ -100,15 +100,40 @@ fn reads_a_client_certificate() {
 #[test]
 fn knows_a_choice_from_a_default() {
     for host in ["db.acme.dev", "10.0.0.7", "localhost.evil.dev"] {
-        assert_eq!(Tls::default_for(host), Tls::Verified { ca: None }, "{host}");
+        assert_eq!(TlsMode::default_for(host), TlsMode::Verified, "{host}");
     }
     for host in ["localhost", "127.0.0.1", "::1", "/run/postgresql", ""] {
-        assert_eq!(Tls::default_for(host), Tls::Off, "{host}");
+        assert_eq!(TlsMode::default_for(host), TlsMode::Off, "{host}");
     }
 
     assert!(names_tls("postgres://ann@db/shop?sslmode=disable"));
     assert!(names_tls("mysql://ann@db/shop?ssl-ca=ca.pem"));
     assert!(!names_tls("postgres://ann@db/shop?connect_timeout=5"));
+}
+
+// Reading an address opens no file, so a slow disk can not stop the form.
+// GIVEN an address that names a CA file which exists
+// WHEN it is parsed, and when its certificates are hashed afterwards
+// THEN the file has no hash at first and has one then
+#[test]
+fn parsing_reads_no_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, "a certificate").unwrap();
+    let address = format!(
+        "postgres://ann@db.acme.dev/shop?sslrootcert={}",
+        ca.display()
+    );
+
+    let mut target = Target::parse(&address).unwrap().0;
+    let is_hashed = |target: &Target| match &target.server().unwrap().tls {
+        Tls::Verified { ca: Some(ca) } => ca.sha256.is_some(),
+        tls => panic!("{tls:?}"),
+    };
+    assert!(!is_hashed(&target));
+
+    target.hash_certificates();
+    assert!(is_hashed(&target));
 }
 
 // Anything without a scheme is a SQLite file.

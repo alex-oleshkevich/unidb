@@ -269,3 +269,20 @@ fn saves_a_new_query_and_keeps_the_one_that_exists() {
         assert!(project.new_query(name, "").is_err(), "{name:?}");
     }
 }
+
+// A project file sent by someone else can not fill the memory or hang the program.
+// GIVEN a unidb.toml of 2 MB, and one that is a link to a device without an end
+// WHEN the project is opened
+// THEN both are refused
+#[test]
+fn refuses_a_project_file_without_an_end() {
+    let large = tempfile::tempdir().unwrap();
+    fs::write(large.path().join("unidb.toml"), "#".repeat(2_000_000)).unwrap();
+    let error = format!("{:#}", Project::open(large.path()).err().unwrap());
+    assert!(error.contains("larger than 1 MB"), "{error}");
+
+    let endless = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/dev/zero", endless.path().join("unidb.toml")).unwrap();
+    let error = format!("{:#}", Project::open(endless.path()).err().unwrap());
+    assert!(error.contains("not a file"), "{error}");
+}

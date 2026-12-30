@@ -12,7 +12,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
 pub use run::{Cell, Column, Control, End, Event, Row, Run};
-pub use target::{Access, Engine, Password, Server, Target, TargetError, Tls, names_tls};
+pub use target::{
+    Access, Engine, Password, Server, Target, TargetError, Tls, TlsMode, is_local_host, names_tls,
+};
 pub use tls::{CertFile, ClientCert};
 
 use run::Sink;

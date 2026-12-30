@@ -23,6 +23,7 @@ use gpui_kit::{
     div, px, relative,
 };
 use rever_ui::{Palette, icon_button, menu_entry, picker};
+use tokio::task::JoinSet;
 
 use super::cell_menu::{
     CellMenu, copies, copy_items, copy_selected, focus_rows, follow, open_value,
@@ -35,9 +36,9 @@ use super::suggest::{SharedCatalog, SqlCompletion, accept};
 use super::tree::engine_badge;
 use super::{CopyCell, RunAll, RunStatement, Runtime, SaveQuery};
 use crate::completion::matched;
-use crate::db::{Access, DbError, End, Engine, Event, Password, Session};
+use crate::db::{Access, DbError, End, Engine, Event, Session};
 use crate::project::{Connection, ConnectionKind, replace_file};
-use crate::secrets::{Keyring as _, SystemKeyring};
+use crate::secrets::{Login, SystemKeyring};
 use crate::split::{statement_at, statements};
 
 const PAGE: usize = 1_000;
@@ -62,7 +63,7 @@ pub struct QueryTab {
     pub access: Access,
     // What the connection allows outside this tab
     base_access: Access,
-    password: Option<Password>,
+    login: Login,
     catalog: SharedCatalog,
     schema: Rc<RefCell<Option<String>>>,
     shell: WeakEntity<Shell>,
@@ -141,7 +142,7 @@ impl QueryTab {
             connection: entry.connection.clone(),
             access: entry.access,
             base_access: entry.access,
-            password: entry.password.clone(),
+            login: entry.login.clone(),
             catalog: entry.shared.clone(),
             schema,
             shell,
@@ -307,7 +308,7 @@ impl QueryTab {
         self.connection = entry.connection.clone();
         self.access = entry.access;
         self.base_access = entry.access;
-        self.password = entry.password.clone();
+        self.login = entry.login.clone();
         self.needs_approval = entry.is_changed();
         self.catalog = entry.shared.clone();
         self.schema.replace(None);
@@ -529,13 +530,13 @@ impl QueryTab {
         let runtime = cx.global::<Runtime>().0.clone();
         let session = self.session.clone();
         let connection = self.connection.clone();
-        let password = self.password.clone();
+        let login = self.login.clone();
         let access = self.access;
         let schema = self.schema.borrow().clone();
         self._run = Some(cx.spawn(async move |this, cx| {
             let session = match session {
                 Some(session) => session,
-                None => match open(runtime, connection, password, access, schema).await {
+                None => match open(runtime, connection, login, access, schema).await {
                     Ok(session) => Rc::new(session),
                     Err(error) => {
                         this.update(cx, |this, cx| {
@@ -1209,37 +1210,35 @@ fn refuses_writes(error: &DbError) -> bool {
 pub async fn open(
     runtime: tokio::runtime::Handle,
     connection: Connection,
-    password: Option<Password>,
+    login: Login,
     access: Access,
     schema: Option<String>,
 ) -> Result<Session, DbError> {
     let is_file = connection.target.engine() == Engine::Sqlite;
-    let (password, keyring_error) = match password {
-        None if !is_file => {
-            let account = connection.keyring_account();
-            match runtime
-                .spawn_blocking(move || SystemKeyring.get(&account))
-                .await
-            {
-                Ok(Ok(password)) => (password, None),
-                Ok(Err(error)) => (None, Some(error.to_string())),
-                Err(error) => (None, Some(error.to_string())),
-            }
+    let (password, keyring_error) = if is_file {
+        (None, None)
+    } else {
+        match runtime
+            .spawn_blocking(move || login.password(&SystemKeyring))
+            .await
+        {
+            Ok(Ok(password)) => (password, None),
+            Ok(Err(error)) => (None, Some(error.to_string())),
+            Err(error) => (None, Some(error.to_string())),
         }
-        password => (password, None),
     };
 
-    runtime
-        .spawn(Session::open_in(
-            connection.target,
-            password,
-            access,
-            schema,
-        ))
+    // Whoever gives up on the connection closes it: the set stops its task when it is dropped
+    let mut opening = JoinSet::new();
+    let session = Session::open_in(connection.target, password, access, schema);
+    opening.spawn_on(session, &runtime);
+    opening
+        .join_next()
         .await
-        .unwrap_or_else(|error| {
+        .and_then(Result::ok)
+        .unwrap_or_else(|| {
             Err(DbError {
-                message: error.to_string(),
+                message: "the connection task stopped".to_string(),
                 connection_lost: true,
                 ..DbError::default()
             })

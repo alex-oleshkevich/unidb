@@ -7,10 +7,12 @@ use atomic_write_file::AtomicWriteFile;
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
-use crate::db::{Access, CertFile, ClientCert, Engine, Server, Target, Tls};
+use crate::db::{Access, CertFile, ClientCert, Engine, Server, Target, Tls, is_local_host};
+use crate::files;
 
 pub const FILE: &str = "unidb.toml";
 const QUERIES: &str = "queries";
+const MAX_MEGABYTES: u64 = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -23,6 +25,14 @@ pub enum ConnectionKind {
 }
 
 impl ConnectionKind {
+    pub fn default_for(host: &str) -> Self {
+        if is_local_host(host) {
+            Self::Local
+        } else {
+            Self::Production
+        }
+    }
+
     pub fn default_access(self) -> Access {
         match self {
             Self::Local => Access::Write,
@@ -324,7 +334,7 @@ pub fn replace_file(path: &Path, text: &str) -> Result<()> {
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
+    match files::read_text(path, MAX_MEGABYTES) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),

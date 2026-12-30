@@ -22,6 +22,25 @@ pub enum Engine {
 
 pub type Password = SecretString;
 
+// The weaker mode is the smaller one
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TlsMode {
+    Off,
+    Unverified,
+    Verified,
+}
+
+impl TlsMode {
+    // A password for a remote server does not leave this computer unchecked
+    pub fn default_for(host: &str) -> Self {
+        if is_local_host(host) {
+            Self::Off
+        } else {
+            Self::Verified
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tls {
     Off,
@@ -30,12 +49,11 @@ pub enum Tls {
 }
 
 impl Tls {
-    // A password for a remote server does not leave this computer unchecked
-    pub fn default_for(host: &str) -> Self {
-        if is_local_host(host) {
-            Self::Off
-        } else {
-            Self::Verified { ca: None }
+    pub fn mode(&self) -> TlsMode {
+        match self {
+            Self::Off => TlsMode::Off,
+            Self::Unverified => TlsMode::Unverified,
+            Self::Verified { .. } => TlsMode::Verified,
         }
     }
 }
@@ -125,10 +143,17 @@ impl Target {
         }
     }
 
-    pub fn is_local(&self) -> bool {
-        match self {
-            Self::Postgres(server) | Self::MySql(server) => is_local_host(&server.host),
-            Self::Sqlite(_) => true,
+    // Reads the files the target names, so it stays off the main thread
+    pub fn hash_certificates(&mut self) {
+        let (Self::Postgres(server) | Self::MySql(server)) = self else {
+            return;
+        };
+
+        if let Tls::Verified { ca: Some(ca) } = &mut server.tls {
+            ca.hash();
+        }
+        if let Some(client_cert) = &mut server.client_cert {
+            client_cert.cert.hash();
         }
     }
 
@@ -165,7 +190,7 @@ fn client_cert(url: &Url) -> Result<Option<ClientCert>, TargetError> {
     match (option(url, CERT), option(url, KEY)) {
         (None, None) => Ok(None),
         (Some(cert), Some(key)) => Ok(Some(ClientCert {
-            cert: CertFile::new(cert.into()),
+            cert: CertFile::named(cert.into()),
             key: key.into(),
         })),
         _ => Err(TargetError::HalfClientCert),
@@ -173,13 +198,17 @@ fn client_cert(url: &Url) -> Result<Option<ClientCert>, TargetError> {
 }
 
 fn tls_mode(url: &Url, host: &str, has_client_cert: bool) -> Result<Tls, TargetError> {
-    let ca = option(url, CA).map(|path| CertFile::new(path.into()));
+    let ca = option(url, CA).map(|path| CertFile::named(path.into()));
 
     let Some(mode) = option(url, MODE) else {
         return Ok(if ca.is_some() || has_client_cert {
             Tls::Verified { ca }
         } else {
-            Tls::default_for(host)
+            match TlsMode::default_for(host) {
+                TlsMode::Off => Tls::Off,
+                TlsMode::Unverified => Tls::Unverified,
+                TlsMode::Verified => Tls::Verified { ca: None },
+            }
         });
     };
 
@@ -194,7 +223,7 @@ fn tls_mode(url: &Url, host: &str, has_client_cert: bool) -> Result<Tls, TargetE
     }
 }
 
-fn is_local_host(host: &str) -> bool {
+pub fn is_local_host(host: &str) -> bool {
     host.is_empty()
         || host.eq_ignore_ascii_case("localhost")
         // A folder with a Unix socket

@@ -8,7 +8,7 @@ use unidb::app::{Opened, save_to_project};
 use unidb::db::{Access, Password, Target, Tls};
 use unidb::local::Local;
 use unidb::project::{ConnectionKind, Project};
-use unidb::secrets::{Keyring, SecretError};
+use unidb::secrets::{Keyring, Login, SecretError};
 
 const ADDRESS: &str = "postgres://ann@db.acme.dev/shop";
 const PASSWORD: &str = "hunter2";
@@ -133,7 +133,7 @@ fn saving_to_a_project_writes_no_password() {
         &keyring,
         connection,
         Access::Write,
-        opened.password.as_ref(),
+        &Login::of(connection, opened.password.clone()),
     );
 
     assert_eq!(refused.unwrap(), None);
@@ -157,18 +157,53 @@ fn a_missing_keyring_still_saves_the_connection() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let opened = Opened::quick(&with_password()).unwrap();
+    let connection = &opened.connections[0];
 
     let refused = save_to_project(
         root.path(),
         &Local::at(data.path()),
         &Locked,
-        &opened.connections[0],
+        connection,
         Access::ReadOnly,
-        opened.password.as_ref(),
+        &Login::of(connection, opened.password.clone()),
     );
 
     assert_eq!(refused.unwrap(), Some(SecretError::NoService));
     assert_eq!(Project::open(root.path()).unwrap().connections().len(), 1);
     assert!(!holds(root.path(), PASSWORD));
     assert!(!holds(data.path(), PASSWORD));
+}
+
+// Another kind is another keyring entry, and the password that opened the database moves along.
+// GIVEN a database opened by its address with the password a project keeps for it as production
+// WHEN it becomes staging and is saved to a project
+// THEN the login still finds the password, and the project has it under staging
+// AND the entry of the first project stays
+#[test]
+fn a_changed_kind_keeps_the_password() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let keyring = Memory::default();
+    let mut connection = Opened::quick(ADDRESS).unwrap().connections.remove(0);
+    let production = connection.keyring_account();
+    keyring.set(&production, &PASSWORD.into()).unwrap();
+    let login = Login::of(&connection, None);
+
+    connection.kind = ConnectionKind::Staging;
+    let found = login.password(&keyring).unwrap().unwrap();
+    assert_eq!(found.expose_secret(), PASSWORD);
+    let refused = save_to_project(
+        root.path(),
+        &Local::at(data.path()),
+        &keyring,
+        &connection,
+        Access::ReadOnly,
+        &login,
+    );
+
+    assert_eq!(refused.unwrap(), None);
+    for account in [production, connection.keyring_account()] {
+        let stored = keyring.get(&account).unwrap().unwrap();
+        assert_eq!(stored.expose_secret(), PASSWORD, "{account}");
+    }
 }

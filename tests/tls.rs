@@ -37,7 +37,8 @@ async fn make_signed_users() {
 }
 
 async fn try_open(address: &str) -> Result<Session, DbError> {
-    let (target, password) = Target::parse(address).unwrap();
+    let (mut target, password) = Target::parse(address).unwrap();
+    target.hash_certificates();
     Session::open(target, password, Access::ReadOnly).await
 }
 

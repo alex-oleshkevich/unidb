@@ -61,7 +61,7 @@ impl Postgres {
             config.options(format!("-c search_path={name}"));
         }
 
-        let tls = MakeRustlsConnect::new(tls::client_config(server)?);
+        let tls = MakeRustlsConnect::new(tls::read_files(server, tls::client_config).await?);
         let (client, connection) = config
             .connect(tls.clone())
             .await

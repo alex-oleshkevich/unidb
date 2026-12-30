@@ -1,6 +1,4 @@
-use std::fs::{self, File};
-use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -12,8 +10,9 @@ use rustls_platform_verifier::BuilderVerifierExt as _;
 use sha2::{Digest as _, Sha256};
 
 use super::{DbError, Server, Tls};
+use crate::files;
 
-const MAX_PEM_BYTES: u64 = 1024 * 1024;
+const MAX_MEGABYTES: u64 = 1;
 
 // The hash ties what the user agreed to and the stored password to the certificate, not to its path
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,14 +22,28 @@ pub struct CertFile {
 }
 
 impl CertFile {
+    // Reads the file, so it stays off the main thread
     pub fn new(path: PathBuf) -> Self {
-        let sha256 = read(&path).ok().map(|pem| fingerprint(&pem));
+        let mut file = Self::named(path);
+        file.hash();
 
-        Self { path, sha256 }
+        file
+    }
+
+    // Without a hash the file is refused when a connection needs it
+    pub fn named(path: PathBuf) -> Self {
+        Self { path, sha256: None }
+    }
+
+    pub fn hash(&mut self) {
+        self.sha256 = files::read(&self.path, MAX_MEGABYTES)
+            .ok()
+            .map(|pem| fingerprint(&pem));
     }
 
     pub fn read(&self) -> Result<Vec<u8>, DbError> {
-        let pem = read(&self.path).map_err(|error| self.unreadable(&error))?;
+        let pem =
+            files::read(&self.path, MAX_MEGABYTES).map_err(|error| self.unreadable(&error))?;
         if self.sha256.as_ref() != Some(&fingerprint(&pem)) {
             return Err(DbError::new(format!(
                 "the certificate file {} changed, open the project again",
@@ -80,7 +93,8 @@ impl ClientCert {
         let cert_pem = self.cert.read()?;
         let chain = self.cert.certificates(&cert_pem)?;
 
-        let key_pem = read(&self.key).map_err(|error| self.unreadable_key(&error))?;
+        let key_pem =
+            files::read(&self.key, MAX_MEGABYTES).map_err(|error| self.unreadable_key(&error))?;
         if String::from_utf8_lossy(&key_pem).contains("ENCRYPTED") {
             return Err(self.unreadable_key(&"it is protected with a passphrase"));
         }
@@ -104,25 +118,20 @@ impl ClientCert {
     }
 }
 
-fn read(path: &Path) -> std::io::Result<Vec<u8>> {
-    // Opening a pipe would wait forever
-    if !fs::metadata(path)?.is_file() {
-        return Err(std::io::Error::other("it is not a file"));
-    }
-
-    let mut pem = Vec::new();
-    File::open(path)?
-        .take(MAX_PEM_BYTES + 1)
-        .read_to_end(&mut pem)?;
-    if pem.len() as u64 > MAX_PEM_BYTES {
-        return Err(std::io::Error::other("it is larger than 1 MB"));
-    }
-
-    Ok(pem)
-}
-
 fn fingerprint(pem: &[u8]) -> String {
     hex::encode(Sha256::digest(pem))
+}
+
+// Certificate files may lie on a dead network share, and the timeout has to work there too
+pub async fn read_files<T: Send + 'static>(
+    server: &Server,
+    read: fn(&Server) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let server = server.clone();
+
+    tokio::task::spawn_blocking(move || read(&server))
+        .await
+        .unwrap_or_else(|_| Err(DbError::new("cannot read the certificate files")))
 }
 
 pub fn client_config(server: &Server) -> Result<ClientConfig, DbError> {
