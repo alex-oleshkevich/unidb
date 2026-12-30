@@ -298,11 +298,12 @@ impl Shell {
                 loaded = load().await;
             }
             this.update_in(cx, |this, window, cx| {
-                let entry = &mut this.entries[index];
-                // Edited while the old one was loading
-                if entry.connection != connection {
+                // An edited or removed connection took its reader along
+                let entry = this.entries.iter().position(|it| it.reader.is(&reader));
+                let Some(index) = entry else {
                     return;
-                }
+                };
+                let entry = &mut this.entries[index];
                 entry.schema = match loaded {
                     Ok(catalog) => {
                         entry.shared.replace(Some((engine, catalog.clone())));
@@ -320,8 +321,10 @@ impl Shell {
                 this.build_tree(cx);
                 this.mark_table(cx);
                 // Its connection was edited, and its keys are known only now
+                let entry = &this.entries[index];
                 if let Some(OpenTab::Table(tab)) = this.tabs.get(this.active)
-                    && matches!(this.entries[index].schema, Schema::Loaded { .. })
+                    && tab.read(cx).connection.connection_id == entry.connection.connection_id
+                    && matches!(entry.schema, Schema::Loaded { .. })
                 {
                     tab.update(cx, |tab, cx| tab.load_first(window, cx));
                 }

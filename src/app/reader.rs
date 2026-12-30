@@ -12,6 +12,10 @@ use crate::project::Connection;
 pub struct SharedReader(Rc<Mutex<Option<Rc<Session>>>>);
 
 impl SharedReader {
+    pub fn is(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
     pub async fn session(
         &self,
         runtime: Handle,

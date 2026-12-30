@@ -63,6 +63,8 @@ pub struct TableTab {
     order: Entity<InputState>,
     focus: FocusHandle,
     load: Load,
+    // What an idle tab reads: only text the user has sent before
+    first: Page,
     shown: Option<Shown>,
     menu: Option<CellMenu>,
     _load: Option<Task<()>>,
@@ -112,6 +114,7 @@ impl TableTab {
             order,
             focus: cx.focus_handle(),
             load: Load::Idle,
+            first: Page::default(),
             shown: None,
             menu: None,
             _load: None,
@@ -148,8 +151,12 @@ impl TableTab {
     }
 
     pub fn connect_to(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(shown) = self.shown.take() {
+            self.first = shown.page;
+        }
         // A condition written for one server is not sent to another
         if self.connection.target != entry.connection.target {
+            self.first = Page::default();
             for field in [&self.filter, &self.order] {
                 field.update(cx, |field, cx| field.set_value("", window, cx));
             }
@@ -163,7 +170,6 @@ impl TableTab {
         // Rows of the old address must not stand under the new one
         self._load = None;
         self.load = Load::Idle;
-        self.shown = None;
         self.grid.update(cx, |grid, cx| {
             grid.delegate_mut().set_columns(Vec::new());
             grid.refresh(cx);
@@ -174,7 +180,7 @@ impl TableTab {
 
     pub fn load_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.load, Load::Idle) {
-            self.reload(window, cx);
+            self.load(self.first.clone(), window, cx);
         }
     }
 
