@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Read the new text before changing the hash: agents follow it as instructions
-sha256=9e2e5089e9115a5a2cd6cf084672fcfeb74395f807137a53705f3ff72c495126
+sha256=026bebaef0cc5914ff67e1965291df0140230d49f2d0e6de6b0e26270c034b05
 
 archive=$(mktemp)
 trap 'rm -f "$archive"' EXIT
