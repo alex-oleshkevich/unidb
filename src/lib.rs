@@ -3,6 +3,7 @@ pub mod browse;
 pub mod catalog;
 pub mod completion;
 pub mod db;
+pub mod filter;
 pub mod local;
 pub mod project;
 pub mod secrets;

@@ -144,6 +144,7 @@ pub enum ItemKind {
     Function,
     Condition,
     Keyword,
+    Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,7 +161,7 @@ pub struct Completions {
     pub items: Vec<Item>,
 }
 
-struct Placed<'a> {
+pub(crate) struct Placed<'a> {
     token: Token<'a>,
     range: Range<usize>,
 }
@@ -179,18 +180,41 @@ impl Relation {
     }
 }
 
-struct Query<'a> {
+pub(crate) struct Query<'a> {
     sql: &'a str,
     engine: Engine,
     tokens: Vec<Placed<'a>>,
     // How many of the tokens stand before the caret
-    before: usize,
+    pub before: usize,
+}
+
+pub(crate) struct Caret<'a> {
+    pub query: Query<'a>,
+    pub replace: Range<usize>,
+    // The string around the caret
+    pub literal: Option<Range<usize>>,
 }
 
 pub fn complete(sql: &str, caret: usize, engine: Engine, catalog: &Catalog) -> Option<Completions> {
+    let caret = at_caret(sql, caret, engine)?;
+    if caret.literal.is_some() {
+        return None;
+    }
+
+    let replace = caret.replace;
+    let typed = sql[replace.clone()].trim_start_matches(['"', '`', '[']);
+    let mut items = caret.query.items(catalog);
+    rank(&mut items, typed);
+
+    (!items.is_empty()).then_some(Completions { replace, items })
+}
+
+// None inside a comment
+pub(crate) fn at_caret(sql: &str, caret: usize, engine: Engine) -> Option<Caret<'_>> {
     let mut scan = Scan::new(sql, engine);
     let mut tokens: Vec<Placed> = Vec::new();
     let mut prefix = None;
+    let mut literal = None;
     let mut before = 0;
     while let Some(token) = scan.next() {
         let range = scan.start..scan.offset;
@@ -215,7 +239,9 @@ pub fn complete(sql: &str, caret: usize, engine: Engine, catalog: &Catalog) -> O
                     continue;
                 }
                 Token::Literal if caret < range.end || is_open_string(&sql[range.clone()]) => {
-                    return None;
+                    prefix = Some(range.start..caret);
+                    literal = Some(range);
+                    continue;
                 }
                 _ => {}
             }
@@ -232,18 +258,16 @@ pub fn complete(sql: &str, caret: usize, engine: Engine, catalog: &Catalog) -> O
         return None;
     }
 
-    let replace = prefix.unwrap_or(caret..caret);
-    let typed = sql[replace.clone()].trim_start_matches(['"', '`', '[']);
-    let query = Query {
-        sql,
-        engine,
-        tokens,
-        before,
-    };
-    let mut items = query.items(catalog);
-    rank(&mut items, typed);
-
-    (!items.is_empty()).then_some(Completions { replace, items })
+    Some(Caret {
+        query: Query {
+            sql,
+            engine,
+            tokens,
+            before,
+        },
+        replace: prefix.unwrap_or(caret..caret),
+        literal,
+    })
 }
 
 pub fn quoted(name: &str, engine: Engine) -> String {
@@ -441,7 +465,7 @@ impl Query<'_> {
         items
     }
 
-    fn columns(&self, table: &Table) -> Vec<Item> {
+    pub fn columns(&self, table: &Table) -> Vec<Item> {
         table
             .columns
             .iter()
@@ -470,7 +494,7 @@ impl Query<'_> {
         }
     }
 
-    fn in_schema(&self, schema: &str, name: &str, catalog: &Catalog) -> String {
+    pub fn in_schema(&self, schema: &str, name: &str, catalog: &Catalog) -> String {
         let name = quoted(name, self.engine);
         if schema == catalog.current_schema {
             name
@@ -479,7 +503,7 @@ impl Query<'_> {
         }
     }
 
-    fn name(&self, index: usize) -> Option<String> {
+    pub fn name(&self, index: usize) -> Option<String> {
         let placed = self.tokens.get(index)?;
         match placed.token {
             Token::Word(word) => Some(word.to_string()),
@@ -494,13 +518,20 @@ impl Query<'_> {
         }
     }
 
-    fn is_symbol(&self, index: usize, symbol: char) -> bool {
+    pub fn is_symbol(&self, index: usize, symbol: char) -> bool {
         self.tokens
             .get(index)
             .is_some_and(|placed| placed.token == Token::Symbol(symbol))
     }
 
-    fn word(&self, index: usize) -> &str {
+    pub fn symbol(&self, index: usize) -> Option<char> {
+        match self.tokens.get(index)?.token {
+            Token::Symbol(symbol) => Some(symbol),
+            _ => None,
+        }
+    }
+
+    pub fn word(&self, index: usize) -> &str {
         match self.tokens.get(index).map(|placed| placed.token) {
             Some(Token::Word(word)) => word,
             _ => "",
@@ -778,7 +809,7 @@ fn starts_with(name: &str, typed: &str) -> bool {
         .is_some_and(|start| start.eq_ignore_ascii_case(typed))
 }
 
-fn rank(items: &mut Vec<Item>, typed: &str) {
+pub(crate) fn rank(items: &mut Vec<Item>, typed: &str) {
     let mut score = fuzzy(typed);
     let mut scored: Vec<(u32, Item)> = items
         .drain(..)

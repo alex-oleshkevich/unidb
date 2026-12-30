@@ -124,6 +124,7 @@ fn items(
                 ItemKind::Function => CompletionItemKind::FUNCTION,
                 ItemKind::Condition => CompletionItemKind::SNIPPET,
                 ItemKind::Keyword => CompletionItemKind::KEYWORD,
+                ItemKind::Value => CompletionItemKind::ENUM_MEMBER,
             }),
             text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                 range,
