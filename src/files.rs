@@ -15,13 +15,19 @@ pub fn read(path: &Path, max_megabytes: u64) -> Result<Vec<u8>> {
     File::open(path)?
         .take(max_bytes + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
+    check_size(bytes.len(), max_megabytes)?;
+
+    Ok(bytes)
+}
+
+pub fn check_size(bytes: usize, max_megabytes: u64) -> Result<()> {
+    if bytes as u64 > max_megabytes * MEGABYTE {
         return Err(Error::other(format!(
             "it is larger than {max_megabytes} MB"
         )));
     }
 
-    Ok(bytes)
+    Ok(())
 }
 
 pub fn read_text(path: &Path, max_megabytes: u64) -> Result<String> {

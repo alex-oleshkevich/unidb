@@ -23,6 +23,7 @@ mod window_controls;
 mod windows;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::input::ShowCompletions;
@@ -32,7 +33,7 @@ use rever_ui::Metrics;
 use crate::db::{Access, Password, Target, Tls};
 use crate::local::{Approval, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
-use crate::secrets::{Keyring, Login, SecretError};
+use crate::secrets::{Keyring, Login, SecretError, SystemKeyring};
 pub use draft::Draft;
 use windows::Windows;
 pub use windows::open;
@@ -79,7 +80,11 @@ gpui_kit::actions!(
     ]
 );
 
-pub struct Runtime(pub tokio::runtime::Handle);
+#[derive(Clone)]
+pub struct Runtime {
+    pub tokio: tokio::runtime::Handle,
+    pub keyring: Arc<dyn Keyring>,
+}
 
 impl Global for Runtime {}
 
@@ -257,7 +262,11 @@ pub fn run(opened: Opened) -> Result<()> {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
-            init(handle, cx);
+            let runtime = Runtime {
+                tokio: handle,
+                keyring: Arc::new(SystemKeyring),
+            };
+            init(runtime, cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -271,10 +280,10 @@ pub fn run(opened: Opened) -> Result<()> {
     Ok(())
 }
 
-pub fn init(runtime: tokio::runtime::Handle, cx: &mut App) {
+pub fn init(runtime: Runtime, cx: &mut App) {
     gpui_kit::init(cx);
     rever_ui::init(METRICS, cx);
-    cx.set_global(Runtime(runtime));
+    cx.set_global(runtime);
     cx.bind_keys(key_bindings());
     cx.set_global(Windows::default());
     cx.set_prompt_builder(prompt::themed_prompt);

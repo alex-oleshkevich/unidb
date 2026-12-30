@@ -37,8 +37,10 @@ use super::tree::engine_badge;
 use super::{CopyCell, RunAll, RunStatement, Runtime, SaveQuery};
 use crate::completion::matched;
 use crate::db::{Access, DbError, End, Engine, Event, Session};
-use crate::project::{Connection, ConnectionKind, replace_file};
-use crate::secrets::{Login, SystemKeyring};
+use crate::project::{
+    Connection, ConnectionKind, MAX_QUERY_MEGABYTES, replace_capped, replace_file,
+};
+use crate::secrets::Login;
 use crate::split::{statement_at, statements};
 
 const PAGE: usize = 1_000;
@@ -206,10 +208,13 @@ impl QueryTab {
         let before = self.saved.clone();
         let written = text.clone();
         let work = cx.background_spawn(async move {
-            if checks_disk && has_changed(&path, &before) {
+            if !checks_disk {
+                return replace_file(&path, &written).map(|()| true);
+            }
+            if has_changed(&path, &before) {
                 return Ok(false);
             }
-            replace_file(&path, &written).map(|()| true)
+            replace_capped(&path, &written, MAX_QUERY_MEGABYTES).map(|()| true)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
@@ -527,7 +532,7 @@ impl QueryTab {
             }
         }));
 
-        let runtime = cx.global::<Runtime>().0.clone();
+        let runtime = cx.global::<Runtime>().clone();
         let session = self.session.clone();
         let connection = self.connection.clone();
         let login = self.login.clone();
@@ -748,13 +753,13 @@ impl QueryTab {
                 let choices = shell
                     .read_with(cx, |shell, _| shell.connection_names())
                     .unwrap_or_default();
-                for (index, (connection_id, name)) in choices.into_iter().enumerate() {
+                for (connection_id, name) in choices {
                     let shell = shell.clone();
                     menu = menu.item(menu_item(name).checked(connection_id == current).on_click(
                         move |_, window, cx| {
                             shell
                                 .update(cx, |shell, cx| {
-                                    shell.connect_tab(tab_id, index, window, cx);
+                                    shell.connect_tab(tab_id, &connection_id, window, cx);
                                 })
                                 .ok();
                         },
@@ -1149,7 +1154,7 @@ fn replace_unchanged(path: &Path, before: &str, text: &str) -> anyhow::Result<()
         anyhow::bail!("{} changed on disk", file_title(path));
     }
 
-    replace_file(path, text)
+    replace_capped(path, text, MAX_QUERY_MEGABYTES)
 }
 
 fn has_changed(path: &Path, before: &str) -> bool {
@@ -1208,7 +1213,7 @@ fn refuses_writes(error: &DbError) -> bool {
 }
 
 pub async fn open(
-    runtime: tokio::runtime::Handle,
+    runtime: Runtime,
     connection: Connection,
     login: Login,
     access: Access,
@@ -1218,8 +1223,10 @@ pub async fn open(
     let (password, keyring_error) = if is_file {
         (None, None)
     } else {
+        let keyring = runtime.keyring.clone();
         match runtime
-            .spawn_blocking(move || login.password(&SystemKeyring))
+            .tokio
+            .spawn_blocking(move || login.password(&*keyring))
             .await
         {
             Ok(Ok(password)) => (password, None),
@@ -1231,7 +1238,7 @@ pub async fn open(
     // Whoever gives up on the connection closes it: the set stops its task when it is dropped
     let mut opening = JoinSet::new();
     let session = Session::open_in(connection.target, password, access, schema);
-    opening.spawn_on(session, &runtime);
+    opening.spawn_on(session, &runtime.tokio);
     opening
         .join_next()
         .await

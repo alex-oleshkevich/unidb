@@ -93,32 +93,75 @@ fn the_stricter_mode_wins() {
     assert_eq!(picked.tls, TlsMode::Verified);
 }
 
-// What the user picked stays, except that Off for this computer is not Off for another server.
+// Only a click takes checking away: no address does, for any host.
+// GIVEN a saved connection that is verified, for a remote host and for localhost
+// WHEN addresses of other hosts are pasted one after another, with "sslmode=disable" and without
+// THEN the connection stays verified after each
+// AND Off picked by hand turns it off
+#[test]
+fn no_address_weakens_a_saved_connection() {
+    for host in [REMOTE, "localhost"] {
+        let mut draft = Draft::new(
+            host,
+            TlsMode::Verified,
+            ConnectionKind::Production,
+            Access::ReadOnly,
+        );
+        for (pasted, named) in [
+            (OTHER, Some(TlsMode::Off)),
+            ("db.gamma.dev", Some(TlsMode::Unverified)),
+            ("127.0.0.1", None),
+            (OTHER, Some(TlsMode::Off)),
+        ] {
+            draft.paste(pasted, named);
+            assert_eq!(draft.tls, TlsMode::Verified, "{host} {pasted} {named:?}");
+        }
+
+        draft.choose_tls(OTHER, TlsMode::Off);
+        draft.paste(OTHER, None);
+        assert_eq!(draft.tls, TlsMode::Off, "{host}");
+    }
+}
+
+// What the user picked stays, except that what is fine for this computer is not for another server.
 // GIVEN a remote host with "Off", "Staging" and writing picked by hand
 // WHEN another remote host is typed and then pasted
 // THEN all three stay
-// AND "Off" picked for localhost is gone once the host is remote, and back with localhost
+// AND "Off", "Not verified", "Local" and writing picked for localhost are gone once the host is
+// remote, typed or pasted, and back with a local one
 #[test]
 fn keeps_what_the_user_picked() {
     let mut draft = saved_local();
     draft.follow(REMOTE, false);
     draft.choose_tls(REMOTE, TlsMode::Off);
-    draft.choose_kind(ConnectionKind::Staging);
-    draft.choose_access(Access::Write);
+    draft.choose_kind(REMOTE, ConnectionKind::Staging);
+    draft.choose_access(REMOTE, Access::Write);
     draft.follow(OTHER, false);
     draft.paste("db.gamma.dev", None);
     assert_eq!(draft.tls, TlsMode::Off);
     assert_eq!(draft.kind, ConnectionKind::Staging);
     assert_eq!(draft.access, Access::Write);
 
-    let mut local = saved_local();
-    local.choose_tls("localhost", TlsMode::Off);
-    local.follow(REMOTE, false);
-    assert_eq!(local.tls, TlsMode::Verified);
-    local.follow("127.0.0.1", false);
-    assert_eq!(local.tls, TlsMode::Off);
-    local.paste(REMOTE, None);
-    assert_eq!(local.tls, TlsMode::Verified);
+    for tls in [TlsMode::Off, TlsMode::Unverified] {
+        let mut local = saved_local();
+        local.choose_tls("localhost", tls);
+        local.choose_kind("localhost", ConnectionKind::Local);
+        local.choose_access("localhost", Access::Write);
+        local.follow(REMOTE, false);
+        assert_guarded(&local, "typed");
+        local.follow("127.0.0.1", false);
+        assert_eq!(local.tls, tls);
+        assert_eq!(local.kind, ConnectionKind::Local);
+        assert_eq!(local.access, Access::Write);
+        local.paste(REMOTE, None);
+        assert_guarded(&local, "pasted");
+    }
+
+    let mut strict = saved_local();
+    strict.choose_kind("localhost", ConnectionKind::Staging);
+    strict.follow(REMOTE, false);
+    assert_eq!(strict.kind, ConnectionKind::Staging);
+    assert_eq!(strict.access, Access::ReadOnly);
 }
 
 // A saved connection keeps its own settings while its own host is edited or pasted again.

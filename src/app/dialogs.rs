@@ -5,8 +5,8 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, h_flex, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
 };
 use rever_ui::{Palette, icon_button};
 
@@ -18,6 +18,7 @@ use crate::local::Approval;
 use crate::project::Connection;
 
 const NAME_WIDTH: f32 = 110.;
+const LINE: Pixels = px(32.);
 const TITLE_CHARS: usize = 60;
 // A SHA-256 is 64
 const VALUE_CHARS: usize = 72;
@@ -147,9 +148,13 @@ fn short(text: &str, max: usize) -> String {
     let chars: Vec<char> = text
         .chars()
         .map(|c| match c {
-            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' => {
-                char::REPLACEMENT_CHARACTER
-            }
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{feff}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' => char::REPLACEMENT_CHARACTER,
             c if c.is_control() => char::REPLACEMENT_CHARACTER,
             c => c,
         })
@@ -166,8 +171,7 @@ fn short(text: &str, max: usize) -> String {
 
 // Shown when a pulled project file points a known connection at another place
 pub struct Changed {
-    pub index: usize,
-    connection: Connection,
+    pub connection: Connection,
     // None for a connection never opened on this computer
     approved: Option<Vec<(String, String)>>,
     password: Entity<InputState>,
@@ -178,7 +182,6 @@ impl EventEmitter<DialogEvent<Option<Password>>> for Changed {}
 
 impl Changed {
     pub fn new(
-        index: usize,
         connection: Connection,
         approval: Option<&Approval>,
         window: &mut Window,
@@ -202,7 +205,6 @@ impl Changed {
         .detach();
 
         Self {
-            index,
             connection,
             approved: approval.map(|approval| approval.target.clone()),
             password,
@@ -210,11 +212,15 @@ impl Changed {
         }
     }
 
-    // Nobody approves a row they could not see: the first try shows the rest
+    // Nobody approves a row they could not see: each try shows the next page first
     fn approve(&mut self, cx: &mut Context<Self>) {
-        let hidden = self.scroll.max_offset().y + self.scroll.offset().y;
+        let offset = self.scroll.offset();
+        let hidden = self.scroll.max_offset().y + offset.y;
         if hidden > px(1.) {
-            self.scroll.scroll_to_bottom();
+            // The last line of one page is the first of the next
+            let page = (self.scroll.bounds().size.height - LINE).max(LINE);
+            self.scroll
+                .set_offset(point(offset.x, offset.y - hidden.min(page)));
             cx.notify();
             return;
         }

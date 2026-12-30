@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
-use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
+use super::Runtime;
 use super::query_tab::open;
 use crate::db::{Access, DbError, Session};
 use crate::project::Connection;
@@ -19,7 +19,7 @@ impl SharedReader {
 
     pub async fn session(
         &self,
-        runtime: Handle,
+        runtime: Runtime,
         connection: Connection,
         login: Login,
     ) -> Result<Rc<Session>, DbError> {

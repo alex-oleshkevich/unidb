@@ -430,7 +430,7 @@ impl ConnectionForm {
 
         self.check = Check::Running;
         let password = self.password(cx);
-        let runtime = cx.global::<Runtime>().0.clone();
+        let runtime = cx.global::<Runtime>().clone();
         let started = Instant::now();
         self._task = Some(cx.spawn(async move |this, cx| {
             let engine = connection.target.engine();
@@ -594,7 +594,10 @@ impl ConnectionForm {
             ["Local", "Staging", "Production"],
             position(&KINDS, &self.draft.kind),
             cx,
-            |this, index, _, _| this.draft.choose_kind(KINDS[index]),
+            |this, index, _, cx| {
+                let host = this.host(cx);
+                this.draft.choose_kind(&host, KINDS[index]);
+            },
         );
         let mut fields = vec![
             form_row("Database", engine, cx),
@@ -670,11 +673,13 @@ impl ConnectionForm {
             .checked(self.draft.access == Access::ReadOnly)
             .accessibility_label("Read-only")
             .on_click(cx.listener(|this, is_on: &bool, _, cx| {
-                this.draft.choose_access(if *is_on {
+                let access = if *is_on {
                     Access::ReadOnly
                 } else {
                     Access::Write
-                });
+                };
+                let host = this.host(cx);
+                this.draft.choose_access(&host, access);
                 cx.notify();
             }));
         let copy = is_server.then(|| {

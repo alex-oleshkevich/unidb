@@ -286,3 +286,45 @@ fn refuses_a_project_file_without_an_end() {
     let error = format!("{:#}", Project::open(endless.path()).err().unwrap());
     assert!(error.contains("not a file"), "{error}");
 }
+
+// What is saved can be opened again, so a file does not outgrow what is read back.
+// GIVEN a project file just under 1 MB
+// WHEN a connection is added that would take it over
+// THEN the save is refused with the reason, and the file and the project stay as they were
+// AND removing a connection from the same project still works
+#[test]
+fn does_not_save_a_project_it_could_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unidb.toml");
+    let text = format!("{FILE}# {}\n", "x".repeat(1024 * 1024 - FILE.len() - 10));
+    fs::write(&path, &text).unwrap();
+    let mut project = Project::open(dir.path()).unwrap();
+    let mut added = shop();
+    added.connection_id = "added".into();
+
+    let error = format!("{:#}", project.save_connection(added).unwrap_err());
+
+    assert!(error.contains("larger than 1 MB"), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(project.connections().len(), 2);
+    project.remove_connection("till").unwrap();
+    assert_eq!(Project::open(dir.path()).unwrap().connections().len(), 1);
+}
+
+// The same goes for a query.
+// GIVEN a text of 16 MB and one of a byte more
+// WHEN each is saved as a query
+// THEN the first is saved, and the second is refused and leaves no file
+#[test]
+fn does_not_save_a_query_it_could_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = Project::open(dir.path()).unwrap();
+    let mut text = "x".repeat(16 * 1024 * 1024);
+
+    project.new_query("fits", &text).unwrap();
+    text.push('x');
+    let error = format!("{:#}", project.new_query("large", &text).unwrap_err());
+
+    assert!(error.contains("larger than 16 MB"), "{error}");
+    assert_eq!(project.queries().unwrap().len(), 1);
+}

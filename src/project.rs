@@ -13,6 +13,7 @@ use crate::files;
 pub const FILE: &str = "unidb.toml";
 const QUERIES: &str = "queries";
 const MAX_MEGABYTES: u64 = 1;
+pub const MAX_QUERY_MEGABYTES: u64 = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -279,7 +280,7 @@ impl Project {
         if path.exists() {
             bail!("{name}.sql exists");
         }
-        replace_file(&path, text)?;
+        replace_capped(&path, text, MAX_QUERY_MEGABYTES)?;
 
         Ok(path)
     }
@@ -310,12 +311,20 @@ impl Project {
         }
 
         let text = document.to_string();
-        replace_file(&path, &text)?;
+        replace_capped(&path, &text, MAX_MEGABYTES)?;
         self.document = document;
         self.seen = Some(text);
 
         Ok(())
     }
+}
+
+// What is read up to a limit is written up to it, or the file could not be opened again
+pub fn replace_capped(path: &Path, text: &str, max_megabytes: u64) -> Result<()> {
+    files::check_size(text.len(), max_megabytes)
+        .with_context(|| format!("cannot save {}", path.display()))?;
+
+    replace_file(path, text)
 }
 
 pub fn replace_file(path: &Path, text: &str) -> Result<()> {

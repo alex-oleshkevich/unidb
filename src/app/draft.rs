@@ -11,9 +11,24 @@ struct Origin {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ChosenTls {
-    mode: TlsMode,
+struct Chosen<T> {
+    value: T,
     is_for_local: bool,
+}
+
+impl<T: Copy> Chosen<T> {
+    fn new(value: T, host: &str) -> Self {
+        Self {
+            value,
+            is_for_local: is_local_host(host),
+        }
+    }
+
+    // What is too weak for a remote server counts there only when it was picked for one
+    fn at(self, host: &str, is_weak: impl Fn(T) -> bool) -> Option<Self> {
+        let holds = !self.is_for_local || is_local_host(host) || !is_weak(self.value);
+        holds.then_some(self)
+    }
 }
 
 // What a connection form says about safety. It follows the host until the user picks a value:
@@ -25,9 +40,11 @@ pub struct Draft {
     pub access: Access,
     // The saved connection or the last address, for a host that is typed back
     origin: Origin,
-    chosen_tls: Option<ChosenTls>,
-    is_kind_chosen: bool,
-    is_access_chosen: bool,
+    // Only a click goes below it, whatever is pasted and for whichever host
+    saved_tls: TlsMode,
+    chosen_tls: Option<Chosen<TlsMode>>,
+    chosen_kind: Option<Chosen<ConnectionKind>>,
+    chosen_access: Option<Chosen<Access>>,
 }
 
 impl Draft {
@@ -43,9 +60,10 @@ impl Draft {
                 access,
                 is_saved: true,
             },
+            saved_tls: tls,
             chosen_tls: None,
-            is_kind_chosen: false,
-            is_access_chosen: false,
+            chosen_kind: None,
+            chosen_access: None,
         }
     }
 
@@ -59,37 +77,38 @@ impl Draft {
 
     pub fn choose_tls(&mut self, host: &str, tls: TlsMode) {
         self.tls = tls;
-        self.chosen_tls = Some(ChosenTls {
-            mode: tls,
-            is_for_local: is_local_host(host),
-        });
+        self.chosen_tls = Some(Chosen::new(tls, host));
     }
 
-    // Off picked for this computer says nothing about another server
-    fn chosen_tls(&self, host: &str) -> Option<TlsMode> {
-        self.chosen_tls
-            .filter(|chosen| {
-                chosen.mode != TlsMode::Off || !chosen.is_for_local || is_local_host(host)
-            })
-            .map(|chosen| chosen.mode)
-    }
-
-    pub fn choose_kind(&mut self, kind: ConnectionKind) {
+    pub fn choose_kind(&mut self, host: &str, kind: ConnectionKind) {
         self.kind = kind;
-        self.is_kind_chosen = true;
-        self.access = kind.default_access();
-        self.is_access_chosen = true;
+        self.chosen_kind = Some(Chosen::new(kind, host));
+        self.choose_access(host, kind.default_access());
     }
 
-    pub fn choose_access(&mut self, access: Access) {
+    pub fn choose_access(&mut self, host: &str, access: Access) {
         self.access = access;
-        self.is_access_chosen = true;
+        self.chosen_access = Some(Chosen::new(access, host));
+    }
+
+    fn chosen_tls(&self, host: &str) -> Option<Chosen<TlsMode>> {
+        self.chosen_tls?.at(host, |tls| tls < TlsMode::Verified)
+    }
+
+    fn chosen_kind(&self, host: &str) -> Option<Chosen<ConnectionKind>> {
+        self.chosen_kind?
+            .at(host, |kind| kind.default_access() == Access::Write)
+    }
+
+    fn chosen_access(&self, host: &str) -> Option<Chosen<Access>> {
+        self.chosen_access?
+            .at(host, |access| access == Access::Write)
     }
 
     pub fn follow(&mut self, host: &str, has_files: bool) {
         let default = TlsMode::default_for(host);
         self.tls = if let Some(chosen) = self.chosen_tls(host) {
-            chosen
+            chosen.value
         } else if self.is_origin(host) {
             self.origin.tls
         } else if has_files {
@@ -107,24 +126,26 @@ impl Draft {
     // An address may ask for more than what the user picked or saved, and never for less
     pub fn paste(&mut self, host: &str, named_tls: Option<TlsMode>) {
         let chosen = self.chosen_tls(host);
-        let saved = self.is_saved(host).then_some(self.origin.tls);
-        let kept = chosen.or(saved);
+        let is_saved = self.is_saved(host);
         let asked = named_tls
-            .or(kept)
+            .or(chosen.map(|chosen| chosen.value))
+            .or(is_saved.then_some(self.origin.tls))
             .unwrap_or_else(|| TlsMode::default_for(host));
-        self.tls = kept.map_or(asked, |kept| asked.max(kept));
-        self.chosen_tls = chosen.map(|_| ChosenTls {
-            mode: self.tls,
-            is_for_local: is_local_host(host),
+        self.tls = asked.max(chosen.map_or(self.saved_tls, |chosen| chosen.value));
+        self.chosen_tls = chosen.map(|chosen| Chosen {
+            value: self.tls,
+            ..chosen
         });
 
         self.follow_kind(host);
+        self.chosen_kind = self.chosen_kind(host);
+        self.chosen_access = self.chosen_access(host);
         self.origin = Origin {
             host: host.to_string(),
             tls: self.tls,
             kind: self.kind,
             access: self.access,
-            is_saved: saved.is_some(),
+            is_saved,
         };
     }
 
@@ -132,22 +153,23 @@ impl Draft {
         let origin = &self.origin;
         let is_origin = self.is_origin(host);
 
-        if !self.is_kind_chosen {
-            let is_default = origin.kind == ConnectionKind::default_for(&origin.host);
-            self.kind = if !is_origin && (is_default || origin.kind == ConnectionKind::Local) {
-                ConnectionKind::default_for(host)
-            } else {
-                origin.kind
-            };
-        }
-        if !self.is_access_chosen {
-            let is_guarded =
-                origin.access == Access::ReadOnly && origin.kind.default_access() == Access::Write;
-            self.access = if is_origin || is_guarded {
-                origin.access
-            } else {
-                self.kind.default_access()
-            };
-        }
+        let is_default = origin.kind == ConnectionKind::default_for(&origin.host);
+        let is_guarded =
+            origin.access == Access::ReadOnly && origin.kind.default_access() == Access::Write;
+
+        self.kind = if let Some(chosen) = self.chosen_kind(host) {
+            chosen.value
+        } else if !is_origin && (is_default || origin.kind == ConnectionKind::Local) {
+            ConnectionKind::default_for(host)
+        } else {
+            origin.kind
+        };
+        self.access = if let Some(chosen) = self.chosen_access(host) {
+            chosen.value
+        } else if is_origin || is_guarded {
+            origin.access
+        } else {
+            self.kind.default_access()
+        };
     }
 }

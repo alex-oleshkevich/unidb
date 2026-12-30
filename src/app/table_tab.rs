@@ -219,7 +219,7 @@ impl TableTab {
         } = self.shown.as_ref()?;
         let hidden = identities.get(row).map_or(&[][..], Vec::as_slice);
         let sql = value_sql(table, engine, grid.columns(), cells, hidden, column)?;
-        let runtime = cx.global::<Runtime>().0.clone();
+        let runtime = cx.global::<Runtime>().clone();
         let reader = self.reader.clone();
         let connection = self.connection.clone();
         let login = self.login.clone();
@@ -565,7 +565,7 @@ impl TableTab {
                 }
             }
         }));
-        let runtime = cx.global::<Runtime>().0.clone();
+        let runtime = cx.global::<Runtime>().clone();
         let reader = self.reader.clone();
         let connection = self.connection.clone();
         let login = self.login.clone();
@@ -1116,7 +1116,7 @@ fn is_same(head: &Value, value: &Value) -> bool {
 
 async fn read(
     reader: SharedReader,
-    runtime: tokio::runtime::Handle,
+    runtime: Runtime,
     connection: Connection,
     login: Login,
     start: impl FnOnce(&Session) -> Run,
