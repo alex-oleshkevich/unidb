@@ -207,6 +207,15 @@ impl Opening {
         })
     }
 
+    // Opens the form of the first connection and saves it as it is
+    fn save_connection(&self, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| click(window, 79., MouseButton::Right, cx));
+        for key in ["down", "down", "enter"] {
+            self.press(key, cx);
+        }
+        self.with(cx, |window, cx| window.click("save", cx));
+    }
+
     fn is_online(&self, cx: &mut TestAppContext) -> bool {
         !self.sees("Reconnect", cx) && !self.sees("Connecting…", cx)
     }
@@ -2093,11 +2102,7 @@ fn a_saved_connection_does_not_repeat_a_page(cx: &mut TestAppContext) {
     );
     wait_until("the page is not read", || opening.sees("Stop", cx));
 
-    opening.with(cx, |window, cx| click(window, 79., MouseButton::Right, cx));
-    for key in ["down", "down", "enter"] {
-        opening.press(key, cx);
-    }
-    opening.with(cx, |window, cx| window.click("save", cx));
+    opening.save_connection(cx);
 
     let again =
         |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("again").is_some());
@@ -2114,6 +2119,33 @@ fn a_saved_connection_does_not_repeat_a_page(cx: &mut TestAppContext) {
     opening.filter("id = 1", cx);
     opening.wait_for("rows", cx, |window| {
         !window.find_all_by_label("1").is_empty()
+    });
+}
+
+// A page that was refused before it left waits for the reason to go, not for a click.
+// GIVEN the table "items" in a tab, which the tree does not have any more
+// WHEN the table is there again, and the connection is saved in its form as it was
+// THEN the rows are read without Reload
+#[gpui_kit::test]
+fn a_table_that_is_back_is_read_with_its_connection(cx: &mut TestAppContext) {
+    let opening = open_items(cx);
+    let run = |sql: &str| {
+        rusqlite::Connection::open(opening.root.path().join("till.db"))
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    };
+    run("drop table items; create table others (id integer)");
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("others", cx);
+    opening.press("escape", cx);
+    opening.with(cx, |window, cx| window.click("reload", cx));
+
+    run("create table items (id integer); insert into items values (7)");
+    opening.save_connection(cx);
+
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("7").is_empty()
     });
 }
 
