@@ -5,7 +5,7 @@ use futures_util::{StreamExt as _, stream};
 use secrecy::ExposeSecret as _;
 use tokio::time::timeout;
 use tokio_postgres::config::SslMode;
-use tokio_postgres::error::{ErrorPosition, Severity};
+use tokio_postgres::error::{ErrorPosition, Severity, SqlState};
 use tokio_postgres::types::Type;
 use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, Error, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -190,7 +190,9 @@ impl Postgres {
                 Err(error) => {
                     // Reading goes on until the server is ready again
                     while stream.next().await.is_some_and(|message| message.is_ok()) {}
-                    if droppable && sink.stopped() && !error.is_closed() {
+                    // Only the cancel sent above, not an error of the statement's own
+                    let is_dropped = error.code() == Some(&SqlState::QUERY_CANCELED);
+                    if droppable && sink.stopped() && is_dropped {
                         return Ok(None);
                     }
                     return Err(db_error(&error, sql));

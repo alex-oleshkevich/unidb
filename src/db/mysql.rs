@@ -25,6 +25,8 @@ pub struct Canceller {
 const ENDS_SESSION: [u16; 3] = [1053, 1927, 3169];
 // MariaDB gives the same number to a missing trigger
 const MYSQL_IDLE_TOO_LONG: &str = "4031";
+// What a statement stopped by KILL QUERY answers
+const QUERY_INTERRUPTED: u16 = 1317;
 
 // Never print these options: the driver puts the bytes of the key in their debug form
 fn ssl_opts(server: &Server) -> Result<Option<SslOpts>, DbError> {
@@ -179,12 +181,20 @@ impl MySql {
                     }
                 }
                 Ok(None) => break,
-                Err(Error::Server(_)) if droppable && sink.stopped() => return Ok(None),
+                Err(Error::Server(error))
+                    if droppable && sink.stopped() && error.code == QUERY_INTERRUPTED =>
+                {
+                    return Ok(None);
+                }
                 Err(error) => return Err(db_error(error, sql)),
             }
         }
         match result.drop_result().await {
-            Err(Error::Server(_)) if droppable && sink.stopped() => Ok(None),
+            Err(Error::Server(error))
+                if droppable && sink.stopped() && error.code == QUERY_INTERRUPTED =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(db_error(error, sql)),
             Ok(()) => Ok(None),
         }

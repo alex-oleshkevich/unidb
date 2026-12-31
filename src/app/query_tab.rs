@@ -823,7 +823,9 @@ impl QueryTab {
                 cx.notify();
             }),
             // A statement that others follow is closed by the session and can still fail
-            Event::LimitReached if self.dropped + index + 1 < self.total => {}
+            Event::LimitReached
+                if self.dropped + index + 1 < self.total
+                    || matches!(pane.state, RunState::Running { stopping: true, .. }) => {}
             Event::LimitReached => {
                 let has_room = pane.grid.read(cx).delegate().len() < ALL_ROWS;
                 match &pane.control {
