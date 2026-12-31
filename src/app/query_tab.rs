@@ -49,6 +49,7 @@ use crate::text;
 
 const PAGE: usize = 1_000;
 const ALL_ROWS: usize = 100_000;
+// Each result keeps up to a page of rows and more, so a long script keeps only its last ones
 const MAX_RESULTS: usize = 50;
 const TEXT_ROWS: usize = 10_000;
 // Of the text view and the messages view
@@ -91,6 +92,10 @@ pub struct QueryTab {
     needs_approval: bool,
     notice: Option<SharedString>,
     results: Vec<ResultPane>,
+    // Results of this run that made room for later ones
+    dropped: usize,
+    // Statements this run may send; Stop lowers it to those already sent
+    total: usize,
     shown: usize,
     view: View,
     // What the text view and the messages view show
@@ -182,6 +187,8 @@ impl QueryTab {
             needs_approval: entry.is_changed(),
             notice: None,
             results: Vec::new(),
+            dropped: 0,
+            total: 0,
             shown: 0,
             view: View::Rows,
             output,
@@ -628,7 +635,7 @@ impl QueryTab {
         self.start(cut(&text, ranges), window, cx);
     }
 
-    fn start(&mut self, mut queue: Vec<Statement>, window: &mut Window, cx: &mut Context<Self>) {
+    fn start(&mut self, queue: Vec<Statement>, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_running() || queue.is_empty() {
             return;
         }
@@ -657,17 +664,21 @@ impl QueryTab {
             });
         }
 
-        let is_cut = queue.len() > MAX_RESULTS;
-        queue.truncate(MAX_RESULTS);
         let count = queue.len();
+        self.dropped = 0;
+        self.total = count;
         self.results = queue
             .iter()
+            .take(MAX_RESULTS)
             .map(|statement| ResultPane::new(statement.clone(), window, cx))
             .collect();
         self.shown = 0;
         self.menu = None;
         self._fix = None;
-        self.notice = is_cut.then(|| format!("Only the first {count} statements run").into());
+        self.notice = (count > MAX_RESULTS).then(|| {
+            let count = grouped(count);
+            format!("{count} statements, only the last {MAX_RESULTS} results are kept").into()
+        });
         self.editor.update(cx, |editor, cx| {
             if let Some(diagnostics) = editor.diagnostics_mut() {
                 diagnostics.clear();
@@ -714,13 +725,20 @@ impl QueryTab {
                 return;
             }
 
-            for (index, Statement { sql, .. }) in queue.into_iter().enumerate() {
-                let mut run = if index + 1 < count {
+            for (number, statement) in queue.into_iter().enumerate() {
+                let index = number.min(MAX_RESULTS - 1);
+                let sql = statement.sql.clone();
+                let mut run = if number + 1 < count {
                     session.run_closed(sql, PAGE)
                 } else {
                     session.run(sql, PAGE)
                 };
                 let started = this.update_in(cx, |this, window, cx| {
+                    if number > index {
+                        this.results.remove(0);
+                        this.results.push(ResultPane::new(statement, window, cx));
+                        this.dropped += 1;
+                    }
                     let was_stopped = matches!(
                         this.results[index].state,
                         RunState::Running { stopping: true, .. }
@@ -754,7 +772,7 @@ impl QueryTab {
                             end: End::Complete { .. },
                             ..
                         } | RunState::Closed { .. }
-                    );
+                    ) && number + 1 < this.total;
                     if !goes_on {
                         this.keep(index + 1, window, cx);
                     }
@@ -823,7 +841,7 @@ impl QueryTab {
 
     fn finished(&mut self, index: usize, end: End, window: &mut Window, cx: &mut Context<Self>) {
         // Only the last statement of a run is held open at the limit
-        let is_last = index + 1 == self.results.len();
+        let is_last = self.dropped + index + 1 == self.total;
         let offer = match &end {
             End::Failed(error) => self.open_on_offer(error, cx),
             _ => None,
@@ -1042,7 +1060,7 @@ impl QueryTab {
                     return text;
                 }
                 if is_numbered {
-                    text.push_str(&format!("{}: ", index + 1));
+                    text.push_str(&format!("{}: ", self.dropped + index + 1));
                 }
                 text.push_str(message);
                 text.push('\n');
@@ -1056,6 +1074,11 @@ impl QueryTab {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        let is_sent = |pane: &ResultPane| matches!(pane.state, RunState::Running { .. });
+        // The running statement can finish before the server hears of it, and the next must not start
+        if let Some(index) = self.results.iter().position(is_sent) {
+            self.total = self.dropped + index + 1;
+        }
         for pane in &mut self.results {
             if let RunState::Running { stopping, .. } = &mut pane.state {
                 *stopping = true;
@@ -1339,7 +1362,7 @@ impl QueryTab {
         let numbers = (self.results.len() > 1).then(|| {
             segments(
                 "results",
-                (1..=self.results.len()).map(|number| number.to_string()),
+                (1..=self.results.len()).map(|number| (self.dropped + number).to_string()),
                 self.shown,
                 cx,
                 |this: &mut Self, index, window, cx| {
