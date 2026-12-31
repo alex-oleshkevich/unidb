@@ -12,6 +12,7 @@ directories = "6.0.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "tree-sitter", "tree-sitter-sql"] }
 hex = "0.4.3"
+jiff = "1.1.1"
 keyring = "4.2.0"
 keyring-core = "1.1.1"
 lsp-types = "0.97.0"

@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::db::{Cell, Column, Row};
@@ -35,6 +37,8 @@ pub fn shown(cell: &Cell) -> String {
 pub struct CellStyle {
     null: String,
     is_grouped: bool,
+    // None for the time as the server writes it
+    zone: Option<TimeZone>,
 }
 
 impl Default for CellStyle {
@@ -48,16 +52,33 @@ impl CellStyle {
         Self {
             null: settings.text(Setting::NullText),
             is_grouped: settings.is_on(Setting::ThousandsSeparator),
+            zone: (settings.text(Setting::Dates) == "local").then(TimeZone::system),
         }
     }
 
-    pub fn shown(&self, cell: &Cell) -> String {
+    pub fn shown(&self, cell: &Cell, type_name: &str) -> String {
         match cell {
             Cell::Null => self.null.clone(),
             Cell::Number(text) if self.is_grouped => grouped_number(&line(text)),
+            Cell::Text(text) if type_name == "timestamptz" => self
+                .zone
+                .as_ref()
+                .and_then(|zone| local_time(text, zone))
+                .unwrap_or_else(|| shown(cell)),
             cell => shown(cell),
         }
     }
+}
+
+// None for infinity and for years no calendar here has
+pub fn local_time(text: &str, zone: &TimeZone) -> Option<String> {
+    let time: Timestamp = text.parse().ok()?;
+
+    Some(
+        time.to_zoned(zone.clone())
+            .strftime("%Y-%m-%d %H:%M:%S%.f%:z")
+            .to_string(),
+    )
 }
 
 // 1e9, NaN and the like stay as they are

@@ -229,8 +229,9 @@ impl Grid {
 
         self.style = style;
         for row in self.rows.iter().take(MEASURED_ROWS) {
-            for (cell, current) in row.iter().zip(&mut self.widths) {
-                *current = current.max(width(self.style.shown(cell).chars().count()));
+            for ((cell, column), current) in row.iter().zip(&self.columns).zip(&mut self.widths) {
+                let text = self.style.shown(cell, &column.type_name);
+                *current = current.max(width(text.chars().count()));
             }
         }
 
@@ -245,8 +246,9 @@ impl Grid {
         };
         let widths = self.widths.clone();
         for row in rows.iter().take(measured) {
-            for (cell, current) in row.iter().zip(&mut self.widths) {
-                *current = current.max(width(self.style.shown(cell).chars().count()));
+            for ((cell, column), current) in row.iter().zip(&self.columns).zip(&mut self.widths) {
+                let text = self.style.shown(cell, &column.type_name);
+                *current = current.max(width(text.chars().count()));
             }
         }
         self.rows.extend(rows.into_iter().map(Arc::new));
@@ -402,6 +404,14 @@ impl Grid {
                         .child(arrow)
                 })),
         )
+    }
+
+    fn written(&self, shown_column: usize, cell: &Cell) -> String {
+        let type_name = self
+            .data_column(shown_column)
+            .map_or("", |index| self.columns[index].type_name.as_str());
+
+        self.style.shown(cell, type_name)
     }
 
     fn is_number(&self, index: usize) -> bool {
@@ -563,7 +573,7 @@ impl TableDelegate for Grid {
         };
         text.text_color(color)
             .when(matches!(cell, Cell::Null), |text| text.italic())
-            .child(self.style.shown(cell))
+            .child(self.written(column, cell))
     }
 
     fn render_empty(
@@ -579,7 +589,7 @@ impl TableDelegate for Grid {
 
     fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {
         self.cell(row, column)
-            .map(|cell| self.style.shown(cell).into())
+            .map(|cell| self.written(column, cell).into())
     }
 
     fn cell_text(&self, row: usize, column: usize, _: &App) -> String {

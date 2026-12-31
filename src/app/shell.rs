@@ -29,7 +29,7 @@ use rever_ui::{
 
 use super::connection_form::{ConnectionForm, FormEvent};
 use super::controls::{heading, menu_item, normal, small, text_input};
-use super::dialogs::{Changed, DialogEvent, SaveAs, SignIn};
+use super::dialogs::{Changed, DialogEvent, SaveAs, SignIn, ValueDialog};
 use super::finder::{Finder, FinderEvent, Found, Pick};
 use super::frame_stats::FrameStats;
 use super::preferences::Preferences;
@@ -134,6 +134,7 @@ enum Overlay {
     SaveAs(Entity<SaveAs>),
     Changed(Entity<Changed>),
     SignIn(Entity<SignIn>),
+    Value(Entity<ValueDialog>),
     Finder(Entity<Finder>),
 }
 
@@ -1448,7 +1449,31 @@ impl Shell {
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
+    fn show_value(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let in_dialog = self.settings.read(cx).text(Setting::LongValues) == "dialog";
+        if in_dialog && self.overlay.is_none() {
+            let previous = self.close_menu(window, cx);
+            let dialog = cx.new(|cx| ValueDialog::new(self.value_panel.clone(), window, cx));
+            let subscription = cx.subscribe_in(
+                &dialog,
+                window,
+                |this, _, _: &DialogEvent<()>, window, cx| this.close_overlay(window, cx),
+            );
+            self.set_overlay(Overlay::Value(dialog), subscription, previous, cx);
+        } else if !in_dialog && !self.workbench.read(cx).panels().right.open {
+            self.toggle_value(window, cx);
+        }
+        self.value_panel
+            .update(cx, |panel, cx| panel.show_value(window, cx));
+    }
+
     fn toggle_value(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The close button of the panel, which the dialog shows too
+        if matches!(self.overlay, Some((Overlay::Value(_), _))) {
+            self.close_overlay(window, cx);
+            return;
+        }
+
         self.toggle_side(Side::Right, window, cx);
         self.fit_tree(window, cx);
         cx.notify();
@@ -2776,12 +2801,14 @@ impl Render for Shell {
         let title = self.title(window, cx);
         let bottom_max = window.viewport_size().height;
         let tree = self.tree(cx);
+        let is_value_apart = matches!(self.overlay, Some((Overlay::Value(_), _)));
         let overlay: Option<(AnyView, bool)> =
             self.overlay.as_ref().map(|(overlay, _)| match overlay {
                 Overlay::Form(view) => (view.clone().into(), true),
                 Overlay::SaveAs(view) => (view.clone().into(), true),
                 Overlay::Changed(view) => (view.clone().into(), true),
                 Overlay::SignIn(view) => (view.clone().into(), true),
+                Overlay::Value(view) => (view.clone().into(), true),
                 Overlay::Finder(view) => (view.clone().into(), false),
             });
 
@@ -2838,11 +2865,7 @@ impl Render for Shell {
                 this.toggle_value(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ShowValue, window, cx| {
-                if !this.workbench.read(cx).panels().right.open {
-                    this.toggle_value(window, cx);
-                }
-                this.value_panel
-                    .update(cx, |panel, cx| panel.show_value(window, cx));
+                this.show_value(window, cx);
             }))
             .child(title)
             .child(
@@ -2854,7 +2877,8 @@ impl Render for Shell {
                     div()
                         .track_focus(&self.value_focus)
                         .size_full()
-                        .child(self.value_panel.clone()),
+                        // One view has one place: the dialog has it for as long as it is open
+                        .when(!is_value_apart, |side| side.child(self.value_panel.clone())),
                     bottom_max,
                     cx,
                 )),

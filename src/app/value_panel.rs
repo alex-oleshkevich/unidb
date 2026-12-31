@@ -566,7 +566,7 @@ impl ValuePanel {
                     .p(px(10.))
                     .italic()
                     .text_color(palette.faint)
-                    .child(self.style.shown(&Cell::Null)),
+                    .child(self.style.shown(&Cell::Null, "")),
             ),
             Content::Text { .. } => body
                 .on_prepaint({
@@ -624,6 +624,7 @@ impl ValuePanel {
             range
                 .filter_map(|column| {
                     let name = short(&rows.columns()[column].name);
+                    let type_name = &rows.columns()[column].type_name;
                     let cell = rows.row(place.row)?.get(column)?;
                     let is_faint = matches!(cell, Cell::Null | Cell::Bytes { .. });
                     let this = this.clone();
@@ -662,7 +663,7 @@ impl ValuePanel {
                                             palette.text
                                         })
                                         .when(matches!(cell, Cell::Null), |text| text.italic())
-                                        .child(style.shown(cell)),
+                                        .child(style.shown(cell, type_name)),
                                 ),
                         )
                         .on_click(move |_, window, cx| {

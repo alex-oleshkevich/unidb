@@ -41,7 +41,7 @@ const MAX_PROJECTS: usize = 100;
 const FIRST_FONT: &str = "Default";
 
 // Until each of them does something, the window does not show it
-const NOT_READY: [Setting; 3] = [Setting::ExportFolder, Setting::LongValues, Setting::Dates];
+const NOT_READY: [Setting; 1] = [Setting::ExportFolder];
 
 #[derive(Clone)]
 pub struct OpenProject {
