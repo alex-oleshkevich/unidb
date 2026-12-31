@@ -246,6 +246,29 @@ async fn a_closed_result_keeps_the_write() {
     );
 }
 
+// A write that fails after its result was closed is told, so that nothing runs after it.
+// GIVEN a unique constraint that is checked at the end of the statement's transaction
+// WHEN an insert breaks it, returns 5000 rows and the result closes at 10
+// THEN the run ends with the server's error and the table stays empty
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_closed_result_tells_of_a_failed_write() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    let table = "create table once (n int unique deferrable initially deferred)";
+    for sql in ["drop table if exists once", table] {
+        assert!(all(&session, sql).await.is_complete(), "{sql}");
+    }
+
+    let sql = "insert into once select n / 2 from generate_series(1, 5000) n returning n";
+    let seen = finish(&mut session.run_closed(sql, 10)).await;
+
+    assert!(matches!(seen.end, Some(End::Failed(_))), "{:?}", seen.end);
+    assert_eq!(
+        all(&session, "select count(*) from once").await.texts(),
+        [["0"]]
+    );
+}
+
 // A refused password is told apart from a server that does not answer.
 // GIVEN a server that wants a password
 // WHEN a session opens with none and with a wrong one
