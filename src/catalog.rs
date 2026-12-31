@@ -394,7 +394,7 @@ const SQLITE: Queries = Queries {
     current_schema: "select 'main'",
     columns: "select 'main', t.name, t.type, null, c.name, lower(c.type),
        case when c.\"notnull\" = 0 and c.pk = 0 then 1 else 0 end,
-       nullif(c.pk, 0), null, (select 1 - l.wr from pragma_table_list(t.name) l), null, null,
+       nullif(c.pk, 0), null, (select l.wr = 0 and l.type <> 'view' from pragma_table_list(t.name) l), null, null,
        exists (select 1 from pragma_table_xinfo(t.name) h where h.hidden = 1)
 from sqlite_schema t left join pragma_table_xinfo(t.name) c on c.hidden <> 1
 where t.type in ('table', 'view') and t.name not like 'sqlite\\_%' escape '\\'

@@ -8,6 +8,7 @@ use unidb::db::{Access, Engine, Session, Target};
 // GIVEN customers, orders that point at them without naming the column, and a view
 // WHEN the catalog is read
 // THEN it lists customers and orders as tables and paid as a view
+// AND only the tables have a row id
 // AND orders.customer_id points at customers.id
 // AND orders.id is the primary key and orders.note may be NULL
 #[tokio::test(flavor = "multi_thread")]
@@ -32,14 +33,14 @@ async fn reads_a_sqlite_schema() {
     let tables: Vec<_> = catalog
         .tables
         .iter()
-        .map(|table| (table.name.as_str(), table.kind))
+        .map(|table| (table.name.as_str(), table.kind, table.has_rowid))
         .collect();
     assert_eq!(
         tables,
         [
-            ("customers", ObjectKind::Table),
-            ("orders", ObjectKind::Table),
-            ("paid", ObjectKind::View),
+            ("customers", ObjectKind::Table, true),
+            ("orders", ObjectKind::Table, true),
+            ("paid", ObjectKind::View, false),
         ]
     );
     let [id, note, customer_id] = &catalog.tables[1].columns[..] else {

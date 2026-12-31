@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
@@ -64,6 +64,8 @@ struct Shown {
     page: Page,
     // As it was when the rows were read; the tree can know a newer one
     table: Table,
+    // The tree it was read with
+    catalog: Weak<Catalog>,
     // The cells of `identity`, for each row
     identities: Vec<Row>,
     rows: usize,
@@ -496,14 +498,19 @@ impl TableTab {
 
     // Of a column newer than the tree nothing is known, and only PostgreSQL can refuse
     fn can_sort(&self, name: &str) -> bool {
-        self.table
+        let engine = self.connection.target.engine();
+        let catalog = self.catalog();
+        // The tree can be newer than the rows
+        let table = catalog
+            .as_ref()
+            .and_then(|catalog| catalog.table(engine, &self.table.schema, &self.table.name))
+            .unwrap_or(&self.table);
+
+        table
             .columns
             .iter()
             .find(|column| column.name == name)
-            .map_or(
-                self.connection.target.engine() != Engine::Postgres,
-                |column| column.has_order,
-            )
+            .map_or(engine != Engine::Postgres, |column| column.has_order)
     }
 
     fn set_order(&mut self, order: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -575,12 +582,14 @@ impl TableTab {
         };
 
         if engine == Engine::Sqlite {
+            // A column of rows older than the tree can be gone by now
+            let is_current = self
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.catalog.as_ptr() == Arc::as_ptr(&catalog));
             let grid = self.grid.read(cx).delegate();
-            let shown: Vec<String> = grid
-                .columns()
-                .iter()
-                .map(|column| column.name.clone())
-                .collect();
+            let columns = if is_current { grid.columns() } else { &[] };
+            let shown: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
             if let Some(error) = misread_name(&sql, &page, &self.table, &shown) {
                 self.refuse(error, &sql, page, cx);
                 return;
@@ -608,13 +617,14 @@ impl TableTab {
         let reader = self.reader.clone();
         let connection = self.connection.clone();
         let login = self.login.clone();
+        let catalog = Arc::downgrade(&catalog);
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
             let text = sql.text.clone();
             let run = |session: &Session| session.run_closed(text, PAGE_ROWS + 1);
             let result = read(reader, runtime, connection, login, run).await;
             this.update_in(cx, |this, window, cx| match result {
-                Ok((columns, rows)) => {
-                    this.show(page, columns, rows, since.elapsed().as_millis(), window, cx);
+                Ok(read) => {
+                    this.show(page, read, catalog, since.elapsed().as_millis(), window, cx);
                 }
                 Err(error) => this.refuse(error, &sql, page, cx),
             })
@@ -635,8 +645,8 @@ impl TableTab {
     fn show(
         &mut self,
         page: Page,
-        mut columns: Vec<Column>,
-        mut rows: Vec<Row>,
+        (mut columns, mut rows): (Vec<Column>, Vec<Row>),
+        catalog: Weak<Catalog>,
         millis: u128,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -692,6 +702,7 @@ impl TableTab {
         self.shown = Some(Shown {
             page,
             table: self.table.clone(),
+            catalog,
             identities,
             rows: count,
             has_next,

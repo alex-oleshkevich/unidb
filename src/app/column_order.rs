@@ -35,12 +35,14 @@ impl ColumnOrder {
         let selected = grid
             .selected
             .map_or(0, |(_, place)| place.saturating_sub(1));
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_item(selected);
 
         Self {
             tab,
             selected,
             focus,
-            scroll: ScrollHandle::new(),
+            scroll,
         }
     }
 
