@@ -62,7 +62,7 @@ impl SharedReader {
         Ok(shared.insert(Rc::new(session)).clone())
     }
 
-    // A server that went away without a word leaves a session that never answers
+    // Drops a session that never answers; true when one is left, though it may be closed
     pub async fn drop_silent(&self, patience: impl FnOnce() -> Task<()>) -> bool {
         let Some(session) = self.slot.lock().await.clone() else {
             return false;
@@ -72,10 +72,10 @@ impl SharedReader {
         let answer = async { while run.next().await.is_some() {} };
         tokio::select! {
             biased;
-            () = answer => false,
+            () = answer => true,
             () = patience() => {
                 self.forget(&session).await;
-                true
+                false
             }
         }
     }

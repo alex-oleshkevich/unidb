@@ -578,15 +578,12 @@ impl TableTab {
 
     // Shows the same page again; text typed since then waits for Enter
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let page = match (&self.load, &self.shown) {
-            (
-                Load::Failed {
-                    lost: Some(page), ..
-                },
-                _,
-            ) => page.clone(),
-            (Load::Failed { .. }, _) | (_, None) => self.page(0, cx),
-            (_, Some(shown)) => shown.page.clone(),
+        let page = match &self.load {
+            Load::Failed {
+                lost: Some(page), ..
+            } => page.clone(),
+            Load::Failed { .. } | Load::Stopped => self.page(0, cx),
+            _ => self.sent_page().clone(),
         };
         self.load(page, window, cx);
     }

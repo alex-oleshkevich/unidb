@@ -1525,7 +1525,7 @@ fn a_lost_page_is_read_when_the_server_is_back(cx: &mut TestAppContext) {
 
 // Reload asks for the lost page again, not for text that was never sent.
 // GIVEN the table "items" in a tab, and "id = 1" lost with the server
-// WHEN "id = 2" is typed but not sent, the server comes back, and Reload is clicked
+// WHEN "id = 2" is typed but not sent, the server comes back, and Reload is clicked twice
 // THEN the tab reads the rows of "id = 1"
 // AND the connection is not offline any more
 #[gpui_kit::test]
@@ -1539,7 +1539,10 @@ fn a_reload_sends_the_lost_page(cx: &mut TestAppContext) {
     opening.type_filter("id = 2", cx);
 
     fs::write(&file, content).unwrap();
-    opening.with(cx, |window, cx| window.click("reload", cx));
+    opening.with(cx, |window, cx| {
+        window.click("reload", cx);
+        window.click("reload", cx);
+    });
 
     wait_until("still offline", || opening.is_online(cx));
     assert_eq!(opening.saved_filter(cx), "id = 1");

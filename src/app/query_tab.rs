@@ -1051,8 +1051,12 @@ impl QueryTab {
         self.refresh_output(window, cx);
     }
 
+    fn is_last(&self, index: usize) -> bool {
+        self.dropped + index + 1 == self.total
+    }
+
     fn receive(&mut self, index: usize, event: Event, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(event, Event::Columns(_)) {
+        if matches!(event, Event::Columns(_)) && self.is_last(index) {
             self.recheck(Heard::Answer, window, cx);
         }
         let pane = &mut self.results[index];
@@ -1085,7 +1089,7 @@ impl QueryTab {
 
     fn finished(&mut self, index: usize, end: End, window: &mut Window, cx: &mut Context<Self>) {
         // Only the last statement of a run is held open at the limit, and Stop makes another one last
-        let is_held = self.dropped + index + 1 == self.total
+        let is_held = self.is_last(index)
             && !matches!(
                 self.results[index].state,
                 RunState::Running { stopping: true, .. }
@@ -1096,9 +1100,11 @@ impl QueryTab {
         };
         match &end {
             End::Failed(error) => self.recheck(Heard::of(error), window, cx),
-            End::Complete { .. } | End::Stopped => self.recheck(Heard::Answer, window, cx),
+            End::Complete { .. } | End::Stopped if self.is_last(index) => {
+                self.recheck(Heard::Answer, window, cx);
+            }
             // It can be cancelled before it is sent
-            End::Cancelled => {}
+            _ => {}
         }
         let pane = &mut self.results[index];
         pane.control = None;

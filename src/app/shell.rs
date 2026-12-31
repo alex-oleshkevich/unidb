@@ -56,7 +56,7 @@ use super::{
 use crate::browse::Page;
 use crate::catalog::{Catalog, Table};
 use crate::completion::quoted;
-use crate::db::{Access, DbError, Password, Target};
+use crate::db::{Access, DbError, Engine, Password, Target};
 use crate::files;
 use crate::layout::{Layout, LayoutFile, SavedPanel, SavedTab};
 use crate::local::{Approval, KnownProject, Local, State};
@@ -634,7 +634,6 @@ impl Shell {
 
         let runtime = cx.global::<Runtime>().clone();
         let entry = &mut self.entries[index];
-        let had_session = matches!(entry.schema, Schema::Loaded { .. });
         entry.schema = Schema::Loading;
         entry.is_reached = false;
         let connection = entry.connection.clone();
@@ -654,11 +653,10 @@ impl Shell {
                 loaded.map(Arc::new)
             };
             let patience = || cx.background_executor().timer(SILENCE);
-            let was_silent = reader.drop_silent(patience).await;
+            let had_session = reader.drop_silent(patience).await;
             let mut loaded = load().await;
             // The session was open before, and the server may have closed it since
-            if had_session && !was_silent && matches!(&loaded, Err(error) if error.connection_lost)
-            {
+            if had_session && matches!(&loaded, Err(error) if error.connection_lost) {
                 loaded = load().await;
             }
             this.update_in(cx, |this, window, cx| {
@@ -684,7 +682,10 @@ impl Shell {
                     && !error.is_login_refused()
                 {
                     entry.offline = Some(error.clone());
-                    entry.reader.give_up();
+                    // A server that refuses a new session can still be busy with a page
+                    if error.code.is_none() || engine == Engine::Sqlite {
+                        entry.reader.give_up();
+                    }
                 }
                 let is_outdated = entry.offline.is_some() && entry.is_reached;
                 if matches!(entry.schema, Schema::Loaded { .. }) && entry.approval.is_none() {
