@@ -998,7 +998,7 @@ fn a_restart_brings_the_tabs_back(cx: &mut TestAppContext) {
 // A file deleted between two runs leaves its text in the tab.
 // GIVEN "a.sql" with "select 1", open and not changed
 // WHEN it is deleted while the program does not run
-// THEN the tab has "select 1", closing it asks to save, and Save writes the file again
+// THEN the tab has "select 1", closing it asks to save, and Save writes the file again and lists it
 #[gpui_kit::test]
 fn a_lost_file_keeps_its_last_text(cx: &mut TestAppContext) {
     let mut opening = open_queries(SQLITE_FILE, &[("a.sql", "select 1")], cx);
@@ -1015,6 +1015,7 @@ fn a_lost_file_keeps_its_last_text(cx: &mut TestAppContext) {
     opening.with(cx, |_, _| {});
     let path = opening.root.path().join("queries/a.sql");
     assert_eq!(fs::read_to_string(path).unwrap(), "select 1");
+    assert!(opening.sees("a.sql", cx));
 }
 
 // The layout of the window comes back, and the setting turns all of it off.

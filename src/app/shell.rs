@@ -1937,6 +1937,14 @@ impl Shell {
         cx.notify();
     }
 
+    pub fn list_query(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Err(place) = self.queries.binary_search(&path) {
+            self.queries.insert(place, path);
+            self.build_queries(cx);
+            cx.notify();
+        }
+    }
+
     fn mark_query(&mut self, cx: &mut Context<Self>) {
         let row = self
             .tabs

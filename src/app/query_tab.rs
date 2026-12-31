@@ -340,6 +340,7 @@ impl QueryTab {
                         this.is_dirty = this.editor.read(cx).value() != text;
                         this.saved = text;
                         this.notice = None;
+                        this.list(cx);
                         if closes && !this.is_dirty() {
                             this.close(window, cx);
                         }
@@ -353,6 +354,20 @@ impl QueryTab {
         .detach();
 
         true
+    }
+
+    // The file could be gone, and is back in its folder now
+    fn list(&self, cx: &mut Context<Self>) {
+        let Source::File(path) = &self.source else {
+            return;
+        };
+        let (shell, path) = (self.shell.clone(), path.clone());
+        // The window reads this tab to mark its row
+        cx.defer(move |cx| {
+            shell
+                .update(cx, |shell, cx| shell.list_query(path, cx))
+                .ok();
+        });
     }
 
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
