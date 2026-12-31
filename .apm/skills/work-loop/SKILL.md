@@ -1,6 +1,6 @@
 ---
 name: work-loop
-description: How to carry a change in unidb from start to hand-back. Group related tasks into batches, build and verify each batch together, lint and test, run the real app, security-review what touches secrets, read-only mode or the network, get an independent review, fix the cause of every finding, iterate at most three times, then stop for the user. Use for every implementation task, before writing the first line, when briefing or doing a review, when fixing a finding, and before saying anything is done.
+description: How to carry a change in unidb from start to hand-back. Group related tasks into batches, build and verify each batch together, lint and test, run the real app, security-review what touches secrets, read-only mode or the network, get an independent review, fix the cause of every finding, iterate at most three times. Use for every implementation task, before writing the first line, when briefing or doing a review, when fixing a finding, and before saying anything is done.
 ---
 
 # Work loop
@@ -21,7 +21,8 @@ in any format"). For each rule write down:
 - the check that fails when it breaks: a test over the whole grid, or a live measurement at the
   limit, not in the middle of it.
 
-A rule with no single place is a design problem. Solve it before building on it.
+A rule with no single place is a design problem. Solve it before building on it. The grid is for
+rules about data, writing and safety; the label of a button needs none.
 
 ## 2. Build the batch
 
@@ -85,12 +86,16 @@ Then run steps 3 and 4 again on the whole batch. **At most three rounds**, and:
 
 - A finding with the cause of an earlier one means that cause was never fixed. Stop patching and
   change the design of that part.
-- The reviewer reads the last fixes too. Code nobody reviewed is not ready.
+- After the last round the same reviewer checks only the diff of its fixes: the cause is gone, no
+  neighbour is left, nothing new broke. This is a check, not another round, but without it the code
+  is not ready.
+- A small finding that breaks no criterion becomes a Denrei issue and holds nothing up.
 
 ## 6. Hand back
 
-- **Not approved after three rounds: stop.** It is not ready. Report what fails, the cause, what was
-  tried and your best hypothesis, and let the user decide.
+- **Stop and ask the user** only if, after the last check, something serious is left (data lost or
+  damaged, a way past read-only, a hang) or a cause that was already fixed came back. Report what
+  fails, the cause, what was tried and your best hypothesis.
 - **Clean round: report.** The changed files, what each round found and fixed, the evidence from
   the final round, and the manual list. Fix any document the change made false. Commit only when
   the user asks.
