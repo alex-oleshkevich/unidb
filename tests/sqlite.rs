@@ -4,7 +4,7 @@ use common::{all, finish, to_limit};
 use tempfile::TempDir;
 use unidb::catalog::Catalog;
 use unidb::completion::table_fix;
-use unidb::db::{Access, Cell, End, Engine, MAX_VALUE_BYTES, Session, Target};
+use unidb::db::{Access, Cell, End, Engine, LongValues, MAX_VALUE_BYTES, Session, Target};
 
 async fn shop(access: Access) -> (TempDir, Session) {
     let dir = tempfile::tempdir().unwrap();
@@ -289,6 +289,26 @@ async fn a_query_keeps_long_values() {
     };
     assert_eq!(whole.len(), 200_000);
     assert_eq!((head.len(), *len), (MAX_VALUE_BYTES, 9_437_184));
+}
+
+// The results of several statements stay in memory together, so they share what long values take.
+// GIVEN room for 300,000 bytes of long values
+// WHEN two statements of one run select a text of 200,000 characters each
+// THEN the first is whole and the second is cut
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_share_the_room_for_long_values() {
+    let (_dir, session) = shop(Access::ReadOnly).await;
+    let sql = "select printf('%.200000c', 'x')";
+    let long = LongValues::new(300_000);
+
+    let first = finish(&mut session.run_closed(sql, 10, &long)).await;
+    let second = finish(&mut session.run_sharing(sql, 10, &long)).await;
+
+    assert!(matches!(&first.rows[0][0], Cell::Text(text) if text.len() == 200_000));
+    assert!(matches!(
+        &second.rows[0][0],
+        Cell::CutText { len: 200_000, .. }
+    ));
 }
 
 // Long values of one result can not take all the memory.

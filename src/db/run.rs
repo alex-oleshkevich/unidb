@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -125,6 +126,24 @@ impl Messages {
     }
 }
 
+// How many bytes of long values the results that share it may still keep
+#[derive(Clone)]
+pub struct LongValues(Arc<AtomicUsize>);
+
+impl LongValues {
+    pub fn new(bytes: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(bytes)))
+    }
+
+    fn take(&self, bytes: usize) -> bool {
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_ok()
+    }
+}
+
 pub struct Run {
     events: mpsc::Receiver<Event>,
     more: mpsc::Sender<()>,
@@ -185,8 +204,7 @@ impl Run {
 
 pub(super) struct Sink {
     cell_bytes: usize,
-    // How much of longer values the whole run may still keep
-    spare_bytes: usize,
+    long: LongValues,
     events: mpsc::Sender<Event>,
     more: mpsc::Receiver<()>,
     cancelled: watch::Receiver<bool>,
@@ -203,7 +221,7 @@ pub(super) fn channel(
     limit: usize,
     hold: Duration,
     cell_bytes: usize,
-    spare_bytes: usize,
+    long: LongValues,
 ) -> (Run, Sink, watch::Receiver<bool>) {
     // One row of whole long values can be a batch of many megabytes
     let batches = if cell_bytes > BATCH_BYTES {
@@ -223,7 +241,7 @@ pub(super) fn channel(
     };
     let sink = Sink {
         cell_bytes,
-        spare_bytes,
+        long,
         events,
         more: wait_more,
         cancelled: cancelled.clone(),
@@ -252,11 +270,10 @@ impl Sink {
     // How many bytes of a value to keep
     pub fn cap(&mut self, len: usize) -> usize {
         let whole = len.min(MAX_VALUE_BYTES);
-        if whole <= self.cell_bytes || whole > self.spare_bytes {
+        if whole <= self.cell_bytes || !self.long.take(whole) {
             return self.cell_bytes;
         }
 
-        self.spare_bytes -= whole;
         whole
     }
 

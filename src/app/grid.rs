@@ -19,7 +19,6 @@ use super::{MarkAll, MarkDown, MarkLeft, MarkRight, MarkUp};
 
 use crate::db::{self, Cell, Row};
 pub use crate::export::is_whole;
-use crate::export::{unique, write_json};
 pub use crate::text::shown;
 use crate::value::is_number;
 
@@ -262,16 +261,26 @@ impl Grid {
         });
     }
 
-    // The selection stays on its column, or on the next one when that is hidden
+    // The selection stays on its columns. When one end of it is hidden it shrinks, and a single
+    // column gives way to the next one
     fn reorder(&mut self, change: impl FnOnce(&mut Self)) {
-        let [selected, anchor] = [self.selected, self.anchor]
-            .map(|cell| cell.and_then(|(_, place)| self.data_column(place)));
+        let ends = [self.selected, self.anchor].map(|cell| cell.map(|(_, place)| place));
+        let columns = ends.map(|place| self.data_column(place?));
         change(self);
-        for (cell, column) in [(&mut self.selected, selected), (&mut self.anchor, anchor)] {
-            if let Some((_, place)) = cell {
-                let moved = self.order.iter().position(|next| Some(*next) == column);
-                *place = moved.map_or((*place).min(self.order.len()), |place| place + 1);
-            }
+
+        let [selected, anchor] = columns.map(|column| self.shown_place(column?));
+        if let Some((_, place)) = &mut self.selected {
+            let is_last = ends[1].is_some_and(|other| other < *place);
+            let next = (*place - usize::from(is_last)).min(self.order.len());
+            *place = selected.unwrap_or(next);
+        }
+        if let Some((_, place)) = &mut self.anchor {
+            let is_last = ends[0].is_some_and(|other| other < *place);
+            let next = (*place - usize::from(is_last)).min(self.order.len());
+            *place = anchor.unwrap_or(next);
+        }
+        if selected.is_none() && anchor.is_none() {
+            self.anchor = None;
         }
     }
 
@@ -382,27 +391,18 @@ impl Grid {
         self.rows.get(row)?.get(column)
     }
 
-    // Written on another thread, because a row can hold many megabytes
-    pub fn row_json(&self, row: usize) -> Option<impl FnOnce() -> Option<String> + use<>> {
-        let row = self.rows.get(row)?.clone();
-        let names = unique(self.columns.iter().map(|column| column.name.as_str()));
-        // Half a value must not pass for the whole one
-        if !row.iter().all(is_whole) {
-            return None;
-        }
-
-        Some(move || {
-            let mut json = Vec::new();
-            write_json(&mut json, &names, &row.iter().collect::<Vec<_>>()).ok()?;
-            String::from_utf8(json).ok()
-        })
-    }
-
     // Like `snapshot`, with one row
     pub fn only_row(&self, row: usize) -> (Vec<db::Column>, Vec<usize>, Vec<Arc<Row>>) {
         let rows = self.rows.get(row).cloned().into_iter().collect();
 
         (self.columns.clone(), self.order.clone(), rows)
+    }
+
+    // Half a value must not pass for the whole one
+    pub fn is_row_whole(&self, row: usize) -> bool {
+        self.rows
+            .get(row)
+            .is_some_and(|row| self.order.iter().all(|column| is_whole(&row[*column])))
     }
 
     // The marked rows and the places of the marked columns; the row numbers are never marked

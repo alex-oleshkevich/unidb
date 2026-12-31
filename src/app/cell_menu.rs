@@ -8,7 +8,7 @@ use gpui_kit::{
 use super::ShowValue;
 use super::controls::menu_item;
 use super::exporter::Exporter;
-use super::grid::{Grid, is_whole, whole};
+use super::grid::{Grid, whole};
 use crate::export::{Format, Options};
 
 // A table that selects cells keeps the right click to itself, so no menu around it opens
@@ -102,7 +102,7 @@ pub fn copy_items(
 
     let grid = table.read(cx).delegate();
     let name = grid.column_name(column).map(str::to_string);
-    let is_row_whole = grid.row(row).is_some_and(|row| row.iter().all(is_whole));
+    let is_row_whole = grid.is_row_whole(row);
     let (table, exporter) = (table.clone(), exporter.clone());
     menu.item(
         menu_item("Copy row as JSON")

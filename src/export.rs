@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{self, BufWriter, Error, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -360,7 +361,12 @@ impl<W: Write + Send> Writer<W> {
                 }
             }
             Format::Markdown => {
-                let names: Vec<String> = self.names.iter().map(|name| markdown(name)).collect();
+                self.out.write_all(b"|")?;
+                for name in &self.names {
+                    self.out.write_all(b" ")?;
+                    write_markdown(&mut self.out, name)?;
+                    self.out.write_all(b" |")?;
+                }
                 let rules: Vec<&str> = columns
                     .iter()
                     .map(|column| {
@@ -371,8 +377,7 @@ impl<W: Write + Send> Writer<W> {
                         }
                     })
                     .collect();
-                writeln!(self.out, "| {} |", names.join(" | "))?;
-                writeln!(self.out, "| {} |", rules.join(" | "))?;
+                writeln!(self.out, "\n| {} |", rules.join(" | "))?;
             }
             Format::Csv | Format::Tabs | Format::JsonLines | Format::Sql => {}
         }
@@ -418,14 +423,16 @@ impl<W: Write + Send> Writer<W> {
             }
             Format::Xlsx => self.sheet_row(cells)?,
             Format::Markdown => {
-                let texts: Vec<String> = cells
-                    .iter()
-                    .map(|cell| match cell {
-                        Cell::Null => "*NULL*".to_string(),
-                        cell => markdown(&plain(cell)),
-                    })
-                    .collect();
-                writeln!(self.out, "| {} |", texts.join(" | "))?;
+                self.out.write_all(b"|")?;
+                for cell in cells {
+                    self.out.write_all(b" ")?;
+                    match cell {
+                        Cell::Null => self.out.write_all(b"*NULL*")?,
+                        cell => write_markdown(&mut self.out, &plain(cell))?,
+                    }
+                    self.out.write_all(b" |")?;
+                }
+                self.out.write_all(b"\n")?;
             }
         }
         self.rows = number;
@@ -565,11 +572,11 @@ pub fn is_whole(cell: &Cell) -> bool {
 }
 
 // Asked only of whole values
-fn plain(cell: &Cell) -> String {
+fn plain(cell: &Cell) -> Cow<'_, str> {
     match cell {
-        Cell::Null => String::new(),
-        Cell::Number(text) | Cell::Text(text) | Cell::CutText { head: text, .. } => text.clone(),
-        Cell::Bytes { head, .. } => hex::encode(head),
+        Cell::Null => "".into(),
+        Cell::Number(text) | Cell::Text(text) | Cell::CutText { head: text, .. } => text.into(),
+        Cell::Bytes { head, .. } => hex::encode(head).into(),
     }
 }
 
@@ -577,26 +584,26 @@ fn enclosed(text: &str) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
-fn markdown(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(next) = chars.next() {
-        match next {
-            '\r' if chars.peek() == Some(&'\n') => {}
-            '\r' | '\n' => escaped.push_str("<br>"),
-            '\\' | '|' | '*' | '_' | '`' | '~' | '[' | ']' | '<' | '&' => {
-                escaped.push('\\');
-                escaped.push(next);
-            }
-            next => escaped.push(next),
+fn write_markdown(out: &mut impl Write, text: &str) -> io::Result<()> {
+    let mut rest = text;
+    while let Some(place) = rest.find([
+        '\r', '\n', '\\', '|', '*', '_', '`', '~', '[', ']', '<', '&',
+    ]) {
+        out.write_all(&rest.as_bytes()[..place])?;
+        let (special, after) = rest[place..].split_at(1);
+        match special {
+            "\r" if after.starts_with('\n') => {}
+            "\r" | "\n" => out.write_all(b"<br>")?,
+            special => write!(out, "\\{special}")?,
         }
+        rest = after;
     }
 
-    escaped
+    out.write_all(rest.as_bytes())
 }
 
 // Two columns of a query can have one name
-pub fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut taken = std::collections::HashSet::new();
 
     names
@@ -613,7 +620,7 @@ pub fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
 }
 
 // The names are unique, and every cell is whole
-pub fn write_json(out: &mut impl Write, names: &[String], cells: &[&Cell]) -> io::Result<()> {
+fn write_json(out: &mut impl Write, names: &[String], cells: &[&Cell]) -> io::Result<()> {
     out.write_all(b"{")?;
     for (place, (name, cell)) in names.iter().zip(cells).enumerate() {
         if place > 0 {

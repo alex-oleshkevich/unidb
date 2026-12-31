@@ -82,7 +82,7 @@ pub struct TableTab {
     reader: SharedReader,
     shell: WeakEntity<Shell>,
     pub grid: Entity<TableState<Grid>>,
-    exporter: Entity<Exporter>,
+    pub exporter: Entity<Exporter>,
     // The foreign keys of this table in the catalog they come from
     links: Option<(Arc<Catalog>, Vec<Link>)>,
     filter: Entity<EditorState>,

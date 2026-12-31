@@ -40,7 +40,7 @@ use super::suggest::{SharedCatalog, SqlCompletion, accept};
 use super::tree::engine_badge;
 use super::{CopyCell, RunAll, RunCurrent, RunStatement, Runtime, SaveQuery};
 use crate::completion::{matched, table_fix};
-use crate::db::{Access, DbError, End, Engine, Event, Session};
+use crate::db::{Access, DbError, End, Engine, Event, LongValues, MAX_RESULT_LONG_BYTES, Session};
 use crate::export::{Format, Options};
 use crate::project::{
     Connection, ConnectionKind, MAX_QUERY_MEGABYTES, replace_capped, replace_file,
@@ -95,7 +95,7 @@ pub struct QueryTab {
     results: Vec<ResultPane>,
     shown: usize,
     view: View,
-    exporter: Entity<Exporter>,
+    pub exporter: Entity<Exporter>,
     // What the text view and the messages view show
     output: Entity<EditorState>,
     session: Option<Rc<Session>>,
@@ -758,11 +758,13 @@ impl QueryTab {
                 return;
             }
 
+            // Every result of the run stays in memory
+            let long = LongValues::new(MAX_RESULT_LONG_BYTES);
             for (index, Statement { sql, .. }) in queue.into_iter().enumerate() {
                 let mut run = if index + 1 < count {
-                    session.run_closed(sql, PAGE)
+                    session.run_closed(sql, PAGE, &long)
                 } else {
-                    session.run(sql, PAGE)
+                    session.run_sharing(sql, PAGE, &long)
                 };
                 let started = this.update_in(cx, |this, window, cx| {
                     let was_stopped = matches!(

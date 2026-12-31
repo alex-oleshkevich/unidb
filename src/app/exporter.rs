@@ -314,7 +314,8 @@ impl Exporter {
     // Beside an export that still runs
     pub fn copy(&mut self, options: Options, marked: Marked, cx: &mut Context<Self>) {
         let (columns, order, rows) = marked;
-        if rows.is_empty() {
+        let is_header_wanted = options.format == Format::Tabs && options.has_header;
+        if order.is_empty() || (rows.is_empty() && !is_header_wanted) {
             return;
         }
 

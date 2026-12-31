@@ -2,6 +2,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::table::TableState;
 use gpui_kit::{AnyView, App, Entity, EntityId, SharedString, Window};
 
+use super::exporter::Exporter;
 use super::grid::Grid;
 use super::query_tab::{QueryTab, Source};
 use super::shell::Entry;
@@ -108,6 +109,13 @@ impl OpenTab {
         match self {
             Self::Query(tab) => tab.read(cx).shown_grid(),
             Self::Table(tab) => Some(tab.read(cx).grid.clone()),
+        }
+    }
+
+    pub fn exporter(&self, cx: &App) -> Entity<Exporter> {
+        match self {
+            Self::Query(tab) => tab.read(cx).exporter.clone(),
+            Self::Table(tab) => tab.read(cx).exporter.clone(),
         }
     }
 

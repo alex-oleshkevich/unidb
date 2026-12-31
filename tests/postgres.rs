@@ -5,7 +5,7 @@ use std::time::Duration;
 use common::{all, finish, open, server, to_limit};
 use unidb::catalog::Catalog;
 use unidb::completion::table_fix;
-use unidb::db::{Access, Cell, End, Engine, Password, Session, Target};
+use unidb::db::{Access, Cell, End, Engine, LongValues, Password, Session, Target};
 
 const ADDRESS: &str = "UNIDB_TEST_POSTGRES";
 
@@ -237,7 +237,7 @@ async fn a_closed_result_keeps_the_write() {
     }
 
     let sql = "insert into kept select generate_series(1, 5000) returning n";
-    let seen = finish(&mut session.run_closed(sql, 10)).await;
+    let seen = finish(&mut session.run_closed(sql, 10, &LongValues::new(0))).await;
 
     assert_eq!((seen.rows.len(), seen.end), (10, Some(End::Stopped)));
     assert_eq!(

@@ -27,6 +27,7 @@ use super::shell::Shell;
 use super::tab::OpenTab;
 use crate::catalog::Catalog;
 use crate::db::Cell;
+use crate::export::{Format, Options};
 use crate::value::{HEX_ROW_BYTES, Related, Relations, folded, hex_row, pretty_json, unfolded};
 
 // The arrow keys pass over many cells, and only the one they stop at is worth a query
@@ -380,16 +381,15 @@ impl ValuePanel {
         cx.stop_propagation();
     }
 
-    fn copy_row(&self, cx: &Context<Self>) -> Option<()> {
+    fn copy_row(&self, cx: &mut Context<Self>) -> Option<()> {
         let (grid, _) = self.grid.as_ref()?;
-        let json = grid.read(cx).delegate().row_json(self.place?.row)?;
-        let json = cx.background_spawn(async move { json() });
-        cx.spawn(async move |_, cx| {
-            if let Some(json) = json.await {
-                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(json)));
-            }
-        })
-        .detach();
+        let (columns, _, rows) = grid.read(cx).delegate().only_row(self.place?.row);
+        // The panel shows the hidden ones too
+        let every = (0..columns.len()).collect();
+        let exporter = self.tab.as_ref()?.exporter(cx);
+        exporter.update(cx, |exporter, cx| {
+            exporter.copy(Options::new(Format::JsonLines), (columns, every, rows), cx);
+        });
 
         Some(())
     }
