@@ -104,7 +104,11 @@ impl SavedQuery {
             Place::File(path) if self.saved.is_none() => {
                 match OnDisk::read(path, MAX_QUERY_MEGABYTES) {
                     OnDisk::Text(text) => self.text = text.into(),
-                    OnDisk::Gone | OnDisk::Unreadable { .. } => self.saved = Some("".into()),
+                    OnDisk::Gone => self.saved = Some("".into()),
+                    OnDisk::Unreadable { error, .. } => {
+                        self.saved = Some("".into());
+                        return Err(error);
+                    }
                 }
             }
             Place::File(_) => {}
@@ -139,18 +143,27 @@ impl LayoutFile {
         };
         let mut layout: Layout =
             serde_json::from_str(&text).context("cannot read the tabs of the last run")?;
+        let mut problems = Vec::new();
         for place in (0..layout.tabs.len()).rev() {
             let SavedTab::Query(query) = &mut layout.tabs[place] else {
                 continue;
             };
-            if let Err(error) = query.read(scratchpad) {
-                layout.problem = Some(format!("cannot open the scratchpad: {error}"));
-                layout.tabs.remove(place);
-                if place < layout.active {
-                    layout.active -= 1;
-                }
+            let Err(error) = query.read(scratchpad) else {
+                continue;
+            };
+            if let Place::File(path) = &query.place {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                problems.push(format!("cannot read {name}: {error}"));
+                continue;
+            }
+            problems.push(format!("cannot open the scratchpad: {error}"));
+            layout.tabs.remove(place);
+            if place < layout.active {
+                layout.active -= 1;
             }
         }
+
+        layout.problem = (!problems.is_empty()).then(|| problems.join(", "));
 
         Ok(layout)
     }
