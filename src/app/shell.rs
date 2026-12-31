@@ -200,6 +200,8 @@ pub struct Shell {
     // The newest layout that is in the file
     layout_landed: u64,
     waits_to_save: bool,
+    // What the file holds while Restore tabs is off
+    kept: Option<Layout>,
     // Tabs of a project that has no connection to show them in
     unplaced: Vec<SavedTab>,
     value_panel: Entity<ValuePanel>,
@@ -236,12 +238,20 @@ impl Shell {
             });
         })
         .detach();
-        cx.observe(&settings, |this, _, cx| {
+        cx.observe_in(&settings, window, |this, _, window, cx| {
             this.build_tree(cx);
+            this.bring_back(window, cx);
             this.save_layout_later(cx);
         })
         .detach();
+        let is_restoring = settings.read(cx).is_on(Setting::RestoreTabs);
+        let mut kept = None;
         let (layout_file, layout, problem) = match opened.layout {
+            Some((file, Ok(layout))) if !is_restoring => {
+                kept = Some(layout);
+                (Some(file), Layout::default(), None)
+            }
+            Some((_, Err(_))) if !is_restoring => (None, Layout::default(), None),
             Some((file, Ok(mut layout))) => {
                 let problem = layout.problem.take();
                 (Some(file), layout, problem)
@@ -371,6 +381,7 @@ impl Shell {
             layout_number: 0,
             layout_landed: 0,
             waits_to_save: false,
+            kept,
             unplaced: Vec::new(),
             value_panel: {
                 let shell = cx.entity();
@@ -409,26 +420,8 @@ impl Shell {
         }
 
         for (place, saved) in layout.tabs.into_iter().enumerate() {
-            let index = self.index_of(saved.connection_id());
-            let shell = cx.weak_entity();
-            let tab = match saved {
-                SavedTab::Query(saved) => {
-                    // The text outlives its connection
-                    let entry = &self.entries[index.unwrap_or(0)];
-                    let scratchpad = &self.scratchpad;
-                    OpenTab::Query(
-                        cx.new(|cx| {
-                            QueryTab::restored(saved, scratchpad, entry, shell, window, cx)
-                        }),
-                    )
-                }
-                SavedTab::Table(saved) => {
-                    let Some(index) = index else {
-                        continue;
-                    };
-                    let entry = &self.entries[index];
-                    OpenTab::Table(cx.new(|cx| TableTab::restored(saved, entry, shell, window, cx)))
-                }
+            let Some(tab) = self.restored(saved, window, cx) else {
+                continue;
             };
             if place <= layout.active {
                 self.active = self.tabs.len();
@@ -440,6 +433,64 @@ impl Shell {
             Some(tab @ OpenTab::Query(_)) => tab.focus(window, cx),
             Some(OpenTab::Table(_)) | None => self.focus.focus(window, cx),
         }
+    }
+
+    // None for a table whose connection is gone
+    fn restored(
+        &self,
+        saved: SavedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<OpenTab> {
+        let index = self.index_of(saved.connection_id());
+        let shell = cx.weak_entity();
+
+        Some(match saved {
+            SavedTab::Query(saved) => {
+                // The text outlives its connection
+                let entry = &self.entries[index.unwrap_or(0)];
+                let scratchpad = &self.scratchpad;
+                OpenTab::Query(
+                    cx.new(|cx| QueryTab::restored(saved, scratchpad, entry, shell, window, cx)),
+                )
+            }
+            SavedTab::Table(saved) => {
+                let entry = &self.entries[index?];
+                OpenTab::Table(cx.new(|cx| TableTab::restored(saved, entry, shell, window, cx)))
+            }
+        })
+    }
+
+    // The next write replaces the file, so the text that is only there joins this window first
+    fn bring_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.read(cx).is_on(Setting::RestoreTabs) {
+            return;
+        }
+        let Some(kept) = self.kept.take() else {
+            return;
+        };
+
+        self.untitled = self.untitled.max(kept.untitled);
+        let unsaved = kept.tabs.into_iter().filter(SavedTab::has_unsaved);
+        if self.entries.is_empty() {
+            self.unplaced.extend(unsaved);
+        } else {
+            // A caret that is put in its place takes the focus along
+            let focused = window.focused(cx);
+            for saved in unsaved {
+                if let Some(tab) = self.restored(saved, window, cx) {
+                    self.push_tab(tab, cx);
+                }
+            }
+            match focused {
+                Some(focused) => focused.focus(window, cx),
+                None => window.blur(cx),
+            }
+        }
+        if let Some(problem) = kept.problem {
+            self.show(problem, cx);
+        }
+        cx.notify();
     }
 
     // The tabs of the last run waited for a connection
@@ -1489,6 +1540,10 @@ impl Shell {
             }
             OpenTab::Query(_) => false,
         });
+        // The rows would open behind it
+        if matches!(self.overlay, Some((Overlay::Value(_), _))) {
+            self.close_overlay(window, cx);
+        }
         match open {
             Some(open) => self.activate(open, window, cx),
             None => {

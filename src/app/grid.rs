@@ -246,7 +246,6 @@ impl Grid {
         }
     }
 
-    // True when a column became wider
     // Whether the columns have to be laid out again
     pub fn set_style(&mut self, style: CellStyle) -> bool {
         if self.style == style {
@@ -264,6 +263,7 @@ impl Grid {
         true
     }
 
+    // True when a column became wider
     pub fn push(&mut self, rows: Vec<Row>) -> bool {
         let measured = if self.is_measured {
             0

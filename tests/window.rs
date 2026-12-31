@@ -233,6 +233,20 @@ impl Opening {
         }
     }
 
+    // Another project in a window of its own
+    fn open_other(&self, cx: &mut TestAppContext) -> TempDir {
+        let other = tempfile::tempdir().unwrap();
+        fs::create_dir(other.path().join("queries")).unwrap();
+        fs::write(other.path().join("unidb.toml"), SQLITE_FILE).unwrap();
+        let mut second = opened_at(other.path(), self.data.path());
+        cx.update(|cx| {
+            let claim = second.claim().unwrap();
+            app::open(second, claim, cx);
+        });
+
+        other
+    }
+
     // The program starts again, and the connection leads to another file
     fn move_file(&mut self, cx: &mut TestAppContext) {
         self.restart_after(cx, |root| {
@@ -1120,14 +1134,7 @@ fn a_setting_turns_the_restore_off(cx: &mut TestAppContext) {
     opening.with(cx, |window, _| assert!(window.try_find("filter").is_none()));
     assert_eq!(opening.text(cx).as_deref(), Some("select 1"));
 
-    let local = Local::at(opening.data.path());
-    local
-        .update(|state| {
-            state
-                .settings
-                .set(Setting::RestoreTabs, Some(Value::Switch(false)));
-        })
-        .unwrap();
+    opening.settings(cx).click(("restore_tabs", 0usize), cx);
     opening.restart(cx);
     opening.with(cx, |window, _| assert!(window.try_find("filter").is_some()));
     opening.with(cx, |window, cx| window.input("new", cx));
@@ -1459,6 +1466,58 @@ fn turning_the_restore_on_keeps_the_tabs(cx: &mut TestAppContext) {
     assert_eq!(opening.text(cx).as_deref(), Some("select 7"));
 }
 
+// Text that is only in the file of the tabs is not written over.
+// GIVEN "select 7" never saved, and Restore tabs turned off with the project closed
+// WHEN the project opens without its tabs, and the setting is turned on again
+// THEN the text is back in a tab of its own, and the tab the user works in stays in front
+#[gpui_kit::test]
+fn turning_the_restore_on_brings_unsaved_text_back(cx: &mut TestAppContext) {
+    let mut opening = open_queries(SQLITE_FILE, &[("a.sql", "select 1")], cx);
+    opening.with(cx, |window, cx| window.input("select 7", cx));
+    let settings = opening.settings(cx);
+    // The settings stay open as long as one project does
+    let _other = opening.open_other(cx);
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    settings.click(("restore_tabs", 0usize), cx);
+
+    let before = cx.windows();
+    let mut opened = opened_at(opening.root.path(), opening.data.path());
+    cx.update(|cx| {
+        let claim = opened.claim().unwrap();
+        app::open(opened, claim, cx);
+    });
+    cx.run_until_parked();
+    let is_new = |window: &AnyWindowHandle| !before.contains(window);
+    opening.window = cx.windows().into_iter().find(is_new).unwrap();
+    opening.go_to("a.sql", cx);
+
+    settings.click(("restore_tabs", 0usize), cx);
+    assert_eq!(opening.text(cx).as_deref(), Some("select 1"));
+    opening.press("secondary-w", cx);
+    assert_eq!(opening.text(cx).as_deref(), Some("select 7"));
+}
+
+// A field takes its own keys first, so a command of the window would seem dead there.
+// GIVEN the page Keys
+// WHEN New query is given Ctrl+], which indents in the editor
+// THEN it is refused with the reason, and Ctrl+T still opens a query
+#[gpui_kit::test]
+fn a_key_of_the_editor_is_refused(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click("Keys", cx);
+    settings.click("new_query", cx);
+    settings.with(cx, |window, cx| window.press("ctrl-]", cx));
+    cx.run_until_parked();
+
+    let state = Local::at(opening.data.path()).read().unwrap();
+    assert_eq!(state.keys.get("new_query"), None);
+    opening.press("secondary-t", cx);
+    assert!(opening.sees("Query 2", cx));
+}
+
 // The settings let go of a project whose window is closed.
 // GIVEN two projects, and the settings opened from the first one on its own side
 // WHEN the window of the first one closes
@@ -1472,14 +1531,7 @@ fn the_settings_leave_a_closed_project(cx: &mut TestAppContext) {
         settings.with(cx, |window, _| window.try_find(("scope", 1usize)).is_some())
     };
     assert!(has_sides(cx));
-    let other = tempfile::tempdir().unwrap();
-    fs::create_dir(other.path().join("queries")).unwrap();
-    fs::write(other.path().join("unidb.toml"), SQLITE_FILE).unwrap();
-    let mut second = opened_at(other.path(), opening.data.path());
-    cx.update(|cx| {
-        let claim = second.claim().unwrap();
-        app::open(second, claim, cx);
-    });
+    let _other = opening.open_other(cx);
 
     opening.with(cx, |window, cx| {
         window.dispatch_action(Box::new(CloseWindow), cx);

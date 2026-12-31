@@ -150,16 +150,10 @@ impl Opened {
     // The tabs are read under the claim: the window that had it may have just written them
     pub fn claim(&mut self) -> Result<Claim> {
         let claim = Claim::new(&self.scratchpad)?;
-        let settings = self.settings();
         if let Some(opened) = &self.project {
             let file = opened.local.layout(&opened.known.project_id);
             let layout = file.read(&self.scratchpad);
-            self.layout = match layout {
-                layout if settings.is_on(Setting::RestoreTabs) => Some((file, layout)),
-                // The setting can be turned on while the window is open
-                Ok(_) => Some((file, Ok(Layout::default()))),
-                Err(_) => None,
-            };
+            self.layout = Some((file, layout));
         }
 
         Ok(claim)
