@@ -27,7 +27,7 @@ pub struct Canceller {
 
 impl Canceller {
     pub async fn cancel(&self) {
-        let request = self.token.clone().cancel_query(self.tls.clone());
+        let request = self.token.cancel_query(self.tls.clone());
         let _ = timeout(CANCEL_TIMEOUT, request).await;
     }
 }
