@@ -61,18 +61,41 @@ pub struct PageSql {
 
 impl PageSql {
     pub fn new(table: &Table, engine: Engine, page: &Page) -> Result<Self, Unbalanced> {
+        let mut columns = columns(table, engine);
+        columns.extend(identity(table, engine));
+        let ties = ties(table, engine, &page.order);
+        // One row more tells whether there is a next page
+        let limit = format!("\nlimit {} offset {}", page.rows + 1, page.first_row());
+
+        Self::build(table, engine, page, &columns, &ties, &limit)
+    }
+
+    // Every row the page is one part of
+    pub fn all(table: &Table, engine: Engine, page: &Page) -> Result<Self, Unbalanced> {
+        // Without a key the server would sort the whole table by every column
+        let ties = if table.key().is_empty() {
+            String::new()
+        } else {
+            ties(table, engine, &page.order)
+        };
+
+        Self::build(table, engine, page, &columns(table, engine), &ties, "")
+    }
+
+    fn build(
+        table: &Table,
+        engine: Engine,
+        page: &Page,
+        columns: &[String],
+        ties: &str,
+        limit: &str,
+    ) -> Result<Self, Unbalanced> {
         for (text, field) in [(&page.filter, Field::Filter), (&page.order, Field::Order)] {
             if !is_balanced(text, engine) {
                 return Err(Unbalanced(field));
             }
         }
 
-        let invisible = table.columns.iter().filter(|column| column.is_invisible);
-        let columns: Vec<String> = ["*".to_string()]
-            .into_iter()
-            .chain(invisible.map(|column| quoted(&column.name, engine)))
-            .chain(identity(table, engine))
-            .collect();
         let mut text = format!(
             "select {} from {}.{}",
             columns.join(", "),
@@ -94,7 +117,6 @@ impl PageSql {
         } else {
             place("\nwhere (", &page.filter, "\n)")
         };
-        let ties = ties(table, engine, &page.order);
         let order = if !page.order.trim().is_empty() {
             let after = if ties.is_empty() { "\n" } else { "\n, " };
             place("\norder by ", &page.order, after)
@@ -103,13 +125,8 @@ impl PageSql {
         } else {
             0..0
         };
-        text.push_str(&ties);
-        // One row more tells whether there is a next page
-        text.push_str(&format!(
-            "\nlimit {} offset {}",
-            page.rows + 1,
-            page.first_row()
-        ));
+        text.push_str(ties);
+        text.push_str(limit);
 
         Ok(Self {
             text,
@@ -132,6 +149,15 @@ impl PageSql {
             .find(|(_, range)| !range.is_empty() && (range.start..=range.end).contains(&position))
             .map(|(field, range)| (field, position - range.start))
     }
+}
+
+fn columns(table: &Table, engine: Engine) -> Vec<String> {
+    let invisible = table.columns.iter().filter(|column| column.is_invisible);
+
+    ["*".to_string()]
+        .into_iter()
+        .chain(invisible.map(|column| quoted(&column.name, engine)))
+        .collect()
 }
 
 // What finds a row again; a page reads it behind the columns

@@ -1,22 +1,27 @@
+use std::cell::Cell as Shared;
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::menu::ShowContextMenu;
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, FocusableExt as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, Div, Entity, EventEmitter, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Pixels, RenderOnce, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    IntoElement, MouseButton, MouseMoveEvent, ParentElement as _, Pixels, Point, RenderOnce,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px,
 };
 use rever_ui::Palette;
-use serde_json::{Map, Number, Value};
 
 use super::theme::{Colors, RowHeight};
+use super::{MarkAll, MarkDown, MarkLeft, MarkRight, MarkUp};
 
 use crate::db::{self, Cell, Row};
+pub use crate::export::is_whole;
 use crate::text::CellStyle;
 use crate::value::is_number;
 
@@ -62,9 +67,31 @@ impl RenderOnce for GridView {
         let has_focus =
             self.0.focus_handle(cx).is_focused(window) && window.last_input_was_keyboard();
 
+        let table = &self.0;
+        let step = |rows: isize, columns: isize| {
+            let table = table.clone();
+            move |cx: &mut App| table.update(cx, |table, cx| extend(table, rows, columns, cx))
+        };
+        let (up, down, left, right) = (step(-1, 0), step(1, 0), step(0, -1), step(0, 1));
+        let (all, keyed) = (table.clone(), table.clone());
+        let release = |table: &Entity<TableState<Grid>>| {
+            let table = table.clone();
+            move |cx: &mut App| table.update(cx, |table, _| table.delegate_mut().pressed = None)
+        };
+        let (begin, end, end_outside) = (release(table), release(table), release(table));
+
         div()
             .relative()
             .size_full()
+            .on_action(move |_: &MarkUp, _, cx| up(cx))
+            .on_action(move |_: &MarkDown, _, cx| down(cx))
+            .on_action(move |_: &MarkLeft, _, cx| left(cx))
+            .on_action(move |_: &MarkRight, _, cx| right(cx))
+            .on_action(move |_: &MarkAll, _, cx| all.update(cx, mark_all))
+            .on_action(move |_: &ShowContextMenu, _, cx| keyed.update(cx, ask_menu))
+            .capture_any_mouse_down(move |_, _, cx| begin(cx))
+            .capture_any_mouse_up(move |_, _, cx| end(cx))
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| end_outside(cx))
             .child(
                 DataTable::new(&self.0)
                     .bordered(false)
@@ -86,6 +113,56 @@ impl RenderOnce for GridView {
     }
 }
 
+// The other end of the marked cells stays where it is
+fn extend(
+    table: &mut TableState<Grid>,
+    rows: isize,
+    columns: isize,
+    cx: &mut Context<TableState<Grid>>,
+) {
+    let grid = table.delegate();
+    let Some((row, column)) = grid.selected.filter(|(row, _)| *row < grid.len()) else {
+        return;
+    };
+    let row = row.saturating_add_signed(rows).min(grid.len() - 1);
+    let column = column
+        .saturating_add_signed(columns)
+        .clamp(1, grid.order.len().max(1));
+
+    mark_to(table, row, column, cx);
+    table.scroll_to_row(row, cx);
+    table.scroll_to_col(column, cx);
+}
+
+fn mark_to(
+    table: &mut TableState<Grid>,
+    row: usize,
+    column: usize,
+    cx: &mut Context<TableState<Grid>>,
+) {
+    table.delegate_mut().extends = true;
+    table.set_selected_cell(row, column, cx);
+}
+
+fn mark_all(table: &mut TableState<Grid>, cx: &mut Context<TableState<Grid>>) {
+    let grid = table.delegate_mut();
+    if grid.len() == 0 {
+        return;
+    }
+
+    grid.anchor = Some((grid.len() - 1, grid.order.len()));
+    mark_to(table, 0, 1, cx);
+}
+
+// The same event as a right click on the selected cell
+fn ask_menu(table: &mut TableState<Grid>, cx: &mut Context<TableState<Grid>>) {
+    let grid = table.delegate_mut();
+    if let Some((row, column)) = grid.selected.filter(|(row, _)| *row < grid.rows.len()) {
+        grid.is_menu_keyed = true;
+        cx.emit(TableEvent::RightClickedCell(row, column));
+    }
+}
+
 pub struct Header {
     pub icon: Option<Lucide>,
     pub type_name: String,
@@ -96,9 +173,19 @@ pub struct Grid {
     // Tells a cell of these rows from the same place in the rows before
     pub version: usize,
     pub selected: Option<(usize, usize)>,
+    // The other corner of the marked cells; none when only one is selected
+    anchor: Option<(usize, usize)>,
+    // The next selected cell keeps the anchor
+    extends: bool,
+    // Where the mouse button went down
+    pressed: Option<(usize, usize)>,
     // A column looked at in the selected row that may have no cell on the screen
     pub inspected: Option<usize>,
     pub is_done: bool,
+    // The menu about to open was asked for with a key
+    pub is_menu_keyed: bool,
+    // Where the selected cell was painted last
+    pub selected_corner: Rc<Shared<Point<Pixels>>>,
     // The place of the first row in the whole table
     pub first_row: usize,
     // Only a table sorts by a click on a header
@@ -143,6 +230,8 @@ impl Grid {
         self.columns = columns;
         self.rows.clear();
         self.selected = None;
+        self.anchor = None;
+        self.pressed = None;
         self.inspected = None;
         self.is_done = false;
     }
@@ -190,14 +279,57 @@ impl Grid {
         });
     }
 
-    // The selection stays on its column, or on the next one when that is hidden
+    // The marked cells stay the same columns, or only the selected one stays: a column that comes
+    // between the ends was never chosen. A hidden end moves inward
     fn reorder(&mut self, change: impl FnOnce(&mut Self)) {
-        let selected = self.selected.and_then(|(_, place)| self.data_column(place));
+        let ends = [self.selected, self.anchor].map(|cell| cell.map(|(_, place)| place));
+        let columns = ends.map(|place| self.data_column(place?));
+        let mut marked = self.marked_columns();
         change(self);
+        marked.retain(|column| self.order.contains(column));
+
+        let [selected, anchor] = columns.map(|column| self.shown_place(column?));
         if let Some((_, place)) = &mut self.selected {
-            let moved = self.order.iter().position(|next| Some(*next) == selected);
-            *place = moved.map_or((*place).min(self.order.len()), |place| place + 1);
+            let is_last = ends[1].is_some_and(|other| other < *place);
+            let next = (*place - usize::from(is_last)).min(self.order.len());
+            *place = selected.unwrap_or(next);
         }
+        if let Some((_, place)) = &mut self.anchor {
+            let is_last = ends[0].is_some_and(|other| other < *place);
+            let next = (*place - usize::from(is_last)).min(self.order.len());
+            *place = anchor.unwrap_or(next);
+        }
+        if self.marked_columns() != marked {
+            self.anchor = None;
+        }
+    }
+
+    fn marked_columns(&self) -> Vec<usize> {
+        let places = self.marked().map(|(_, places)| places);
+        let mut columns: Vec<usize> = places
+            .into_iter()
+            .flatten()
+            .filter_map(|place| self.data_column(place))
+            .collect();
+        columns.sort_unstable();
+
+        columns
+    }
+
+    // The next selected cell is again one end of the marked cells
+    pub fn keep_marked(&mut self) {
+        self.extends = self.anchor.is_some();
+    }
+
+    pub fn unmark(&mut self) {
+        self.anchor = None;
+    }
+
+    pub fn select(&mut self, row: usize, column: usize, is_shift_held: bool) {
+        let extends = std::mem::take(&mut self.extends) || is_shift_held;
+        self.anchor = self.anchor.or(self.selected).filter(|_| extends);
+        self.selected = Some((row, column));
+        self.inspected = None;
     }
 
     pub fn is_pinned(&self, shown_column: usize) -> bool {
@@ -334,44 +466,58 @@ impl Grid {
         self.rows.get(row)?.get(column)
     }
 
-    // Only the columns on the screen
-    pub fn shown_json(&self, row: usize) -> Option<String> {
-        self.json(row, &self.order)
+    // Like `snapshot`, with one row
+    pub fn only_row(&self, row: usize) -> (Vec<db::Column>, Vec<usize>, Vec<Arc<Row>>) {
+        let rows = self.rows.get(row).cloned().into_iter().collect();
+
+        (self.columns.clone(), self.order.clone(), rows)
     }
 
-    pub fn row_json(&self, row: usize) -> Option<String> {
-        self.json(row, &(0..self.columns.len()).collect::<Vec<_>>())
+    // Half a value must not pass for the whole one
+    pub fn is_row_whole(&self, row: usize) -> bool {
+        self.rows
+            .get(row)
+            .is_some_and(|row| self.order.iter().all(|column| is_whole(&row[*column])))
     }
 
-    fn json(&self, row: usize, columns: &[usize]) -> Option<String> {
-        let row = self.rows.get(row)?;
-        let mut object = Map::new();
-        for column in columns {
-            let value = match &row[*column] {
-                Cell::Null => Value::Null,
-                // A number JSON would round stays text
-                Cell::Number(text) => text
-                    .parse::<Number>()
-                    .ok()
-                    .filter(|number| number.to_string() == *text)
-                    .map_or_else(|| text.as_str().into(), Value::Number),
-                Cell::Text(text) => text.as_str().into(),
-                Cell::Bytes { head, len } if head.len() == *len => hex::encode(head).into(),
-                // Half a value must not pass for the whole one
-                Cell::CutText { .. } | Cell::Bytes { .. } => return None,
-            };
-            // Two columns of a query can have one name
-            let name = &self.columns[*column].name;
-            let mut key = name.clone();
-            let mut count = 1;
-            while object.contains_key(&key) {
-                count += 1;
-                key = format!("{name} ({count})");
-            }
-            object.insert(key, value);
-        }
+    // The marked rows and the places of the marked columns; the row numbers are never marked
+    pub fn marked(&self) -> Option<(RangeInclusive<usize>, RangeInclusive<usize>)> {
+        let (row, column) = self.selected.filter(|(row, _)| *row < self.rows.len())?;
+        let (other_row, other_column) = self.anchor.unwrap_or((row, column));
 
-        Some(Value::Object(object).to_string())
+        Some((
+            row.min(other_row)..=row.max(other_row),
+            column.min(other_column).max(1)..=column.max(other_column).min(self.order.len()),
+        ))
+    }
+
+    fn has_range(&self) -> bool {
+        self.anchor
+            .is_some_and(|anchor| Some(anchor) != self.selected)
+    }
+
+    pub fn is_marked(&self, row: usize, column: usize) -> bool {
+        self.marked()
+            .is_some_and(|(rows, columns)| rows.contains(&row) && columns.contains(&column))
+    }
+
+    // Like `snapshot`, with the marked rows; and with the marked columns alone for the cells
+    pub fn marked_rows(&self, only_cells: bool) -> (Vec<db::Column>, Vec<usize>, Vec<Arc<Row>>) {
+        let Some((rows, places)) = self.marked() else {
+            return self.snapshot(0);
+        };
+        let last = (*rows.end()).min(self.rows.len() - 1);
+        let order = if only_cells {
+            places.filter_map(|place| self.data_column(place)).collect()
+        } else {
+            self.order.clone()
+        };
+
+        (
+            self.columns.clone(),
+            order,
+            self.rows[*rows.start()..=last].to_vec(),
+        )
     }
 
     pub fn place_of(&self, name: &str) -> Option<usize> {
@@ -564,7 +710,14 @@ impl TableDelegate for Grid {
         let palette = *cx.global::<Palette>();
         let line = palette.line.alpha(0.55);
         let row_height = cx.global::<RowHeight>().0;
-        let is_selected = self.selected.is_some_and(|(selected, _)| selected == row);
+        // One cell lights up its row, several only themselves
+        let is_selected = if self.has_range() {
+            self.marked().is_some_and(|(rows, columns)| {
+                rows.contains(&row) && (column == 0 || columns.contains(&column))
+            })
+        } else {
+            self.selected.is_some_and(|(selected, _)| selected == row)
+        };
         let text = div()
             .size_full()
             .px(px(8.))
@@ -575,7 +728,29 @@ impl TableDelegate for Grid {
             .border_color(line)
             .font_family(cx.theme().mono_font_family.clone())
             .text_size(cx.theme().mono_font_size)
-            .when(is_selected, |text| text.bg(cx.global::<Colors>().soft));
+            .when(is_selected, |text| text.bg(cx.global::<Colors>().soft))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, _, _, cx| {
+                    table.delegate_mut().pressed = Some((row, column.max(1)));
+                    cx.notify();
+                }),
+            )
+            // Only while the button is down, because every cell on the screen gets one
+            .when(self.pressed.is_some(), |text| {
+                text.on_mouse_move(cx.listener(move |table, event: &MouseMoveEvent, _, cx| {
+                    let here = (row, column.max(1));
+                    let grid = table.delegate_mut();
+                    let Some(pressed) = grid.pressed.filter(|_| event.dragging()) else {
+                        return;
+                    };
+                    let is_new = pressed != here || grid.has_range();
+                    if is_new && (grid.selected != Some(here) || grid.anchor != Some(pressed)) {
+                        grid.anchor = Some(pressed);
+                        mark_to(table, row, here.1, cx);
+                    }
+                }))
+            });
         if column == 0 {
             return text
                 .when(!is_selected, |text| text.bg(palette.panel))
@@ -584,7 +759,14 @@ impl TableDelegate for Grid {
                 .child((self.first_row + row + 1).to_string());
         }
         let text = text.when(self.selected == Some((row, column)), |text| {
-            text.border_2()
+            let corner = self.selected_corner.clone();
+            let place = canvas(
+                move |bounds, _, _| corner.set(bounds.bottom_left()),
+                |_, _, _, _| {},
+            );
+            text.relative()
+                .child(place.absolute().inset_0())
+                .border_2()
                 .px(px(6.))
                 .line_height(px(row_height - 4.))
                 .border_color(palette.accent)
@@ -630,14 +812,6 @@ pub fn whole(cell: &Cell) -> Option<String> {
         Cell::Number(text) | Cell::Text(text) => Some(text.clone()),
         Cell::Bytes { head, len } if head.len() == *len => Some(hex::encode(head)),
         Cell::CutText { .. } | Cell::Bytes { .. } => None,
-    }
-}
-
-pub fn is_whole(cell: &Cell) -> bool {
-    match cell {
-        Cell::Null | Cell::Number(_) | Cell::Text(_) => true,
-        Cell::Bytes { head, len } => head.len() == *len,
-        Cell::CutText { .. } => false,
     }
 }
 

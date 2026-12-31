@@ -130,6 +130,10 @@ impl Local {
         Self { dir: dir.into() }
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn read(&self) -> Result<State> {
         let path = self.dir.join(FILE);
         match fs::read_to_string(&path) {
@@ -192,8 +196,8 @@ impl Local {
         LayoutFile::new(self.dir.join("tabs").join(format!("{project_id}.json")))
     }
 
-    // A database opened by its address has no project, so its address names the file
-    pub fn scratchpad_of(&self, target: &Target) -> PathBuf {
+    // A database opened by its address has no project, so its address stands for the id
+    pub fn id_of(target: &Target) -> String {
         let place = match target {
             Target::Sqlite(path) => format!("{path:?}"),
             Target::Postgres(server) | Target::MySql(server) => format!(
@@ -206,7 +210,35 @@ impl Local {
             ),
         };
 
-        self.scratchpad(&hex::encode(Sha256::digest(place)))
+        hex::encode(Sha256::digest(place))
+    }
+
+    // The first untitled project that nothing was put into and no window has, else a new one
+    pub fn empty_project(&self) -> Result<PathBuf> {
+        // The known roots have no links in them
+        let untitled = self.dir.join("projects").canonicalize().ok();
+        let empty = self.read()?.projects.into_iter().find(|known| {
+            known.root.parent().map(Path::to_path_buf) == untitled && self.is_unused(known)
+        });
+
+        match empty {
+            Some(known) => Ok(known.root),
+            None => self.new_project(),
+        }
+    }
+
+    fn is_unused(&self, known: &KnownProject) -> bool {
+        let is_empty = |mut files: fs::ReadDir| files.next().is_none();
+        let scratchpad = self.scratchpad(&known.project_id);
+        let has_text = fs::metadata(&scratchpad).is_ok_and(|file| file.len() > 0);
+
+        fs::read_dir(&known.root).is_ok_and(is_empty)
+            && !has_text
+            && Claim::new(&scratchpad).is_ok()
+            && self
+                .layout(&known.project_id)
+                .read(&scratchpad)
+                .is_ok_and(|layout| layout.tabs.is_empty())
     }
 
     pub fn new_project(&self) -> Result<PathBuf> {

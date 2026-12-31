@@ -1,13 +1,16 @@
 mod cell_menu;
+mod clipboard;
 mod column_order;
 mod connection_form;
 mod controls;
 mod dialogs;
 mod draft;
+mod exporter;
 mod finder;
 mod fragment;
 mod frame_stats;
 mod grid;
+mod history_panel;
 pub mod keys;
 mod preferences;
 mod project_menu;
@@ -27,13 +30,16 @@ mod window_controls;
 mod windows;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{App, Global, px, size};
 use rever_ui::Metrics;
 
-use crate::db::{Access, Password, Target, Tls};
+use crate::db::{Access, Password, QUIT_TIMEOUT, Target, Tls, shut_down};
+use crate::history::{self, History};
 use crate::layout::{Layout, LayoutFile};
 use crate::local::{AlreadyOpen, Approval, Claim, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
@@ -74,6 +80,11 @@ gpui_kit::actions!(
         CloseForm,
         CloseTab,
         CopyCell,
+        MarkUp,
+        MarkDown,
+        MarkLeft,
+        MarkRight,
+        MarkAll,
         NextPage,
         PreviousPage,
         ReloadRows,
@@ -81,6 +92,7 @@ gpui_kit::actions!(
         OpenRow,
         FilterTree,
         ToggleTree,
+        ToggleHistory,
         ToggleValue,
         ShowValue,
         NextPane,
@@ -104,6 +116,7 @@ pub struct Opened {
     pub queries: Vec<PathBuf>,
     pub password: Option<Password>,
     pub scratchpad: PathBuf,
+    pub history: History,
     // None for a database opened by its address
     pub project: Option<OpenedProject>,
     // None when nothing can be kept for the next time
@@ -137,6 +150,7 @@ impl Opened {
             queries: project.queries()?,
             password: None,
             scratchpad: local.scratchpad(&known.project_id),
+            history: History::new(local.clone(), &known.project_id),
             project: Some(OpenedProject {
                 state: local.read()?,
                 project,
@@ -179,17 +193,20 @@ impl Opened {
             .filter(|_| settings.text(Setting::AtStart) == "last");
         match last {
             Some(known) => Self::project(known.root),
-            None => Self::project(local.new_project()?),
+            None => Self::project(local.empty_project()?),
         }
     }
 
     pub fn quick(address: &str) -> Result<Self> {
         let (mut connection, password) = connection_at(address)?;
         connection.target.hash_certificates();
+        let local = Local::system()?;
+        let project_id = Local::id_of(&connection.target);
 
         Ok(Self {
             name: connection.name.clone(),
-            scratchpad: Local::system()?.scratchpad_of(&connection.target),
+            scratchpad: local.scratchpad(&project_id),
+            history: History::new(local, project_id),
             connections: vec![connection],
             queries: Vec::new(),
             password,
@@ -336,6 +353,17 @@ pub fn run(mut opened: Opened) -> Result<()> {
                 None => windows::say_open(&opened.name, cx),
             }
         });
+
+    // GPUI waits only 200 ms for the last commands, and a busy disk takes longer
+    let quit_at = Instant::now();
+    let (written, wait_written) = mpsc::channel();
+    thread::spawn(move || {
+        history::finish();
+        let _ = written.send(());
+    });
+    shut_down(runtime);
+    let left = QUIT_TIMEOUT.saturating_sub(quit_at.elapsed());
+    let _ = wait_written.recv_timeout(left);
 
     Ok(())
 }

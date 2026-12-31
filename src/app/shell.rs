@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TextSelection;
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Copy, Cut, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -17,22 +18,24 @@ use gpui_kit::component::tree::{TreeEvent, TreeState, tree as kit_tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyView, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    PathPromptOptions, PromptButton, PromptLevel, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div, px,
+    AnyView, App, AppContext as _, Context, Entity, EntityId, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
+    PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, canvas, div, px,
 };
 use rever_ui::{
     Palette, Panel, Panels, PanelsChanged, Side, WorkbenchState, empty_state, icon_button,
     panel_head, picker, status_bar, text_button, title_bar, workbench,
 };
 
+use super::clipboard::{Claim, copy as copy_text};
 use super::column_order::ColumnOrder;
 use super::connection_form::{ConnectionForm, FormEvent};
 use super::controls::{SMALL_TEXT, heading, menu_item, normal, small, text_input};
 use super::dialogs::{Changed, DialogEvent, SaveAs, SignIn, ValueDialog};
 use super::finder::{Finder, FinderEvent, Found, Pick};
 use super::frame_stats::FrameStats;
+use super::history_panel::{HistoryEvent, HistoryPanel, clock, one_line};
 use super::preferences::Preferences;
 use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popover};
 use super::query_tab::{QueryTab, Source, file_title};
@@ -47,15 +50,15 @@ use super::window_controls::window_controls;
 use super::{
     CloseTab, CloseWindow, FilterTree, GoToObject, NewConnection, NewProject, NewQuery, NextPane,
     OpenFinder, OpenFolder, OpenRow, OpenScratchpad, OpenSettings, Opened, OrderColumns, Quit,
-    RunAll, RunStatement, Runtime, SaveQuery, ShowValue, StopStatement, ToggleTheme, ToggleTree,
-    ToggleValue, save_to_project, windows,
+    RunAll, RunStatement, Runtime, SaveQuery, ShowValue, StopStatement, ToggleHistory, ToggleTheme,
+    ToggleTree, ToggleValue, save_to_project, windows,
 };
 use crate::browse::Page;
 use crate::catalog::{Catalog, Table};
 use crate::completion::quoted;
 use crate::db::{Access, DbError, Password, Target};
 use crate::files;
-use crate::layout::{Layout, LayoutFile, SavedPanel, SavedTab};
+use crate::layout::{Layout, LayoutFile, LeftPanel, SavedPanel, SavedTab};
 use crate::local::{Approval, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, Project};
 use crate::secrets::Login;
@@ -68,6 +71,7 @@ const ROW_HEIGHT: f32 = 26.;
 const SAVE_LAYOUT: Duration = Duration::from_secs(1);
 const MAX_PROJECTS: usize = 50;
 const QUERIES_MAX_HEIGHT: f32 = 220.;
+const COMMAND_CHARS: usize = 120;
 // Narrower than this the tree gives its place to the right panel
 const BESIDE_PANEL_WIDTH: f32 = 940.;
 
@@ -91,6 +95,7 @@ pub struct Entry {
     pub shared: SharedCatalog,
     pub reader: SharedReader,
     pub settings: Entity<Settings>,
+    pub history: Entity<HistoryPanel>,
     approval: Option<Approval>,
 }
 
@@ -101,6 +106,7 @@ impl Entry {
         approval: Option<Approval>,
         access: Access,
         settings: Entity<Settings>,
+        history: Entity<HistoryPanel>,
     ) -> Self {
         Self {
             settings,
@@ -110,6 +116,7 @@ impl Entry {
             schema: Schema::Closed,
             shared: Rc::new(RefCell::new(None)),
             reader: SharedReader::default(),
+            history,
             approval,
         }
     }
@@ -188,6 +195,8 @@ pub struct Shell {
     query_rows: Rc<TreeRows>,
     query_tree: Entity<TreeState>,
     filter: Option<Entity<InputState>>,
+    left: LeftPanel,
+    history: Entity<HistoryPanel>,
     tabs: Vec<OpenTab>,
     active: usize,
     untitled: usize,
@@ -206,7 +215,7 @@ pub struct Shell {
     unplaced: Vec<SavedTab>,
     value_panel: Entity<ValuePanel>,
     focus: FocusHandle,
-    tree_focus: FocusHandle,
+    left_focus: FocusHandle,
     value_focus: FocusHandle,
     frame_stats: Option<Rc<RefCell<FrameStats>>>,
 }
@@ -330,6 +339,9 @@ impl Shell {
             ),
             None => (None, State::default()),
         };
+        let history = cx.new(|cx| HistoryPanel::new(opened.history, window, cx));
+        cx.subscribe_in(&history, window, Self::on_history_event)
+            .detach();
         let entries = opened
             .connections
             .into_iter()
@@ -352,6 +364,7 @@ impl Shell {
                     approval,
                     access,
                     settings.clone(),
+                    history.clone(),
                 )
             })
             .collect();
@@ -376,6 +389,8 @@ impl Shell {
             query_rows: Rc::default(),
             query_tree: cx.new(|cx| TreeState::new(cx)),
             filter: None,
+            left: layout.left,
+            history,
             tabs: Vec::new(),
             active: 0,
             untitled: 0,
@@ -393,12 +408,16 @@ impl Shell {
                 cx.new(|cx| ValuePanel::new(&shell, &settings, window, cx))
             },
             focus,
-            tree_focus: cx.focus_handle(),
+            left_focus: cx.focus_handle(),
             value_focus: cx.focus_handle(),
             frame_stats: std::env::var_os("UNIDB_FRAME_STATS").map(|_| Rc::default()),
         };
         if let Some(problem) = problem {
             this.show(problem, cx);
+        }
+        if layout.left == LeftPanel::History && layout.tree.is_open {
+            this.history
+                .update(cx, |history, cx| history.show(true, cx));
         }
         this.restore_tabs(layout, window, cx);
         this.fit_tree(window, cx);
@@ -599,6 +618,7 @@ impl Shell {
             tabs: tabs.chain(self.unplaced.iter().cloned()).collect(),
             active: self.active,
             untitled: self.untitled,
+            left: self.left,
             tree: SavedPanel {
                 is_open: panels.left.open || is_hidden,
                 size: panels.left.size.into(),
@@ -734,24 +754,44 @@ impl Shell {
     }
 
     // A menu left open under a dialog would take the focus back while a password is typed
-    fn close_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
+    fn close_menu(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get(self.active) {
             tab.close_menu(window, cx);
         }
+    }
 
-        window.focused(cx)
+    // None while a dialog is open: what is typed in it, or waits for it, is not lost to another one
+    fn make_way(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        if self.overlay.is_some() {
+            return None;
+        }
+
+        self.close_menu(window, cx);
+        Some(window.focused(cx).unwrap_or(self.focus.clone()))
+    }
+
+    fn overlay_id(&self) -> Option<EntityId> {
+        let (overlay, _) = self.overlay.as_ref()?;
+
+        Some(match overlay {
+            Overlay::Form(form) => form.entity_id(),
+            Overlay::SaveAs(dialog) => dialog.entity_id(),
+            Overlay::Columns(dialog) => dialog.entity_id(),
+            Overlay::Changed(dialog) => dialog.entity_id(),
+            Overlay::SignIn(dialog) => dialog.entity_id(),
+            Overlay::Value(dialog) => dialog.entity_id(),
+            Overlay::Finder(finder) => finder.entity_id(),
+        })
     }
 
     fn set_overlay(
         &mut self,
         overlay: Overlay,
         subscription: Subscription,
-        previous: Option<FocusHandle>,
+        previous: FocusHandle,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay.is_none() {
-            self.focus_before = previous;
-        }
+        self.focus_before = Some(previous);
         self.overlay = Some((overlay, subscription));
         cx.notify();
     }
@@ -800,7 +840,10 @@ impl Shell {
         let entry = &self.entries[index];
         let approval = entry.approval.clone();
         let connection = entry.connection.clone();
-        let previous = self.close_menu(window, cx);
+        let Some(previous) = self.make_way(window, cx) else {
+            self.refuse_tables(&connection.connection_id, cx);
+            return;
+        };
         let dialog = cx.new(|cx| Changed::new(connection, approval.as_ref(), window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
@@ -809,13 +852,7 @@ impl Shell {
                 this.close_overlay(window, cx);
                 if let DialogEvent::Closed = event {
                     let connection_id = dialog.read(cx).connection.connection_id.clone();
-                    for tab in &this.tabs {
-                        if let OpenTab::Table(tab) = tab
-                            && tab.read(cx).connection.connection_id == connection_id
-                        {
-                            tab.update(cx, |tab, _| tab.refused());
-                        }
-                    }
+                    this.refuse_tables(&connection_id, cx);
                 }
                 if let DialogEvent::Done(password) = event {
                     // The password goes only to what the dialog showed
@@ -836,6 +873,17 @@ impl Shell {
             },
         );
         self.set_overlay(Overlay::Changed(dialog), subscription, previous, cx);
+    }
+
+    // The tables that asked for rows go on waiting for the user
+    fn refuse_tables(&self, connection_id: &str, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            if let OpenTab::Table(tab) = tab
+                && tab.read(cx).connection.connection_id == connection_id
+            {
+                tab.update(cx, |tab, _| tab.refused());
+            }
+        }
     }
 
     fn ask_password(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -860,7 +908,9 @@ impl Shell {
                 .collect::<String>()
         });
         let connection = entry.connection.clone();
-        let previous = self.close_menu(window, cx);
+        let Some(previous) = self.make_way(window, cx) else {
+            return;
+        };
         let dialog = cx.new(|cx| SignIn::new(&connection, refused.map(Into::into), window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
@@ -999,10 +1049,89 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if let Some(index) = self.index_of(connection_id) {
-            self.untitled += 1;
-            let title = format!("Query {}", self.untitled);
-            self.add_tab(index, title, Source::Untitled, sql, window, cx);
+            self.open_text(index, sql, window, cx);
         }
+    }
+
+    fn open_text(&mut self, index: usize, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.untitled += 1;
+        let title = format!("Query {}", self.untitled);
+        self.add_tab(index, title, Source::Untitled, sql, window, cx);
+    }
+
+    fn on_history_event(
+        &mut self,
+        _: &Entity<HistoryPanel>,
+        event: &HistoryEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            HistoryEvent::Clear => self.clear_history(window, cx),
+            HistoryEvent::Open(_) if self.entries.is_empty() => {
+                self.show("Add a connection first", cx);
+            }
+            HistoryEvent::Open(text) => {
+                // Its connection can be gone, and an address gets a new id each time
+                let index = self
+                    .index_of(&text.connection_id)
+                    .unwrap_or_else(|| self.current_entry(cx));
+                self.open_text(index, &text.sql, window, cx);
+            }
+        }
+    }
+
+    fn clear_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu(window, cx);
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Clear the history of {}?", self.name),
+            None,
+            &[PromptButton::ok("Clear"), PromptButton::cancel("Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| {
+                this.ask_waiting(window, cx);
+                if answer == Ok(0) {
+                    this.history.update(cx, |history, cx| history.clear(cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_left(&mut self, left: LeftPanel, window: &mut Window, cx: &mut Context<Self>) {
+        let is_open = self.workbench.read(cx).panels().left.open;
+        let had_focus = is_open && self.left_focus.contains_focused(window, cx);
+        let switches = self.left != left;
+        self.left = left;
+        if !is_open || !switches {
+            self.toggle_tree(window, cx);
+        } else if had_focus {
+            self.focus_left(window, cx);
+        }
+
+        let is_shown = left == LeftPanel::History && (switches || !is_open);
+        self.history
+            .update(cx, |history, cx| history.show(is_shown, cx));
+        self.save_layout_later(cx);
+        cx.notify();
+    }
+
+    fn focus_left(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let list = match self.left {
+            LeftPanel::Databases => self.tree.clone(),
+            LeftPanel::History => self.history.read(cx).list().clone(),
+        };
+        list.update(cx, |list, cx| {
+            if list.selected_entry().is_none() {
+                list.set_selected_index(Some(0), cx);
+            }
+            list.focus(window, cx);
+        });
     }
 
     pub fn connect_tab(
@@ -1202,7 +1331,9 @@ impl Shell {
         };
 
         let root = home.root.clone();
-        let previous = self.close_menu(window, cx);
+        let Some(previous) = self.make_way(window, cx) else {
+            return;
+        };
         let form = cx.new(|cx| ConnectionForm::new(root, connection, password, window, cx));
         let subscription =
             cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
@@ -1222,13 +1353,6 @@ impl Shell {
         self.set_overlay(Overlay::Form(form), subscription, previous, cx);
     }
 
-    fn fail_form(&mut self, message: String, cx: &mut Context<Self>) {
-        match &self.overlay {
-            Some((Overlay::Form(form), _)) => form.update(cx, |form, cx| form.fail(message, cx)),
-            _ => self.show(message, cx),
-        }
-    }
-
     fn save_connection(
         &mut self,
         connection: Connection,
@@ -1241,6 +1365,7 @@ impl Shell {
             return;
         };
 
+        let form_id = self.overlay_id();
         let project = home.project.clone();
         let work = cx.background_spawn(async move {
             let mut connection = connection;
@@ -1254,10 +1379,17 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let saved = work.await;
             this.update_in(cx, |this, window, cx| {
+                let is_form_open = form_id.is_some() && this.overlay_id() == form_id;
                 let connection = match saved {
                     Ok(connection) => connection,
                     Err(error) => {
-                        this.fail_form(format!("{error:#}"), cx);
+                        let message = format!("{error:#}");
+                        match &this.overlay {
+                            Some((Overlay::Form(form), _)) if is_form_open => {
+                                form.update(cx, |form, cx| form.fail(message, cx));
+                            }
+                            _ => this.show(message, cx),
+                        }
                         return;
                     }
                 };
@@ -1268,6 +1400,7 @@ impl Shell {
                     None,
                     access,
                     this.settings.clone(),
+                    this.history.clone(),
                 );
                 let connection_id = &entry.connection.connection_id;
                 let existing = this
@@ -1280,7 +1413,7 @@ impl Shell {
                 } else {
                     this.entries.push(entry);
                 }
-                if matches!(this.overlay, Some((Overlay::Form(_), _))) {
+                if is_form_open {
                     this.close_overlay(window, cx);
                 }
                 this.approve(index, access, cx);
@@ -1366,9 +1499,8 @@ impl Shell {
         if self.overlay.is_some() {
             return;
         }
-
-        if !self.workbench.read(cx).panels().left.open {
-            self.toggle_tree(window, cx);
+        if self.left == LeftPanel::History || !self.workbench.read(cx).panels().left.open {
+            self.toggle_left(LeftPanel::Databases, window, cx);
             if let Some(filter) = &self.filter {
                 filter.update(cx, |filter, cx| filter.focus(window, cx));
                 return;
@@ -1384,7 +1516,7 @@ impl Shell {
             })
             .detach();
             self.filter = Some(input);
-        } else if self.tree_focus.contains_focused(window, cx) {
+        } else if self.left_focus.contains_focused(window, cx) {
             self.tree.update(cx, |tree, cx| tree.focus(window, cx));
         }
         self.build_tree(cx);
@@ -1578,16 +1710,17 @@ impl Shell {
 
     fn show_value(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let in_dialog = self.settings.read(cx).text(Setting::LongValues) == "dialog";
-        if in_dialog && self.overlay.is_none() {
-            let previous = self.close_menu(window, cx);
-            let dialog = cx.new(|cx| ValueDialog::new(self.value_panel.clone(), window, cx));
-            let subscription = cx.subscribe_in(
-                &dialog,
-                window,
-                |this, _, _: &DialogEvent<()>, window, cx| this.close_overlay(window, cx),
-            );
-            self.set_overlay(Overlay::Value(dialog), subscription, previous, cx);
-        } else if !in_dialog && !self.workbench.read(cx).panels().right.open {
+        if in_dialog {
+            if let Some(previous) = self.make_way(window, cx) {
+                let dialog = cx.new(|cx| ValueDialog::new(self.value_panel.clone(), window, cx));
+                let subscription = cx.subscribe_in(
+                    &dialog,
+                    window,
+                    |this, _, _: &DialogEvent<()>, window, cx| this.close_overlay(window, cx),
+                );
+                self.set_overlay(Overlay::Value(dialog), subscription, previous, cx);
+            }
+        } else if !self.workbench.read(cx).panels().right.open {
             self.toggle_value(window, cx);
         }
         self.value_panel
@@ -1617,7 +1750,7 @@ impl Shell {
     fn toggle_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
         let panel = match side {
             Side::Right => &self.value_focus,
-            Side::Left | Side::Bottom => &self.tree_focus,
+            Side::Left | Side::Bottom => &self.left_focus,
         };
         // Behind a dialog, it is where the focus goes when the dialog closes
         let focused = match &self.overlay {
@@ -1776,7 +1909,10 @@ impl Shell {
             return;
         }
 
-        let previous = self.close_menu(window, cx);
+        let Some(previous) = self.make_way(window, cx) else {
+            self.show("Close the open dialog first", cx);
+            return;
+        };
         let dialog = cx.new(|cx| SaveAs::new(window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
@@ -1823,7 +1959,9 @@ impl Shell {
                     this.build_queries(cx);
                     tab.update(cx, |tab, cx| tab.saved_as(path, text, cx));
                     this.mark_query(cx);
-                    this.close_overlay(window, cx);
+                    if this.overlay_id() == Some(dialog.entity_id()) {
+                        this.close_overlay(window, cx);
+                    }
                     if closes && !tab.read(cx).is_dirty() {
                         let place = this
                             .tabs
@@ -1936,9 +2074,9 @@ impl Shell {
     }
 
     fn open_finder(&mut self, with_commands: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() {
+        let Some(previous) = self.make_way(window, cx) else {
             return;
-        }
+        };
 
         let mut all = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
@@ -1984,7 +2122,7 @@ impl Shell {
         if with_commands {
             all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
         }
-        let commands: [(&str, Box<dyn gpui_kit::Action>); 19] = [
+        let commands: [(&str, Box<dyn gpui_kit::Action>); 20] = [
             ("Query: Run", Box::new(RunStatement)),
             ("Query: Run all", Box::new(RunAll)),
             ("Query: Stop", Box::new(StopStatement)),
@@ -1996,6 +2134,7 @@ impl Shell {
             ("Project: New", Box::new(NewProject)),
             ("Project: Open folder…", Box::new(OpenFolder)),
             ("View: Databases", Box::new(ToggleTree)),
+            ("View: History", Box::new(ToggleHistory)),
             ("View: Value", Box::new(ToggleValue)),
             ("View: Next pane", Box::new(NextPane)),
             ("View: Switch theme", Box::new(ToggleTheme)),
@@ -2016,8 +2155,10 @@ impl Shell {
             "Table or query"
         };
 
-        let previous = self.close_menu(window, cx);
         let finder = cx.new(|cx| Finder::new(all, self.queries.clone(), placeholder, window, cx));
+        if with_commands {
+            self.find_commands(&finder, cx);
+        }
         let subscription = cx.subscribe_in(&finder, window, |this, finder, event, window, cx| {
             if let FinderEvent::NewQuery(index) = event
                 && let Pick::Table { entry, .. } = finder.read(cx).all[*index].pick
@@ -2028,13 +2169,13 @@ impl Shell {
             }
             let picked = match event {
                 FinderEvent::Closed | FinderEvent::NewQuery(_) => None,
-                FinderEvent::Picked(index) => Some((finder.read(cx).all.clone(), *index)),
+                FinderEvent::Picked(index) => Some(finder.read(cx).all[*index].clone()),
             };
             this.close_overlay(window, cx);
-            let Some((all, index)) = picked else {
+            let Some(found) = picked else {
                 return;
             };
-            match &all[index].pick {
+            match &found.pick {
                 Pick::Table { entry, table } => {
                     let node = Node::Table {
                         entry: *entry,
@@ -2044,10 +2185,45 @@ impl Shell {
                 }
                 Pick::Query(path) => this.open_file(Source::File(path.clone()), window, cx),
                 Pick::Scratchpad => this.open_scratchpad(window, cx),
+                Pick::Past(command_id) => this
+                    .history
+                    .update(cx, |history, cx| history.open(*command_id, cx)),
                 Pick::Command(action) => window.dispatch_action(action.boxed_clone(), cx),
             }
         });
         self.set_overlay(Overlay::Finder(finder), subscription, previous, cx);
+    }
+
+    // They come from the disk, so the palette is open before them
+    fn find_commands(&self, finder: &Entity<Finder>, cx: &mut Context<Self>) {
+        let history = self.history.read(cx).history().clone();
+        let work = cx.background_spawn(async move { history.recent() });
+        let finder = finder.downgrade();
+        cx.spawn(async move |this, cx| match work.await {
+            Ok(commands) => {
+                finder
+                    .update(cx, |finder, cx| {
+                        let found = commands.into_iter().filter_map(|past| {
+                            let label: String =
+                                one_line(&past.head?).chars().take(COMMAND_CHARS).collect();
+                            Some(Found {
+                                icon: Lucide::RotateCcwClock,
+                                label: label.into(),
+                                detail: clock(past.at).into(),
+                                is_production: past.is_production,
+                                pick: Pick::Past(past.command_id),
+                            })
+                        });
+                        finder.extend(found, cx);
+                    })
+                    .ok();
+            }
+            Err(error) => {
+                this.update(cx, |this, cx| this.show(format!("{error:#}"), cx))
+                    .ok();
+            }
+        })
+        .detach();
     }
 
     fn order_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2055,11 +2231,13 @@ impl Shell {
             return;
         };
         let has_columns = tab.read(cx).grid.read(cx).delegate().has_columns();
-        if self.overlay.is_some() || !has_columns {
+        if !has_columns {
             return;
         }
+        let Some(previous) = self.make_way(window, cx) else {
+            return;
+        };
 
-        let previous = self.close_menu(window, cx);
         let dialog = cx.new(|cx| ColumnOrder::new(tab, window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
@@ -2076,7 +2254,7 @@ impl Shell {
         }
 
         let tab = self.tabs.get(self.active).cloned();
-        let in_tree = self.tree_focus.contains_focused(window, cx);
+        let in_tree = self.left_focus.contains_focused(window, cx);
         let tree_open = self.workbench.read(cx).panels().left.open;
         match tab {
             Some(tab) if in_tree || !tree_open => {
@@ -2086,12 +2264,7 @@ impl Shell {
                 }
             }
             Some(tab) if tab.focus_result(window, cx) => {}
-            _ if tree_open => self.tree.update(cx, |tree, cx| {
-                if tree.selected_entry().is_none() {
-                    tree.set_selected_index(Some(0), cx);
-                }
-                tree.focus(window, cx);
-            }),
+            _ if tree_open => self.focus_left(window, cx),
             _ => {}
         }
     }
@@ -2416,11 +2589,7 @@ impl Shell {
                 )
         });
 
-        v_flex()
-            .track_focus(&self.tree_focus)
-            .size_full()
-            .child(databases)
-            .children(queries)
+        v_flex().size_full().child(databases).children(queries)
     }
 
     fn refresh_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2528,7 +2697,7 @@ impl Shell {
             let copy = |label: &'static str| {
                 let name = name.clone();
                 menu_item(label).on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                    copy_text(name.clone(), cx);
                 })
             };
 
@@ -2679,7 +2848,8 @@ impl Shell {
     }
 
     fn status(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tree_open = self.workbench.read(cx).panels().left.open;
+        let left_open = self.workbench.read(cx).panels().left.open;
+        let is_shown = |left| left_open && self.left == left;
         let active = self.tabs.get(self.active);
         let has_session = self
             .entries
@@ -2688,9 +2858,28 @@ impl Shell {
 
         status_bar(cx)
             .child(
-                icon_button("toggle-tree", Lucide::Database, tree_open, cx)
-                    .tooltip_with_action("Databases", &ToggleTree, None)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_tree(window, cx))),
+                icon_button(
+                    "toggle-tree",
+                    Lucide::Database,
+                    is_shown(LeftPanel::Databases),
+                    cx,
+                )
+                .tooltip_with_action("Databases", &ToggleTree, None)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_left(LeftPanel::Databases, window, cx);
+                })),
+            )
+            .child(
+                icon_button(
+                    "toggle-history",
+                    Lucide::RotateCcwClock,
+                    is_shown(LeftPanel::History),
+                    cx,
+                )
+                .tooltip_with_action("History", &ToggleHistory, None)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_left(LeftPanel::History, window, cx);
+                })),
             )
             .children(active.map(|tab| {
                 let connection = tab.connection(cx);
@@ -2960,7 +3149,11 @@ impl Render for Shell {
         let status = self.status(palette, cx);
         let title = self.title(window, cx);
         let bottom_max = window.viewport_size().height;
-        let tree = self.tree(cx);
+        let left = match self.left {
+            LeftPanel::Databases => self.tree(cx).into_any_element(),
+            LeftPanel::History => self.history.clone().into_any_element(),
+        };
+        let left = div().track_focus(&self.left_focus).size_full().child(left);
         let is_value_apart = matches!(self.overlay, Some((Overlay::Value(_), _)));
         let overlay: Option<(AnyView, bool)> =
             self.overlay.as_ref().map(|(overlay, _)| match overlay {
@@ -2978,6 +3171,19 @@ impl Render for Shell {
             .relative()
             .track_focus(&self.focus)
             .key_context("Shell")
+            // The text fields of the kit write the clipboard on their own
+            .capture_action(|_: &Copy, _, cx| {
+                Claim::new(cx);
+            })
+            .capture_action(|_: &Cut, _, cx| {
+                Claim::new(cx);
+            })
+            .on_action(|_: &Copy, window, cx| {
+                if TextSelection::selected_text(window, cx).trim().is_empty() {
+                    Claim::give_back(cx);
+                }
+                cx.propagate();
+            })
             .bg(palette.bg)
             .text_color(palette.text)
             .font_family(cx.theme().font_family.clone())
@@ -3023,7 +3229,10 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &NextPane, window, cx| this.next_pane(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleTree, window, cx| {
-                this.toggle_tree(window, cx);
+                this.toggle_left(LeftPanel::Databases, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleHistory, window, cx| {
+                this.toggle_left(LeftPanel::History, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleValue, window, cx| {
                 this.toggle_value(window, cx);
@@ -3035,7 +3244,7 @@ impl Render for Shell {
             .child(
                 div().flex_1().min_h_0().child(workbench(
                     &self.workbench,
-                    tree,
+                    left,
                     center,
                     div(),
                     div()

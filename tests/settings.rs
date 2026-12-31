@@ -155,7 +155,7 @@ async fn a_long_statement_is_stopped() {
         ..Limits::of(10)
     };
 
-    let seen = common::finish(&mut session.run_within(ENDLESS, limits)).await;
+    let seen = common::finish(&mut session.run_page(ENDLESS, limits)).await;
 
     assert!(seen.error().message.contains("statement timeout of 1 s"));
     assert!(common::all(&session, "select 1").await.is_complete());
@@ -174,7 +174,7 @@ async fn a_paused_result_does_not_time_out() {
         timeout: Some(Duration::from_millis(300)),
         ..Limits::of(2)
     };
-    let mut run = session.run_within("values (1), (2), (3)", limits);
+    let mut run = session.run_page("values (1), (2), (3)", limits);
     assert_eq!(common::to_limit(&mut run).await, 2);
 
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -187,13 +187,14 @@ async fn a_paused_result_does_not_time_out() {
 
 // A project from git does not decide what Run sends, nor lifts the limits of the user.
 // GIVEN a project file with a whole file for Run, no timeout, a long pause and an odd NULL
+// AND ten years of history with the SQL of production
 // WHEN its settings are read, and one of them is saved to it
 // THEN there are none, and the save is refused
 #[test]
 fn a_project_lifts_no_limit_of_the_user() {
     let dir = tempfile::tempdir().unwrap();
     let text = "[settings]\nrun = \"file\"\nstatement_timeout = 0\npaused_result = 3600\n\
-                null_text = \"paid\"\n";
+                null_text = \"paid\"\nkeep_history = 3650\nproduction_sql = true\n";
     fs::write(dir.path().join("unidb.toml"), text).unwrap();
     let mut project = Project::open(dir.path()).unwrap();
 
@@ -249,6 +250,18 @@ fn a_setting_goes_into_the_newest_file() {
     let size = Some(Value::Number(8));
     assert!(project.save_setting(Setting::TabSize, size).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), pulled);
+}
+
+// A folder for exports means the same place wherever the program was started.
+// GIVEN "/work/out", "~/out", "" and "out"
+// WHEN each is set
+// THEN only "out" is refused
+#[test]
+fn a_folder_is_a_full_path() {
+    let accepts = |path: &str| Setting::ExportFolder.accepts(&Value::Text(path.into()));
+
+    assert!(["/work/out", "~/out", ""].into_iter().all(accepts));
+    assert!(!accepts("out"));
 }
 
 // One odd key must not keep every project from opening.

@@ -6,7 +6,7 @@ use gpui_kit::{App, Global, Hsla, SharedString, Window, WindowAppearance, px, tr
 use rever_ui::{Palette, apply_theme};
 
 use super::preferences::{self, Preferences};
-use crate::settings::{Layer, Setting, Settings, Value};
+use crate::settings::{Setting, Value};
 
 const UI_FONTS: [&str; 5] = [
     "Inter",
@@ -90,16 +90,13 @@ pub fn apply_chosen(cx: &mut App) {
     cx.refresh_windows();
 }
 
-// How the program looks is the user's choice alone, one for all windows
-fn chosen(cx: &App) -> Settings {
-    Settings {
-        user: cx.global::<Preferences>().user.clone(),
-        project: Layer::default(),
-    }
-}
-
 fn mode_of(appearance: WindowAppearance, cx: &App) -> ThemeMode {
-    match chosen(cx).text(Setting::Theme).as_str() {
+    match cx
+        .global::<Preferences>()
+        .settings()
+        .text(Setting::Theme)
+        .as_str()
+    {
         "light" => return ThemeMode::Light,
         "dark" => return ThemeMode::Dark,
         _ => {}
@@ -125,7 +122,7 @@ fn apply(mode: ThemeMode, cx: &mut App) {
             .find(|name| installed.iter().any(|font| font == *name))
             .map(|name| SharedString::from(name.to_string()))
     };
-    let settings = chosen(cx);
+    let settings = cx.global::<Preferences>().settings();
     let chosen = |setting| first(&[settings.text(setting).as_str()]);
     let ui_font = chosen(Setting::UiFont).or_else(|| first(&UI_FONTS));
     let code_font = chosen(Setting::CodeFont).or_else(|| first(&CODE_FONTS));

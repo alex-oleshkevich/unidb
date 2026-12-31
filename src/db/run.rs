@@ -1,13 +1,15 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
-use super::{DbError, MAX_MESSAGE_CHARS};
+use super::{DbError, Leaving, MAX_MESSAGE_CHARS, MAX_VALUE_BYTES, raised};
 
 const HOLD: Duration = Duration::from_secs(30);
 const BATCH_ROWS: usize = 200;
 const BATCH_AGE: Duration = Duration::from_millis(50);
+const BATCH_BYTES: usize = 1024 * 1024;
 const BATCHES_IN_FLIGHT: usize = 8;
 pub(super) const MAX_MESSAGES: usize = 200;
 
@@ -94,6 +96,14 @@ impl Cell {
         }
     }
 
+    fn size(&self) -> usize {
+        match self {
+            Self::Null => 0,
+            Self::Number(text) | Self::Text(text) | Self::CutText { head: text, .. } => text.len(),
+            Self::Bytes { head, .. } => head.len(),
+        }
+    }
+
     pub(super) fn bytes(value: &[u8], cap: usize) -> Self {
         Self::Bytes {
             head: value[..value.len().min(cap)].to_vec(),
@@ -156,6 +166,55 @@ impl Messages {
     }
 }
 
+// How many bytes of long values several results may keep together
+#[derive(Clone)]
+pub struct LongValues(Arc<Share>);
+
+struct Share {
+    left: Arc<AtomicUsize>,
+    taken: AtomicUsize,
+}
+
+impl LongValues {
+    pub fn new(bytes: usize) -> Self {
+        Self::of(Arc::new(AtomicUsize::new(bytes)))
+    }
+
+    fn of(left: Arc<AtomicUsize>) -> Self {
+        Self(Arc::new(Share {
+            left,
+            taken: AtomicUsize::new(0),
+        }))
+    }
+
+    // For one of the results: what it takes comes back when it is dropped
+    pub fn part(&self) -> Self {
+        Self::of(self.0.left.clone())
+    }
+
+    fn take(&self, bytes: usize) -> bool {
+        let is_taken = self
+            .0
+            .left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_ok();
+        if is_taken {
+            self.0.taken.fetch_add(bytes, Ordering::Relaxed);
+        }
+
+        is_taken
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let taken = *self.taken.get_mut();
+        self.left.fetch_add(taken, Ordering::Relaxed);
+    }
+}
+
 pub struct Run {
     events: mpsc::Receiver<Event>,
     more: mpsc::Sender<usize>,
@@ -215,20 +274,34 @@ impl Run {
 }
 
 pub(super) struct Sink {
-    pub cell_bytes: usize,
+    pub cancel_sent: watch::Sender<bool>,
+    pub leaving: Leaving,
+    cell_bytes: usize,
+    long: LongValues,
     events: mpsc::Sender<Event>,
     more: mpsc::Receiver<usize>,
-    cancelled: watch::Receiver<bool>,
     limits: Limits,
     deadline: watch::Sender<Option<tokio::time::Instant>>,
     sent: usize,
     batch: Vec<Row>,
+    batch_bytes: usize,
     flushed: Instant,
     stopped: bool,
 }
 
-pub(super) fn channel(limits: Limits, cell_bytes: usize) -> (Run, Sink, watch::Receiver<bool>) {
-    let (events, receive_events) = mpsc::channel(BATCHES_IN_FLIGHT);
+pub(super) fn channel(
+    limits: Limits,
+    cell_bytes: usize,
+    long: LongValues,
+    leaving: Leaving,
+) -> (Run, Sink, watch::Receiver<bool>) {
+    // One row of whole long values can be a batch of many megabytes
+    let batches = if cell_bytes > BATCH_BYTES {
+        1
+    } else {
+        BATCHES_IN_FLIGHT
+    };
+    let (events, receive_events) = mpsc::channel(batches);
     let (more, wait_more) = mpsc::channel(1);
     let (cancel, cancelled) = watch::channel(false);
 
@@ -240,13 +313,16 @@ pub(super) fn channel(limits: Limits, cell_bytes: usize) -> (Run, Sink, watch::R
     };
     let sink = Sink {
         cell_bytes,
+        cancel_sent: watch::Sender::new(false),
+        leaving,
+        long,
         events,
         more: wait_more,
-        cancelled: cancelled.clone(),
         limits,
         deadline: watch::channel(None).0,
         sent: 0,
         batch: Vec::new(),
+        batch_bytes: 0,
         flushed: Instant::now(),
         stopped: false,
     };
@@ -281,12 +357,33 @@ impl Sink {
         self.stopped
     }
 
+    // Cancelled, and nobody is left to read the rest
+    pub fn is_left(&self) -> bool {
+        *self.cancel_sent.borrow() && self.leaving.is_set()
+    }
+
+    // A statement that was not sent yet must not start any more
+    pub fn is_unwanted(&self) -> bool {
+        *self.cancel_sent.borrow() || self.leaving.is_set()
+    }
+
+    // How many bytes of a value to keep
+    pub fn cap(&mut self, len: usize) -> usize {
+        let whole = len.min(MAX_VALUE_BYTES);
+        if whole <= self.cell_bytes || !self.long.take(whole) {
+            return self.cell_bytes;
+        }
+
+        whole
+    }
+
     pub async fn columns(&mut self, columns: Vec<Column>) {
         self.send(Event::Columns(columns)).await;
     }
 
     // False once no more rows are wanted
     pub async fn row(&mut self, row: Row) -> bool {
+        self.stopped |= self.is_left();
         if self.stopped {
             return false;
         }
@@ -299,8 +396,9 @@ impl Sink {
             self.deadline.send_replace(None);
 
             let wanted = tokio::select! {
-                more = self.more.recv() => more,
-                _ = self.cancelled.wait_for(|cancelled| *cancelled) => None,
+                Some(rows) = self.more.recv() => Some(rows),
+                // Not before the cancel is sent: a write would go on to its end and commit
+                _ = raised(&self.cancel_sent) => None,
                 _ = tokio::time::sleep(self.limits.hold) => None,
             };
             let Some(rows) = wanted else {
@@ -313,8 +411,12 @@ impl Sink {
         }
 
         self.sent += 1;
+        self.batch_bytes += row.iter().map(Cell::size).sum::<usize>();
         self.batch.push(row);
-        if self.batch.len() >= BATCH_ROWS || self.flushed.elapsed() >= BATCH_AGE {
+        if self.batch.len() >= BATCH_ROWS
+            || self.batch_bytes >= BATCH_BYTES
+            || self.flushed.elapsed() >= BATCH_AGE
+        {
             self.flush().await;
         }
 
@@ -329,12 +431,22 @@ impl Sink {
     }
 
     pub async fn finish(mut self, end: End) {
+        let was_stopped = self.stopped;
         self.flush().await;
-        let _ = self.events.send(Event::Finished(end)).await;
+        if self.stopped && !was_stopped {
+            // The last rows found no reader, and an export must not take the result for whole
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = self.events.send(Event::Finished(end)) => {}
+            () = left(&self.leaving, &self.cancel_sent) => {}
+        }
     }
 
     async fn flush(&mut self) {
         self.flushed = Instant::now();
+        self.batch_bytes = 0;
         if !self.batch.is_empty() {
             let rows = std::mem::take(&mut self.batch);
             self.send(Event::Rows(rows)).await;
@@ -342,8 +454,20 @@ impl Sink {
     }
 
     async fn send(&mut self, event: Event) {
-        if self.events.send(event).await.is_err() {
+        let is_sent = tokio::select! {
+            biased;
+            sent = self.events.send(event) => sent.is_ok(),
+            () = left(&self.leaving, &self.cancel_sent) => false,
+        };
+        if !is_sent {
+            raised(&self.cancel_sent).await;
             self.stopped = true;
         }
     }
+}
+
+// Nobody reads the events any more, and a full channel would hold the statement up
+async fn left(leaving: &Leaving, cancel_sent: &watch::Sender<bool>) {
+    leaving.wait().await;
+    raised(cancel_sent).await;
 }

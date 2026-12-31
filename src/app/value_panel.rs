@@ -12,7 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, EntityId, Focusable as _, FontFeatures,
+    AppContext as _, Context, Entity, EntityId, Focusable as _, FontFeatures,
     InteractiveElement as _, IntoElement, ListHorizontalSizingBehavior, ParentElement as _, Pixels,
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     UniformListScrollHandle, Window, div, px, uniform_list,
@@ -20,6 +20,7 @@ use gpui_kit::{
 use rever_ui::{Palette, icon_button};
 
 use super::ToggleValue;
+use super::clipboard::copy as copy_text;
 use super::controls::{normal, segments};
 use super::grid::{Grid, is_whole, short};
 use super::result::grouped;
@@ -27,6 +28,7 @@ use super::shell::Shell;
 use super::tab::OpenTab;
 use crate::catalog::Catalog;
 use crate::db::Cell;
+use crate::export::{Format, Options};
 use crate::settings::{Setting, Settings};
 use crate::text::CellStyle;
 use crate::value::{HEX_ROW_BYTES, Related, Relations, folded, hex_row, pretty, unfolded};
@@ -405,16 +407,24 @@ impl ValuePanel {
             .into_iter()
             .map(|range| unfolded(&value, range, &self.breaks))
             .collect();
-        cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n")));
+        copy_text(texts.join("\n"), cx);
         cx.stop_propagation();
     }
 
-    fn copied(&self, cx: &Context<Self>) -> Option<String> {
-        if self.view == View::Row {
-            let (grid, _) = self.grid.as_ref()?;
-            return grid.read(cx).delegate().row_json(self.place?.row);
-        }
+    fn copy_row(&self, cx: &mut Context<Self>) -> Option<()> {
+        let (grid, _) = self.grid.as_ref()?;
+        let (columns, _, rows) = grid.read(cx).delegate().only_row(self.place?.row);
+        // The panel shows the hidden ones too
+        let every = (0..columns.len()).collect();
+        let exporter = self.tab.as_ref()?.exporter(cx);
+        exporter.update(cx, |exporter, cx| {
+            exporter.copy(Options::new(Format::JsonLines), (columns, every, rows), cx);
+        });
 
+        Some(())
+    }
+
+    fn copied(&self) -> Option<String> {
         // Half a value must not pass for the whole one
         match &self.content {
             Content::Null => Some(String::new()),
@@ -460,8 +470,10 @@ impl ValuePanel {
                         .tooltip("Copy")
                         .disabled(!can_copy)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(text) = this.copied(cx) {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            if this.view == View::Row {
+                                this.copy_row(cx);
+                            } else if let Some(text) = this.copied() {
+                                copy_text(text, cx);
                             }
                         })),
                 )
