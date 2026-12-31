@@ -126,21 +126,52 @@ impl Messages {
     }
 }
 
-// How many bytes of long values the results that share it may still keep
+// How many bytes of long values several results may keep together
 #[derive(Clone)]
-pub struct LongValues(Arc<AtomicUsize>);
+pub struct LongValues(Arc<Share>);
+
+struct Share {
+    left: Arc<AtomicUsize>,
+    taken: AtomicUsize,
+}
 
 impl LongValues {
     pub fn new(bytes: usize) -> Self {
-        Self(Arc::new(AtomicUsize::new(bytes)))
+        Self::of(Arc::new(AtomicUsize::new(bytes)))
+    }
+
+    fn of(left: Arc<AtomicUsize>) -> Self {
+        Self(Arc::new(Share {
+            left,
+            taken: AtomicUsize::new(0),
+        }))
+    }
+
+    // For one of the results: what it takes comes back when it is dropped
+    pub fn part(&self) -> Self {
+        Self::of(self.0.left.clone())
     }
 
     fn take(&self, bytes: usize) -> bool {
-        self.0
+        let is_taken = self
+            .0
+            .left
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(bytes)
             })
-            .is_ok()
+            .is_ok();
+        if is_taken {
+            self.0.taken.fetch_add(bytes, Ordering::Relaxed);
+        }
+
+        is_taken
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let taken = *self.taken.get_mut();
+        self.left.fetch_add(taken, Ordering::Relaxed);
     }
 }
 

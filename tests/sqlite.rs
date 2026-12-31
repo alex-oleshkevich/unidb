@@ -295,16 +295,22 @@ async fn a_query_keeps_long_values() {
 // GIVEN room for 300,000 bytes of long values
 // WHEN two statements of one run select a text of 200,000 characters each
 // THEN the first is whole and the second is cut
+// AND a third is whole again after the first has been dropped
 #[tokio::test(flavor = "multi_thread")]
 async fn statements_share_the_room_for_long_values() {
     let (_dir, session) = shop(Access::ReadOnly).await;
     let sql = "select printf('%.200000c', 'x')";
     let long = LongValues::new(300_000);
 
-    let first = finish(&mut session.run_closed(sql, 10, &long)).await;
-    let second = finish(&mut session.run_sharing(sql, 10, &long)).await;
+    let part = long.part();
+    let first = finish(&mut session.run_closed(sql, 10, &part)).await;
+    let second = finish(&mut session.run_closed(sql, 10, &long.part())).await;
+    drop(part);
+    let third = finish(&mut session.run_sharing(sql, 10, &long.part())).await;
 
-    assert!(matches!(&first.rows[0][0], Cell::Text(text) if text.len() == 200_000));
+    for seen in [&first, &third] {
+        assert!(matches!(&seen.rows[0][0], Cell::Text(text) if text.len() == 200_000));
+    }
     assert!(matches!(
         &second.rows[0][0],
         Cell::CutText { len: 200_000, .. }
