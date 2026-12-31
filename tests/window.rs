@@ -3316,7 +3316,15 @@ fn a_file_on_a_server_opens_or_is_copied(cx: &mut TestAppContext) {
     opening.type_into("SSH host", &lab.plain, cx);
     opening.with(cx, |window, cx| window.click("test", cx));
     let said = steps_shown(&opening, cx);
-    assert_eq!(said[2], format!("failed: No python3 on {}", lab.plain));
+    let missing = format!("failed: No python3 on {}", lab.plain);
+    assert_eq!(said[2], missing);
+    opening.with(cx, |window, cx| window.click("copy-file", cx));
+    wait_until("no dialog", || {
+        cx.run_until_parked();
+        cx.did_prompt_for_new_path()
+    });
+    cx.simulate_new_path_selection(|_| None);
+    assert_eq!(steps_shown(&opening, cx)[2], missing);
     opening.with(cx, |window, cx| window.click("save", cx));
     cx.run_until_parked();
     assert_eq!(connections().len(), 1);

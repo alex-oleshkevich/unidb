@@ -503,12 +503,12 @@ impl ConnectionForm {
 
     // A test of the old values must not answer for the new ones
     fn reset_check(&mut self) {
+        self.is_copy_only = false;
         // A copy goes on with what it has started with
         if matches!(self.check, Check::Copying(_)) {
             return;
         }
         self.check = Check::None;
-        self.is_copy_only = false;
         self._task = None;
     }
 
@@ -837,7 +837,7 @@ impl ConnectionForm {
         let runtime = cx.global::<Runtime>().clone();
         let folder = save_folder(cx);
         let name = format!("{} copy", connection.name);
-        self.check = Check::Copying(CopyProgress::default());
+        let before = std::mem::replace(&mut self.check, Check::Copying(CopyProgress::default()));
         cx.notify();
         self._task = Some(cx.spawn(async move |this, cx| {
             let folder = folder.await.unwrap_or_default();
@@ -852,7 +852,12 @@ impl ConnectionForm {
                 }
                 Ok(Ok(None)) | Err(_) => {
                     this.update(cx, |this, cx| {
-                        this.check = Check::None;
+                        // It tells why the file can not be opened
+                        this.check = if this.is_copy_only {
+                            before
+                        } else {
+                            Check::None
+                        };
                         cx.notify();
                     })
                     .ok();

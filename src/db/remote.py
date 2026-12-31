@@ -8,9 +8,11 @@ sys.stdout.buffer.write(b"unidb-ready\n")
 
 try:
     import json
+    import pwd
     import re
     import select
     import sqlite3
+    import stat
     import tempfile
     import threading
     from itertools import islice
@@ -93,25 +95,42 @@ def home(path):
     return os.path.expanduser(path) if path.startswith("~/") else path
 
 
-# Reading a WAL database makes the files beside it when they are not there. Those of another user
-# would lock out its owner
-def refuse_strange_owner(path):
+# Opening a WAL database makes the files beside it when they are not there, and then they are ours.
+# Whoever writes the database has to be able to write them too
+def refuse_to_lock_out(path):
     path = os.path.realpath(home(path).encode("utf-8", "surrogateescape"))
     try:
         with open(path, "rb") as file:
             is_wal = file.read(20)[18:] == b"\2\2"
-            owner = os.fstat(file.fileno()).st_uid
+            database = os.fstat(file.fileno())
+        folder = os.stat(os.path.dirname(path))
     except OSError:
         return
     is_beside = all(os.path.exists(path + end) for end in (b"-wal", b"-shm"))
-    # SQLite gives those of root to the owner itself
-    if is_wal and not is_beside and os.geteuid() not in (0, owner):
-        raise Refused("Reading this file here would lock out the program of its owner")
+    # SQLite gives the files of root to the owner itself, and all have the mode of the database
+    if not is_wal or is_beside or os.geteuid() == 0 or database.st_mode & stat.S_IWOTH:
+        return
+    is_of_folder = folder.st_mode & stat.S_ISGID or not sys.platform.startswith("linux")
+    group = folder.st_gid if is_of_folder else os.getegid()
+    is_shared = database.st_mode & stat.S_IWGRP
+    is_same_group = group == database.st_gid
+    is_owner_in = database.st_uid == os.geteuid() or (
+        is_shared and is_in_group(database.st_uid, database.st_gid)
+    )
+    if not is_owner_in or (is_shared and not is_same_group):
+        raise Refused("Opening this file here would lock out another user who writes to it")
+
+
+def is_in_group(user, group):
+    try:
+        person = pwd.getpwuid(user)
+    except KeyError:
+        return False
+    return group in os.getgrouplist(person.pw_name, person.pw_gid)
 
 
 def connect(path, mode):
-    if mode == "ro":
-        refuse_strange_owner(path)
+    refuse_to_lock_out(path)
     address = "file://" + quote(home(path).encode("utf-8", "surrogateescape")) + "?mode=" + mode
     db = sqlite3.connect(address, uri=True, isolation_level=None, check_same_thread=False)
     db.execute("select count(*) from sqlite_master").fetchone()
@@ -120,7 +139,7 @@ def connect(path, mode):
 
 class Server:
     def __init__(self):
-        self.db = None
+        self.db = self.cursor = None
         self.jobs = Queue()
         self.lock = threading.Lock()
         self.run_id = None
@@ -174,10 +193,12 @@ class Server:
 
     # Without it an open transaction leaves its journal, and nobody can read before a writer comes
     def close(self):
-        try:
-            self.db.close()
-        except (AttributeError, sqlite3.Error):
-            pass
+        # An open cursor would keep the transaction of a closed connection
+        for part, end in ((self.cursor, "close"), (self.db, "rollback"), (self.db, "close")):
+            try:
+                getattr(part, end)()
+            except (AttributeError, sqlite3.Error):
+                pass
 
     def serve(self, path, may_write):
         self.reads_only = not may_write
@@ -253,7 +274,7 @@ class Server:
         self.writes = self.has_read = False
         with self.lock:
             self.run_id = job["run"]
-        cursor = self.db.cursor()
+        cursor = self.cursor = self.db.cursor()
         affected = failure = None
         try:
             cursor.execute(job["sql"])

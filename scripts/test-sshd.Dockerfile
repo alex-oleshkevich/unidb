@@ -6,6 +6,7 @@ RUN set -e; for user in deploy:/bin/sh fish:/usr/bin/fish tcsh:/bin/tcsh liar:/u
         install -d -o "$name" "/home/$name/.config" "/home/$name/.config/fish" "/home/$name/bin"; \
         install -d -m 700 -o "$name" "/home/$name/.ssh"; \
     done; \
+    addgroup shop; addgroup deploy shop; addgroup fish shop; \
     echo 'echo "Welcome to fish"' >/home/fish/.config/fish/config.fish; \
     echo 'set -x PATH ~/bin $PATH' >/home/liar/.config/fish/config.fish; \
     echo 'echo "Welcome to tcsh"' >/home/tcsh/.tcshrc; \

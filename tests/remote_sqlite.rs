@@ -664,9 +664,11 @@ fn write_forever() -> String {
     format!("update orders set note = ({COUNT_FOREVER})")
 }
 
+// On a file that is only read, "begin immediate" alone passes
 fn can_write(lab: &Lab, host: &str, path: &str) -> bool {
-    let program = "import sqlite3, sys; db = sqlite3.connect(sys.argv[1], timeout=0); \
-                   db.execute('begin immediate'); print('yes')";
+    let program = "import sqlite3, sys; db = sqlite3.connect(sys.argv[1], timeout=0, \
+                   isolation_level=None); db.execute('begin immediate'); \
+                   db.execute('create table probe (a)'); db.execute('rollback'); print('yes')";
     let script = format!(
         "python3 -c {} {} 2>/dev/null || true",
         quoted(program),
@@ -774,11 +776,23 @@ async fn a_break_undoes_a_transaction() {
     let session = open(&reach(&lab, host).await, &path, Access::ReadOnly).await;
     let seen = all(&session.unwrap(), "select max(a) from t").await;
     assert_eq!(seen.texts(), [["0"]], "{seen:?}");
+
+    // The same when the answer is stuck on its way, as after a sleep
+    let dir = path.trim_end_matches("/shop.db");
+    let program = include_bytes!("../src/db/remote.py");
+    put(&lab, host, &format!("{dir}/remote.py"), program);
+    let stuck = include_bytes!("common/stuck.py");
+    put(&lab, host, &format!("{dir}/stuck.py"), stuck);
+    let start = format!("python3 -I {dir}/stuck.py {dir}/remote.py {path}");
+    lab.there(host, &start, b"");
+    let session = open(&reach(&lab, host).await, &path, Access::ReadOnly).await;
+    let seen = all(&session.unwrap(), "select max(a) from t").await;
+    assert_eq!(seen.texts(), [["0"]], "{seen:?}");
 }
 
 // Looking at a file never takes it from the program that writes it.
 // GIVEN a WAL database that belongs to "fish", in a folder where "deploy" may write
-// WHEN "deploy" opens it read-only, and downloads a copy
+// WHEN "deploy" opens it, also with writes allowed, and downloads a copy
 // THEN opening says why it is refused, the copy is whole, and no file is left beside the database
 // AND its owner opens it as always
 #[tokio::test(flavor = "multi_thread")]
@@ -794,9 +808,11 @@ async fn does_not_lock_out_the_owner() {
     lab.there(&owner, &format!("chmod 644 {path}"), b"");
     let tunnel = reach(&lab, host).await;
 
-    let error = refused(open(&tunnel, &path, Access::ReadOnly).await);
-    assert!(error.is_copy_only(), "{error:?}");
-    assert!(error.message.contains("owner"), "{error}");
+    for access in [Access::ReadOnly, Access::Write] {
+        let error = refused(open(&tunnel, &path, access).await);
+        assert!(error.is_copy_only(), "{error:?}");
+        assert!(error.message.contains("another user"), "{error}");
+    }
     let out = tempfile::tempdir().unwrap();
     let to = out.path().join("copy.db");
     copy(&tunnel, &path, &to).await.unwrap();
@@ -812,6 +828,42 @@ async fn does_not_lock_out_the_owner() {
     let reader = open(&tunnel, &path, Access::ReadOnly).await.unwrap();
     let seen = all(&reader, "select count(*) from orders").await;
     assert_eq!(seen.texts(), [["0"]], "{seen:?}");
+}
+
+// A database that a group shares stays writable for all of it.
+// GIVEN a WAL database that the group "shop" writes, with "deploy" and "fish" in it, once owned by
+// each, in a folder that gives new files the group of whoever makes them
+// WHEN "deploy" opens it, read-only and with writes allowed
+// THEN it is refused, and nothing is left beside the database
+// AND when the folder gives new files its own group, it opens, and "fish" can write meanwhile
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn does_not_lock_out_the_group() {
+    let lab = Lab::new();
+    let host = &lab.bastion;
+    let fish = format!("fish@{host}");
+    let tunnel = reach(&lab, host).await;
+    let script = format!("pragma journal_mode = wal; {SHOP}");
+    let shop = fs::read(made(&script).1).unwrap();
+    for owner in [host, &fish] {
+        let dir = folder(&lab, host);
+        let path = format!("{dir}/shop.db");
+        put(&lab, owner, &path, &shop);
+        lab.there(owner, &format!("chgrp shop {path}; chmod 664 {path}"), b"");
+        for access in [Access::ReadOnly, Access::Write] {
+            let error = refused(open(&tunnel, &path, access).await);
+            assert!(error.is_copy_only(), "{owner}: {error:?}");
+        }
+        assert_eq!(lab.there(host, &format!("ls {dir}"), b"").trim(), "shop.db");
+
+        lab.there(host, &format!("chgrp shop {dir}; chmod 2777 {dir}"), b"");
+        for access in [Access::ReadOnly, Access::Write] {
+            let session = open(&tunnel, &path, access).await.unwrap();
+            let seen = all(&session, "select count(*) from orders").await;
+            assert_eq!(seen.texts(), [["2"]], "{seen:?}");
+            assert!(can_write(&lab, &fish, &path), "{owner}, {access:?}");
+        }
+    }
 }
 
 // A server that allows one session says so, and the first tab goes on.
