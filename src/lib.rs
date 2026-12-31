@@ -6,6 +6,7 @@ pub mod db;
 pub mod export;
 pub mod files;
 pub mod filter;
+pub mod history;
 pub mod local;
 pub mod project;
 pub mod secrets;
