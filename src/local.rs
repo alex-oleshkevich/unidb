@@ -150,9 +150,21 @@ impl Local {
 
     pub fn opened(&self, root: &Path) -> Result<KnownProject> {
         self.update(|state| {
-            let place = state.projects.iter().position(|known| known.root == root);
+            let known = &state.projects;
+            let place = known
+                .iter()
+                .position(|known| known.root == root)
+                // Kept under a link by an earlier version
+                .or_else(|| {
+                    known
+                        .iter()
+                        .position(|known| known.root.canonicalize().is_ok_and(|it| it == root))
+                });
             let project = match place {
-                Some(index) => state.projects.remove(index),
+                Some(index) => KnownProject {
+                    root: root.to_path_buf(),
+                    ..state.projects.remove(index)
+                },
                 None => KnownProject {
                     project_id: uuid::Uuid::new_v4().to_string(),
                     root: root.to_path_buf(),

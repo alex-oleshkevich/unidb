@@ -70,6 +70,17 @@ pub fn forget(cx: &mut App, window_id: WindowId) {
 }
 
 pub fn open_project(root: PathBuf, cx: &mut App, failed: impl FnOnce(String, &mut App) + 'static) {
+    let resolved = cx
+        .background_executor()
+        .spawn(async move { root.canonicalize().unwrap_or(root) });
+    cx.spawn(async move |cx| {
+        let root = resolved.await;
+        cx.update(|cx| open_resolved(root, cx, failed));
+    })
+    .detach();
+}
+
+fn open_resolved(root: PathBuf, cx: &mut App, failed: impl FnOnce(String, &mut App) + 'static) {
     let place = Some(root.clone());
     if activate(&place, cx) {
         return;
