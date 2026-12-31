@@ -196,6 +196,10 @@ impl Opening {
         self.with(cx, |window, _| !window.find_all_by_label(label).is_empty())
     }
 
+    fn is_online(&self, cx: &mut TestAppContext) -> bool {
+        !self.sees("Reconnect", cx) && !self.sees("Connecting…", cx)
+    }
+
     fn lists(&self, label: &str, cx: &mut TestAppContext) -> bool {
         self.with(cx, |window, _| {
             let palette = window.within("palette");
@@ -1478,9 +1482,7 @@ fn a_lost_connection_comes_back_by_a_click(cx: &mut TestAppContext) {
         .unwrap();
     opening.with(cx, |window, cx| window.click("reconnect", cx));
 
-    wait_until("still offline", || {
-        !opening.sees("Reconnect", cx) && !opening.sees("Connecting…", cx)
-    });
+    wait_until("still offline", || opening.is_online(cx));
     let tables = || -> i64 {
         database
             .query_row("select count(*) from sqlite_schema", [], |row| row.get(0))
@@ -1517,10 +1519,96 @@ fn a_lost_page_is_read_when_the_server_is_back(cx: &mut TestAppContext) {
     fs::write(&file, content).unwrap();
     opening.with(cx, |window, cx| window.click("reconnect", cx));
 
-    wait_until("still away", || {
-        !opening.sees("Reconnect", cx) && !opening.sees("Connecting…", cx)
-    });
+    wait_until("still away", || opening.is_online(cx));
     assert_eq!(opening.saved_filter(cx), "id = 1");
+}
+
+// Reload asks for the lost page again, not for text that was never sent.
+// GIVEN the table "items" in a tab, and "id = 1" lost with the server
+// WHEN "id = 2" is typed but not sent, the server comes back, and Reload is clicked
+// THEN the tab reads the rows of "id = 1"
+// AND the connection is not offline any more
+#[gpui_kit::test]
+fn a_reload_sends_the_lost_page(cx: &mut TestAppContext) {
+    let opening = open_table(cx);
+    let file = opening.root.path().join("till.db");
+    let content = fs::read(&file).unwrap();
+    fs::write(&file, "x".repeat(content.len())).unwrap();
+    opening.filter("id = 1", cx);
+    wait_until("no way back", || opening.sees("Reconnect", cx));
+    opening.type_filter("id = 2", cx);
+
+    fs::write(&file, content).unwrap();
+    opening.with(cx, |window, cx| window.click("reload", cx));
+
+    wait_until("still offline", || opening.is_online(cx));
+    assert_eq!(opening.saved_filter(cx), "id = 1");
+}
+
+// A page that waits for a server that went away does not wait for ever.
+// GIVEN the table "items" in a tab, and a page that is still being read
+// WHEN the tree finds that the server is away
+// THEN the page is given up
+// AND it is read again when the server is back
+#[gpui_kit::test]
+fn a_page_on_its_way_is_lost_with_the_server(cx: &mut TestAppContext) {
+    let opening = open_table(cx);
+    let file = opening.root.path().join("till.db");
+    let fill = |id: i64| {
+        rusqlite::Connection::open(&file)
+            .unwrap()
+            .execute("insert into items values (?1)", [id])
+            .unwrap();
+    };
+    fill(i64::MAX);
+    // Counts to the largest id in the table
+    let slow = "id <= (with recursive n(x) as (select 1 union all select x + 1 from n \
+                where x < (select max(id) from items)) select count(*) from n)";
+    opening.filter(slow, cx);
+    wait_until("the page is read", || opening.sees("Stop", cx));
+
+    fs::remove_file(&file).unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("the page still waits", || {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        opening.sees("Reconnect", cx) && !opening.sees("Stop", cx)
+    });
+
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("create table items (id integer)")
+        .unwrap();
+    fill(1);
+    opening.with(cx, |window, cx| window.click("reconnect", cx));
+    wait_until("still offline", || opening.is_online(cx));
+    assert_eq!(opening.saved_filter(cx), slow);
+}
+
+// A tab with a session of its own shows that the server is there.
+// GIVEN a query that has run, and a tree that could not read the file later
+// WHEN the file is readable again, and the query runs in the same tab
+// THEN the connection is not offline any more
+#[gpui_kit::test]
+fn an_answer_in_a_tab_ends_offline(cx: &mut TestAppContext) {
+    let opening = open_writable(cx);
+    let file = opening.root.path().join("till.db");
+    fs::write(&file, "").unwrap();
+    opening.with(cx, |window, cx| {
+        window.input("create table if not exists ran (id integer)", cx);
+    });
+    opening.press("secondary-enter", cx);
+    wait_until("the query did not run", || {
+        opening.is_online(cx) && fs::metadata(&file).unwrap().len() > 0
+    });
+
+    let content = fs::read(&file).unwrap();
+    fs::write(&file, "x".repeat(content.len())).unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+    fs::write(&file, content).unwrap();
+    opening.press("secondary-enter", cx);
+
+    wait_until("still offline", || opening.is_online(cx));
 }
 
 // A wrong address is corrected from the tab that could not use it.

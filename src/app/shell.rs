@@ -38,7 +38,7 @@ use super::offline::Offline;
 use super::preferences::Preferences;
 use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popover};
 use super::query_tab::{QueryTab, Source, file_title};
-use super::reader::SharedReader;
+use super::reader::{Heard, SharedReader};
 use super::settings_window::{self, OpenProject};
 use super::suggest::SharedCatalog;
 use super::tab::{OpenTab, table_icon};
@@ -653,11 +653,12 @@ impl Shell {
                 }
                 loaded.map(Arc::new)
             };
-            let patience = cx.background_executor().timer(SILENCE);
-            reader.drop_silent(patience).await;
+            let patience = || cx.background_executor().timer(SILENCE);
+            let was_silent = reader.drop_silent(patience).await;
             let mut loaded = load().await;
             // The session was open before, and the server may have closed it since
-            if had_session && matches!(&loaded, Err(error) if error.connection_lost) {
+            if had_session && !was_silent && matches!(&loaded, Err(error) if error.connection_lost)
+            {
                 loaded = load().await;
             }
             this.update_in(cx, |this, window, cx| {
@@ -683,6 +684,7 @@ impl Shell {
                     && !error.is_login_refused()
                 {
                     entry.offline = Some(error.clone());
+                    entry.reader.give_up();
                 }
                 let is_outdated = entry.offline.is_some() && entry.is_reached;
                 if matches!(entry.schema, Schema::Loaded { .. }) && entry.approval.is_none() {
@@ -987,7 +989,7 @@ impl Shell {
     pub fn recheck(
         &mut self,
         connection_id: &str,
-        is_reached: bool,
+        heard: Heard,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -996,8 +998,14 @@ impl Shell {
         };
 
         let entry = &mut self.entries[index];
-        entry.is_reached |= is_reached;
-        if entry.offline.is_some() == is_reached {
+        entry.is_reached |= heard != Heard::Silence;
+        let is_offline = entry.offline.is_some();
+        let is_news = match heard {
+            Heard::Answer => is_offline,
+            Heard::Refusal => true,
+            Heard::Silence => !is_offline,
+        };
+        if is_news {
             self.load_tree(connection_id, window, cx);
         }
     }

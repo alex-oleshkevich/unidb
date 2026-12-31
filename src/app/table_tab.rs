@@ -29,7 +29,7 @@ use super::fragment::highlighter;
 use super::grid::{Grid, GridEvent, GridView, Header, grid_state, short};
 use super::offline::Offline;
 use super::query_tab::{CLOCK, mark};
-use super::reader::SharedReader;
+use super::reader::{Heard, SharedReader};
 use super::result::{duration, grouped};
 use super::shell::{Entry, Shell};
 use super::suggest::{FieldCompletion, SharedCatalog, accept};
@@ -443,13 +443,13 @@ impl TableTab {
             .ok()?
     }
 
-    pub fn recheck(&self, is_reached: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn recheck(&self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         let shell = self.shell.clone();
         let connection_id = self.connection.connection_id.clone();
         window.defer(cx, move |window, cx| {
             shell
                 .update(cx, |shell, cx| {
-                    shell.recheck(&connection_id, is_reached, window, cx);
+                    shell.recheck(&connection_id, heard, window, cx);
                 })
                 .ok();
         });
@@ -578,9 +578,15 @@ impl TableTab {
 
     // Shows the same page again; text typed since then waits for Enter
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let page = match &self.shown {
-            Some(shown) if !matches!(self.load, Load::Failed { .. }) => shown.page.clone(),
-            _ => self.page(0, cx),
+        let page = match (&self.load, &self.shown) {
+            (
+                Load::Failed {
+                    lost: Some(page), ..
+                },
+                _,
+            ) => page.clone(),
+            (Load::Failed { .. }, _) | (_, None) => self.page(0, cx),
+            (_, Some(shown)) => shown.page.clone(),
         };
         self.load(page, window, cx);
     }
@@ -775,13 +781,11 @@ impl TableTab {
             let result = read(reader, runtime, connection, login, run).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(read) => {
-                    this.recheck(true, window, cx);
+                    this.recheck(Heard::Answer, window, cx);
                     this.show(page, read, catalog, since.elapsed().as_millis(), window, cx);
                 }
                 Err(error) => {
-                    if error.connection_lost && !error.is_login_refused() {
-                        this.recheck(false, window, cx);
-                    }
+                    this.recheck(Heard::of(&error), window, cx);
                     this.refuse(error, &sql, page, cx);
                 }
             })
@@ -1387,7 +1391,16 @@ async fn read(
     let mut run = start(&session);
     let mut columns = Vec::new();
     let mut rows = Vec::new();
-    while let Some(event) = run.next().await {
+    let given_up = reader.given_up();
+    tokio::pin!(given_up);
+    loop {
+        let event = tokio::select! {
+            event = run.next() => event,
+            () = &mut given_up => return Err(DbError::lost("the server did not answer in time")),
+        };
+        let Some(event) = event else {
+            break;
+        };
         match event {
             Event::Columns(found) => columns = found,
             Event::Rows(batch) => rows.extend(batch),

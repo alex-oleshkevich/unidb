@@ -46,7 +46,7 @@ impl DbError {
         }
     }
 
-    fn lost(message: impl Into<String>) -> Self {
+    pub(crate) fn lost(message: impl Into<String>) -> Self {
         Self {
             connection_lost: true,
             ..Self::new(message)

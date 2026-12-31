@@ -35,6 +35,7 @@ use super::cell_menu::{
 use super::controls::{menu_item, normal, segments, small, text_input};
 use super::grid::{Grid, GridView};
 use super::offline::Offline;
+use super::reader::Heard;
 use super::result::{Closed, Offer, ResultPane, RunState, Statement, grouped};
 use super::shell::{Entry, Shell};
 use super::suggest::{SharedCatalog, SqlCompletion, accept};
@@ -929,8 +930,10 @@ impl QueryTab {
                 Some(session) => session,
                 None => match open(runtime, connection, login, access, schema).await {
                     Ok(session) => {
-                        this.update_in(cx, |this, window, cx| this.recheck(true, window, cx))
-                            .ok();
+                        this.update_in(cx, |this, window, cx| {
+                            this.recheck(Heard::Answer, window, cx);
+                        })
+                        .ok();
                         Rc::new(session)
                     }
                     Err(error) => {
@@ -1049,6 +1052,9 @@ impl QueryTab {
     }
 
     fn receive(&mut self, index: usize, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(event, Event::Columns(_)) {
+            self.recheck(Heard::Answer, window, cx);
+        }
         let pane = &mut self.results[index];
         match event {
             Event::Columns(columns) => pane.grid.update(cx, |grid, cx| {
@@ -1088,11 +1094,11 @@ impl QueryTab {
             End::Failed(error) => self.open_on_offer(error, cx),
             _ => None,
         };
-        if let End::Failed(error) = &end
-            && error.connection_lost
-            && !error.is_login_refused()
-        {
-            self.recheck(false, window, cx);
+        match &end {
+            End::Failed(error) => self.recheck(Heard::of(error), window, cx),
+            End::Complete { .. } | End::Stopped => self.recheck(Heard::Answer, window, cx),
+            // It can be cancelled before it is sent
+            End::Cancelled => {}
         }
         let pane = &mut self.results[index];
         pane.control = None;
@@ -1139,13 +1145,13 @@ impl QueryTab {
             .ok()?
     }
 
-    fn recheck(&self, is_reached: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn recheck(&self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         let shell = self.shell.clone();
         let connection_id = self.connection.connection_id.clone();
         window.defer(cx, move |window, cx| {
             shell
                 .update(cx, |shell, cx| {
-                    shell.recheck(&connection_id, is_reached, window, cx);
+                    shell.recheck(&connection_id, heard, window, cx);
                 })
                 .ok();
         });

@@ -1,7 +1,8 @@
 use std::rc::Rc;
 
 use gpui_kit::Task;
-use tokio::sync::Mutex;
+use tokio::sync::futures::Notified;
+use tokio::sync::{Mutex, Notify};
 
 use super::Runtime;
 use super::query_tab::open;
@@ -9,13 +10,38 @@ use crate::db::{Access, DbError, Session};
 use crate::project::Connection;
 use crate::secrets::Login;
 
+// What an answer, or none, says about the server
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    Answer,
+    // It is there, but ended the session or refused a new one
+    Refusal,
+    Silence,
+}
+
+impl Heard {
+    pub fn of(error: &DbError) -> Self {
+        // The tab says itself that the login was refused
+        if !error.connection_lost || error.is_login_refused() {
+            Self::Answer
+        } else if error.code.is_some() {
+            Self::Refusal
+        } else {
+            Self::Silence
+        }
+    }
+}
+
 // The tree and the table tabs of a connection read through one session
 #[derive(Clone, Default)]
-pub struct SharedReader(Rc<Mutex<Option<Rc<Session>>>>);
+pub struct SharedReader {
+    slot: Rc<Mutex<Option<Rc<Session>>>>,
+    gone: Rc<Notify>,
+}
 
 impl SharedReader {
     pub fn is(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Rc::ptr_eq(&self.slot, &other.slot)
     }
 
     pub async fn session(
@@ -25,7 +51,7 @@ impl SharedReader {
         login: Login,
     ) -> Result<Rc<Session>, DbError> {
         // Held while connecting, so that a second caller waits for the same session
-        let mut shared = self.0.lock().await;
+        let mut shared = self.slot.lock().await;
         if let Some(session) = &*shared {
             return Ok(session.clone());
         }
@@ -37,23 +63,35 @@ impl SharedReader {
     }
 
     // A server that went away without a word leaves a session that never answers
-    pub async fn drop_silent(&self, patience: Task<()>) {
-        let Some(session) = self.0.lock().await.clone() else {
-            return;
+    pub async fn drop_silent(&self, patience: impl FnOnce() -> Task<()>) -> bool {
+        let Some(session) = self.slot.lock().await.clone() else {
+            return false;
         };
 
         let mut run = session.run_closed("select 1", 1);
         let answer = async { while run.next().await.is_some() {} };
         tokio::select! {
             biased;
-            () = answer => {}
-            () = patience => self.forget(&session).await,
+            () = answer => false,
+            () = patience() => {
+                self.forget(&session).await;
+                true
+            }
         }
+    }
+
+    // Reads that wait on a session of a server that is away would wait for ever
+    pub fn give_up(&self) {
+        self.gone.notify_waiters();
+    }
+
+    pub fn given_up(&self) -> Notified<'_> {
+        self.gone.notified()
     }
 
     // Another caller may have connected again already
     pub async fn forget(&self, lost: &Rc<Session>) {
-        self.0
+        self.slot
             .lock()
             .await
             .take_if(|session| Rc::ptr_eq(session, lost));
