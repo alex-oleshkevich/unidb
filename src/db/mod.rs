@@ -290,7 +290,6 @@ impl Session {
         self.start(sql.into(), limits, MAX_CELL_BYTES, long.clone())
     }
 
-    // Closes the result at the limit, so that the next statement does not wait
     // Long values come cut: a table reads one again when it is looked at
     pub fn run_page(&self, sql: impl Into<String>, limits: Limits) -> Run {
         self.start(sql.into(), limits, MAX_CELL_BYTES, LongValues::new(0))
