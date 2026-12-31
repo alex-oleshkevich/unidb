@@ -35,6 +35,7 @@ use crate::layout::{Layout, LayoutFile};
 use crate::local::{AlreadyOpen, Approval, Claim, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
 use crate::secrets::{Keyring, Login, SecretError, SystemKeyring};
+use crate::settings::{Layer, Setting, Settings};
 pub use draft::Draft;
 use windows::Windows;
 pub use windows::open;
@@ -144,8 +145,9 @@ impl Opened {
     // The tabs are read under the claim: the window that had it may have just written them
     pub fn claim(&mut self) -> Result<Claim> {
         let claim = Claim::new(&self.scratchpad)?;
+        let settings = self.settings();
         if let Some(opened) = &self.project
-            && opened.state.settings.restore_tabs
+            && settings.is_on(Setting::RestoreTabs)
         {
             let file = opened.local.layout(&opened.known.project_id);
             let layout = file.read(&self.scratchpad);
@@ -163,11 +165,16 @@ impl Opened {
         }
 
         let local = Local::system()?;
-        let last = local
-            .read()?
+        let state = local.read()?;
+        let settings = Settings {
+            user: state.settings,
+            project: Layer::default(),
+        };
+        let last = state
             .projects
             .into_iter()
-            .find(|known| known.root.is_dir());
+            .find(|known| known.root.is_dir())
+            .filter(|_| settings.text(Setting::AtStart) == "last");
         match last {
             Some(known) => Self::project(known.root),
             None => Self::project(local.new_project()?),
@@ -187,6 +194,15 @@ impl Opened {
             project: None,
             layout: None,
         })
+    }
+
+    fn settings(&self) -> Settings {
+        self.project
+            .as_ref()
+            .map_or_else(Settings::default, |opened| Settings {
+                user: opened.state.settings.clone(),
+                project: opened.project.settings(),
+            })
     }
 
     fn root(&self) -> Option<PathBuf> {

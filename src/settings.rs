@@ -1,0 +1,390 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+const MAX_TEXT_CHARS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    General,
+    Appearance,
+    Editor,
+    Tables,
+    Queries,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    AtStart,
+    RestoreTabs,
+    ExportFolder,
+    Theme,
+    UiFont,
+    UiSize,
+    CodeFont,
+    CodeSize,
+    TableRows,
+    RowCounts,
+    Run,
+    CompleteWhileTyping,
+    TabSize,
+    WrapLines,
+    PageRows,
+    LongValues,
+    FormatDocuments,
+    NullText,
+    Dates,
+    ThousandsSeparator,
+    RowLimit,
+    PausedResult,
+    StatementTimeout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Value {
+    Switch(bool),
+    Number(u32),
+    Text(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Switch(bool),
+    // Stored names with their labels; the first one is the default
+    Choice(&'static [(&'static str, &'static str)]),
+    Number {
+        default: u32,
+        min: u32,
+        max: u32,
+        unit: &'static str,
+    },
+    Text(&'static str),
+    // Empty for the first installed font of the program's own list
+    Font,
+    // Empty for the Downloads folder
+    Folder,
+}
+
+pub struct Spec {
+    pub setting: Setting,
+    pub page: Page,
+    pub name: &'static str,
+    pub label: &'static str,
+    pub control: Control,
+}
+
+const fn spec(
+    setting: Setting,
+    page: Page,
+    name: &'static str,
+    label: &'static str,
+    control: Control,
+) -> Spec {
+    Spec {
+        setting,
+        page,
+        name,
+        label,
+        control,
+    }
+}
+
+const fn number(default: u32, min: u32, max: u32, unit: &'static str) -> Control {
+    Control::Number {
+        default,
+        min,
+        max,
+        unit,
+    }
+}
+
+// In the order of Setting, which is the order on the screen
+pub static SPECS: [Spec; 23] = [
+    spec(
+        Setting::AtStart,
+        Page::General,
+        "at_start",
+        "At start",
+        Control::Choice(&[("last", "Last project"), ("empty", "Empty")]),
+    ),
+    spec(
+        Setting::RestoreTabs,
+        Page::General,
+        "restore_tabs",
+        "Restore tabs",
+        Control::Switch(true),
+    ),
+    spec(
+        Setting::ExportFolder,
+        Page::General,
+        "export_folder",
+        "Save exports to",
+        Control::Folder,
+    ),
+    spec(
+        Setting::Theme,
+        Page::Appearance,
+        "theme",
+        "Theme",
+        Control::Choice(&[("system", "System"), ("light", "Light"), ("dark", "Dark")]),
+    ),
+    spec(
+        Setting::UiFont,
+        Page::Appearance,
+        "ui_font",
+        "Interface font",
+        Control::Font,
+    ),
+    spec(
+        Setting::UiSize,
+        Page::Appearance,
+        "ui_size",
+        "Interface size",
+        number(14, 11, 20, "px"),
+    ),
+    spec(
+        Setting::CodeFont,
+        Page::Appearance,
+        "code_font",
+        "Code font",
+        Control::Font,
+    ),
+    spec(
+        Setting::CodeSize,
+        Page::Appearance,
+        "code_size",
+        "Code size",
+        number(13, 10, 24, "px"),
+    ),
+    spec(
+        Setting::TableRows,
+        Page::Appearance,
+        "table_rows",
+        "Table rows",
+        Control::Choice(&[("compact", "Compact"), ("normal", "Normal")]),
+    ),
+    spec(
+        Setting::RowCounts,
+        Page::Appearance,
+        "row_counts",
+        "Counts in the tree",
+        Control::Switch(true),
+    ),
+    spec(
+        Setting::Run,
+        Page::Editor,
+        "run",
+        "Run",
+        Control::Choice(&[("statement", "Statement"), ("file", "File")]),
+    ),
+    spec(
+        Setting::CompleteWhileTyping,
+        Page::Editor,
+        "complete_while_typing",
+        "Complete while typing",
+        Control::Switch(true),
+    ),
+    spec(
+        Setting::TabSize,
+        Page::Editor,
+        "tab_size",
+        "Tab size",
+        number(2, 1, 8, "spaces"),
+    ),
+    spec(
+        Setting::WrapLines,
+        Page::Editor,
+        "wrap_lines",
+        "Wrap lines",
+        Control::Switch(false),
+    ),
+    spec(
+        Setting::PageRows,
+        Page::Tables,
+        "page_rows",
+        "Rows per page",
+        number(500, 10, 10_000, "rows"),
+    ),
+    spec(
+        Setting::LongValues,
+        Page::Tables,
+        "long_values",
+        "Open long values in",
+        Control::Choice(&[("panel", "Panel"), ("dialog", "Dialog")]),
+    ),
+    spec(
+        Setting::FormatDocuments,
+        Page::Tables,
+        "format_documents",
+        "Format JSON and XML when opened",
+        Control::Switch(true),
+    ),
+    spec(
+        Setting::NullText,
+        Page::Tables,
+        "null_text",
+        "NULL shown as",
+        Control::Text("NULL"),
+    ),
+    spec(
+        Setting::Dates,
+        Page::Tables,
+        "dates",
+        "Dates",
+        Control::Choice(&[("server", "Server"), ("local", "Local time")]),
+    ),
+    spec(
+        Setting::ThousandsSeparator,
+        Page::Tables,
+        "thousands_separator",
+        "Thousands separator",
+        Control::Switch(false),
+    ),
+    spec(
+        Setting::RowLimit,
+        Page::Queries,
+        "row_limit",
+        "Row limit",
+        number(1_000, 10, 100_000, "rows"),
+    ),
+    spec(
+        Setting::PausedResult,
+        Page::Queries,
+        "paused_result",
+        "Close a paused result after",
+        number(30, 1, 3_600, "s"),
+    ),
+    spec(
+        Setting::StatementTimeout,
+        Page::Queries,
+        "statement_timeout",
+        "Statement timeout, 0 for none",
+        number(0, 0, 86_400, "s"),
+    ),
+];
+
+impl Setting {
+    pub fn spec(self) -> &'static Spec {
+        &SPECS[self as usize]
+    }
+
+    // How the program looks and starts is a matter of this computer
+    pub fn is_for_project(self) -> bool {
+        matches!(
+            self.spec().page,
+            Page::Editor | Page::Tables | Page::Queries
+        )
+    }
+
+    fn default(self) -> Value {
+        match self.spec().control {
+            Control::Switch(on) => Value::Switch(on),
+            Control::Choice(choices) => Value::Text(choices[0].0.to_string()),
+            Control::Number { default, .. } => Value::Number(default),
+            Control::Text(text) => Value::Text(text.to_string()),
+            Control::Font | Control::Folder => Value::Text(String::new()),
+        }
+    }
+
+    pub fn accepts(self, value: &Value) -> bool {
+        match (self.spec().control, value) {
+            (Control::Switch(_), Value::Switch(_)) => true,
+            (Control::Number { min, max, .. }, Value::Number(number)) => {
+                (min..=max).contains(number)
+            }
+            (Control::Choice(choices), Value::Text(text)) => {
+                choices.iter().any(|(name, _)| name == text)
+            }
+            (Control::Text(_) | Control::Font, Value::Text(text)) => {
+                text.chars().count() <= MAX_TEXT_CHARS && !text.contains(char::is_control)
+            }
+            (Control::Folder, Value::Text(text)) => !text.contains('\0'),
+            _ => false,
+        }
+    }
+}
+
+// The values one file gives. Names of a newer version stay in it
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Layer(BTreeMap<String, serde_json::Value>);
+
+impl Layer {
+    pub fn get(&self, setting: Setting) -> Option<Value> {
+        let value = self.0.get(setting.spec().name)?;
+
+        serde_json::from_value(value.clone())
+            .ok()
+            .filter(|value| setting.accepts(value))
+    }
+
+    pub fn set(&mut self, setting: Setting, value: Option<Value>) {
+        let name = setting.spec().name.to_string();
+        match value.and_then(|value| serde_json::to_value(value).ok()) {
+            Some(value) => self.0.insert(name, value),
+            None => self.0.remove(&name),
+        };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Default,
+    User,
+    Project,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub user: Layer,
+    pub project: Layer,
+}
+
+impl Settings {
+    pub fn find(&self, setting: Setting) -> (Value, Origin) {
+        let project = setting
+            .is_for_project()
+            .then(|| self.project.get(setting))
+            .flatten();
+        if let Some(value) = project {
+            return (value, Origin::Project);
+        }
+
+        match self.user.get(setting) {
+            Some(value) => (value, Origin::User),
+            None => (setting.default(), Origin::Default),
+        }
+    }
+
+    pub fn is_on(&self, setting: Setting) -> bool {
+        self.find(setting).0 == Value::Switch(true)
+    }
+
+    pub fn number(&self, setting: Setting) -> u32 {
+        match self.find(setting).0 {
+            Value::Number(number) => number,
+            Value::Switch(_) | Value::Text(_) => 0,
+        }
+    }
+
+    pub fn text(&self, setting: Setting) -> String {
+        match self.find(setting).0 {
+            Value::Text(text) => text,
+            Value::Switch(_) | Value::Number(_) => String::new(),
+        }
+    }
+}
+
+// Every word of the search is in the label, whatever page it is on
+pub fn search(text: &str) -> Vec<&'static Spec> {
+    let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+
+    SPECS
+        .iter()
+        .filter(|spec| {
+            let label = spec.label.to_lowercase();
+            words.iter().all(|word| label.contains(word))
+        })
+        .collect()
+}

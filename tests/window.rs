@@ -21,6 +21,7 @@ use unidb::db::Password;
 use unidb::local::{Claim, Local};
 use unidb::project::{ConnectionKind, Project};
 use unidb::secrets::{Keyring, SecretError};
+use unidb::settings::{Setting, Value};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 const SQLITE_FILE: &str = r#"
@@ -1034,7 +1035,11 @@ fn a_setting_turns_the_restore_off(cx: &mut TestAppContext) {
 
     let local = Local::at(opening.data.path());
     local
-        .update(|state| state.settings.restore_tabs = false)
+        .update(|state| {
+            state
+                .settings
+                .set(Setting::RestoreTabs, Some(Value::Switch(false)));
+        })
         .unwrap();
     opening.restart(cx);
     opening.with(cx, |window, _| assert!(window.try_find("filter").is_some()));

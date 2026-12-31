@@ -5,11 +5,51 @@ use tokio::sync::{mpsc, watch};
 
 use super::{DbError, MAX_MESSAGE_CHARS};
 
-pub(super) const HOLD: Duration = Duration::from_secs(30);
+const HOLD: Duration = Duration::from_secs(30);
 const BATCH_ROWS: usize = 200;
 const BATCH_AGE: Duration = Duration::from_millis(50);
 const BATCHES_IN_FLIGHT: usize = 8;
 pub(super) const MAX_MESSAGES: usize = 200;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub rows: usize,
+    // How long a result waits at the row limit; zero closes it there
+    pub hold: Duration,
+    pub timeout: Option<Duration>,
+}
+
+impl Limits {
+    pub fn of(rows: usize) -> Self {
+        Self {
+            rows,
+            hold: HOLD,
+            timeout: None,
+        }
+    }
+
+    pub fn closed(self) -> Self {
+        Self {
+            hold: Duration::ZERO,
+            ..self
+        }
+    }
+}
+
+// Ends when the statement has used up its time; the time it waits for the user does not count
+pub(super) async fn passed(mut deadline: watch::Receiver<Option<tokio::time::Instant>>) {
+    loop {
+        let ends = *deadline.borrow_and_update();
+        let changed = tokio::select! {
+            changed = deadline.changed() => changed,
+            () = tokio::time::sleep_until(ends.unwrap_or_else(tokio::time::Instant::now)),
+                if ends.is_some() => return,
+        };
+        if changed.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Column {
@@ -179,19 +219,15 @@ pub(super) struct Sink {
     events: mpsc::Sender<Event>,
     more: mpsc::Receiver<()>,
     cancelled: watch::Receiver<bool>,
-    limit: usize,
-    hold: Duration,
+    limits: Limits,
+    deadline: watch::Sender<Option<tokio::time::Instant>>,
     sent: usize,
     batch: Vec<Row>,
     flushed: Instant,
     stopped: bool,
 }
 
-pub(super) fn channel(
-    limit: usize,
-    hold: Duration,
-    cell_bytes: usize,
-) -> (Run, Sink, watch::Receiver<bool>) {
+pub(super) fn channel(limits: Limits, cell_bytes: usize) -> (Run, Sink, watch::Receiver<bool>) {
     let (events, receive_events) = mpsc::channel(BATCHES_IN_FLIGHT);
     let (more, wait_more) = mpsc::channel(1);
     let (cancel, cancelled) = watch::channel(false);
@@ -207,8 +243,8 @@ pub(super) fn channel(
         events,
         more: wait_more,
         cancelled: cancelled.clone(),
-        limit: limit.max(1),
-        hold,
+        limits,
+        deadline: watch::channel(None).0,
         sent: 0,
         batch: Vec::new(),
         flushed: Instant::now(),
@@ -221,7 +257,24 @@ pub(super) fn channel(
 impl Sink {
     // A closed run is one that another statement of the same session follows
     pub fn is_closed(&self) -> bool {
-        self.hold.is_zero()
+        self.limits.hold.is_zero()
+    }
+
+    pub fn timeout(&self) -> Option<Duration> {
+        self.limits.timeout
+    }
+
+    pub fn start(&self) -> watch::Receiver<Option<tokio::time::Instant>> {
+        self.set_deadline();
+        self.deadline.subscribe()
+    }
+
+    fn set_deadline(&self) {
+        let ends = self
+            .limits
+            .timeout
+            .map(|it| tokio::time::Instant::now() + it);
+        self.deadline.send_replace(ends);
     }
 
     pub fn stopped(&self) -> bool {
@@ -238,21 +291,23 @@ impl Sink {
             return false;
         }
 
-        if self.sent == self.limit {
+        if self.sent == self.limits.rows.max(1) {
             // A request left over from an earlier page must not open this one
             while self.more.try_recv().is_ok() {}
             self.flush().await;
             self.send(Event::LimitReached).await;
+            self.deadline.send_replace(None);
 
             let wanted = tokio::select! {
                 more = self.more.recv() => more.is_some(),
                 _ = self.cancelled.wait_for(|cancelled| *cancelled) => false,
-                _ = tokio::time::sleep(self.hold) => false,
+                _ = tokio::time::sleep(self.limits.hold) => false,
             };
             if !wanted {
                 self.stopped = true;
                 return false;
             }
+            self.set_deadline();
             self.sent = 0;
         }
 

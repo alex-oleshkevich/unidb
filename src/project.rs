@@ -10,9 +10,11 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
 use crate::db::{Access, CertFile, ClientCert, Engine, Server, Target, Tls, is_local_host};
 use crate::files::{self, OnDisk};
+use crate::settings::{Layer, SPECS, Setting, Value};
 
 pub const FILE: &str = "unidb.toml";
 const QUERIES: &str = "queries";
+const SETTINGS: &str = "settings";
 const MAX_SEARCHED_FILE: u64 = 64 * 1024;
 const MAX_SEARCHED: usize = 4 * 1024 * 1024;
 const MAX_MEGABYTES: u64 = 1;
@@ -318,6 +320,51 @@ impl Project {
         paths.sort();
 
         Ok(paths)
+    }
+
+    // What the file may set and sets rightly. The rest of it, a right to write too, is not read
+    pub fn settings(&self) -> Layer {
+        let mut layer = Layer::default();
+        let Some(table) = self.document.get(SETTINGS).and_then(Item::as_table_like) else {
+            return layer;
+        };
+        for spec in SPECS.iter().filter(|spec| spec.setting.is_for_project()) {
+            let Some(item) = table.get(spec.name) else {
+                continue;
+            };
+            let number = item.as_integer().and_then(|it| u32::try_from(it).ok());
+            let found = item
+                .as_bool()
+                .map(Value::Switch)
+                .or(number.map(Value::Number))
+                .or(item.as_str().map(|text| Value::Text(text.to_string())))
+                .filter(|found| spec.setting.accepts(found));
+            layer.set(spec.setting, found);
+        }
+
+        layer
+    }
+
+    pub fn save_setting(&mut self, setting: Setting, value: Option<Value>) -> Result<()> {
+        let name = setting.spec().name;
+        if !setting.is_for_project() {
+            bail!("{name} is not a setting of a project");
+        }
+
+        let mut document = self.document.clone();
+        let table = document
+            .entry(SETTINGS)
+            .or_insert(Item::Table(Table::new()))
+            .as_table_like_mut()
+            .with_context(|| format!("\"{SETTINGS}\" in {FILE} is not a table"))?;
+        match value {
+            Some(Value::Switch(on)) => table.insert(name, toml_edit::value(on)),
+            Some(Value::Number(number)) => table.insert(name, toml_edit::value(i64::from(number))),
+            Some(Value::Text(text)) => table.insert(name, toml_edit::value(text)),
+            None => table.remove(name),
+        };
+
+        self.write(document)
     }
 
     fn write(&mut self, document: DocumentMut) -> Result<()> {

@@ -10,6 +10,7 @@ use sha2::{Digest as _, Sha256};
 use crate::db::{Access, Target};
 use crate::layout::LayoutFile;
 use crate::project::{Connection, replace_file};
+use crate::settings::Layer;
 
 const FILE: &str = "local.json";
 const LOCK: &str = "local.lock";
@@ -84,24 +85,12 @@ impl Approval {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub restore_tabs: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self { restore_tabs: true }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
     // The one opened last comes first. None is dropped: its id names its scratchpad
     pub projects: Vec<KnownProject>,
-    pub settings: Settings,
+    pub settings: Layer,
     approvals: BTreeMap<String, Approval>,
 }
 

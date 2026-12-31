@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
-pub use run::{Cell, Column, Control, End, Event, Row, Run};
+pub use run::{Cell, Column, Control, End, Event, Limits, Row, Run};
 pub use target::{
     Access, Engine, Password, Server, Target, TargetError, Tls, TlsMode, is_local_host, names_tls,
 };
@@ -193,21 +193,25 @@ impl Session {
     }
 
     pub fn run(&self, sql: impl Into<String>, limit: usize) -> Run {
-        self.start(sql.into(), limit, run::HOLD, MAX_CELL_BYTES)
+        self.run_within(sql, Limits::of(limit))
+    }
+
+    pub fn run_within(&self, sql: impl Into<String>, limits: Limits) -> Run {
+        self.start(sql.into(), limits, MAX_CELL_BYTES)
     }
 
     // Closes the result at the limit, so that the next statement does not wait
     pub fn run_closed(&self, sql: impl Into<String>, limit: usize) -> Run {
-        self.start(sql.into(), limit, Duration::ZERO, MAX_CELL_BYTES)
+        self.run_within(sql, Limits::of(limit).closed())
     }
 
     // Cells as long as the value panel shows; a second row tells that the first is not the only one
     pub fn run_value(&self, sql: impl Into<String>) -> Run {
-        self.start(sql.into(), 2, Duration::ZERO, MAX_VALUE_BYTES)
+        self.start(sql.into(), Limits::of(2).closed(), MAX_VALUE_BYTES)
     }
 
-    fn start(&self, sql: String, limit: usize, hold: Duration, cell_bytes: usize) -> Run {
-        let (run, sink, cancelled) = run::channel(limit, hold, cell_bytes);
+    fn start(&self, sql: String, limits: Limits, cell_bytes: usize) -> Run {
+        let (run, sink, cancelled) = run::channel(limits, cell_bytes);
         let job = Job {
             sql,
             sink,
@@ -237,17 +241,25 @@ async fn perform(db: &mut Db, job: Job) {
         return;
     }
 
+    let timeout = sink.timeout();
+    let deadline = sink.start();
     let canceller = db.canceller();
     let mut signal = cancelled.clone();
     let (done, finished) = oneshot::channel::<()>();
     let watcher = tokio::spawn(async move {
         tokio::select! {
             biased;
-            _ = finished => return,
+            _ = finished => return false,
             // An error means the run's owner is gone, which stops the query too
-            _ = signal.wait_for(|cancelled| *cancelled) => {}
+            _ = signal.wait_for(|cancelled| *cancelled) => {
+                canceller.cancel().await;
+                false
+            }
+            () = run::passed(deadline) => {
+                canceller.cancel().await;
+                true
+            }
         }
-        canceller.cancel().await;
     });
 
     let result = db.run(&sql, &mut sink).await;
@@ -255,11 +267,17 @@ async fn perform(db: &mut Db, job: Job) {
     let was_cancelled = *cancelled.borrow_and_update() || cancelled.has_changed().is_err();
     drop(done);
     // A cancel still on its way would hit the next statement
-    let _ = watcher.await;
+    let timed_out = watcher.await.unwrap_or_default();
 
     let end = match result {
         Ok(_) if sink.stopped() && !was_cancelled => End::Stopped,
         Ok(affected) if !sink.stopped() => End::Complete { affected },
+        Err(error) if timed_out && !was_cancelled && !error.connection_lost => {
+            let seconds = timeout.map_or(0, |timeout| timeout.as_secs());
+            End::Failed(DbError::new(format!(
+                "stopped: it ran longer than the statement timeout of {seconds} s"
+            )))
+        }
         Err(error) if !was_cancelled || error.connection_lost => End::Failed(error.capped()),
         _ => End::Cancelled,
     };
