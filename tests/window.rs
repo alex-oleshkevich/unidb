@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,14 +16,21 @@ use gpui_kit::{
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
-use unidb::app::{self, Opened, OpenedProject};
+use unidb::app::{self, CloseWindow, Opened, OpenedProject};
 use unidb::db::Password;
 use unidb::history::{History, Outcome};
-use unidb::local::Local;
+use unidb::local::{Claim, Local};
 use unidb::project::Project;
 use unidb::secrets::{Keyring, SecretError};
 
 const PATIENCE: Duration = Duration::from_secs(10);
+const SQLITE_FILE: &str = r#"
+[[connections]]
+id = "till"
+name = "till"
+engine = "sqlite"
+path = "till.db"
+"#;
 const KEY_FILE: &str = r#"
 [[connections]]
 id = "shop"
@@ -62,16 +69,24 @@ struct Opening {
     window: AnyWindowHandle,
     root: TempDir,
     keyring: Arc<Memory>,
-    _data: TempDir,
+    data: TempDir,
     _runtime: Runtime,
 }
 
 fn open(file: &str, cx: &mut TestAppContext) -> Opening {
+    open_queries(file, &[], cx)
+}
+
+fn open_queries(file: &str, queries: &[(&str, &str)], cx: &mut TestAppContext) -> Opening {
     let runtime = Runtime::new().unwrap();
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     if !file.is_empty() {
         fs::write(root.path().join("unidb.toml"), file).unwrap();
+    }
+    fs::create_dir(root.path().join("queries")).unwrap();
+    for (name, text) in queries {
+        fs::write(root.path().join("queries").join(name), text).unwrap();
     }
     let local = Local::at(data.path());
     let known = local.opened(root.path()).unwrap();
@@ -79,7 +94,7 @@ fn open(file: &str, cx: &mut TestAppContext) -> Opening {
     let opened = Opened {
         name: "test".into(),
         connections: project.connections().to_vec(),
-        queries: Vec::new(),
+        queries: project.queries().unwrap(),
         password: None,
         scratchpad: local.scratchpad(&known.project_id),
         history: History::new(local.clone(), &known.project_id),
@@ -109,7 +124,8 @@ fn show(
     };
     cx.update(|cx| {
         app::init(shared, cx);
-        app::open(opened, cx);
+        let claim = Claim::new(&opened.scratchpad).unwrap();
+        app::open(opened, claim, cx);
     });
     cx.run_until_parked();
 
@@ -117,7 +133,7 @@ fn show(
         window: cx.windows()[0],
         root,
         keyring,
-        _data: data,
+        data,
         _runtime: runtime,
     }
 }
@@ -130,6 +146,14 @@ impl Opening {
             act(window, cx)
         })
         .unwrap()
+    }
+
+    fn press(&self, key: &str, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| window.press(key, cx));
+    }
+
+    fn is_asked(&self, cx: &mut TestAppContext) -> bool {
+        self.with(cx, |window, _| window.has_active_prompt())
     }
 
     fn check(&self, cx: &mut TestAppContext) -> String {
@@ -497,6 +521,165 @@ fn a_second_address_brings_no_certificates_of_the_first(cx: &mut TestAppContext)
     for label in ["CA file", "Client cert", "Client key"] {
         assert_eq!(opening.value(label, cx), "", "{label}");
     }
+}
+
+// The query "a.sql" with "select 1", open and changed to "select 12"
+fn open_changed_query(cx: &mut TestAppContext) -> (Opening, PathBuf) {
+    let opening = open_queries(SQLITE_FILE, &[("a.sql", "select 1")], cx);
+    let path = opening.root.path().join("queries").join("a.sql");
+    opening.press("secondary-p", cx);
+    opening.with(cx, |window, cx| window.input("a.sql", cx));
+    opening.press("enter", cx);
+    opening.press("secondary-end", cx);
+    opening.with(cx, |window, cx| window.input("2", cx));
+
+    (opening, path)
+}
+
+// Bytes this program can not read are someone's work too.
+// GIVEN a changed query whose file became Latin-1 on disk
+// WHEN the user saves it and cancels, and then saves it again and overwrites
+// THEN the first answer leaves the file as it is, and the second writes the query
+#[gpui_kit::test]
+fn asks_before_it_overwrites_what_it_can_not_read(cx: &mut TestAppContext) {
+    let (opening, path) = open_changed_query(cx);
+    let latin = b"select 'caf\xe9'";
+    fs::write(&path, latin).unwrap();
+
+    opening.press("secondary-s", cx);
+    assert!(opening.is_asked(cx));
+    opening.press("escape", cx);
+    assert!(!opening.is_asked(cx));
+    assert_eq!(fs::read(&path).unwrap(), latin);
+
+    opening.press("secondary-s", cx);
+    opening.press("enter", cx);
+    opening.with(cx, |_, _| {});
+    assert_eq!(fs::read_to_string(&path).unwrap(), "select 12");
+}
+
+// Closing a tab asks about a changed file as Ctrl+S does.
+// GIVEN a changed query whose file says "select 3" on disk now
+// WHEN the user closes the tab, picks Save, and then Reload
+// THEN the file is as it was, and the tab stays with "select 3" in it
+// AND after another change, Save and Overwrite on a file changed again write the tab and close it
+#[gpui_kit::test]
+fn asks_about_a_changed_file_when_a_tab_closes(cx: &mut TestAppContext) {
+    let (opening, path) = open_changed_query(cx);
+    let copy_all = |cx: &mut TestAppContext| {
+        opening.press("secondary-a", cx);
+        opening.press("secondary-c", cx);
+        cx.read_from_clipboard().and_then(|item| item.text())
+    };
+    fs::write(&path, "select 3").unwrap();
+
+    opening.press("secondary-w", cx);
+    opening.press("enter", cx);
+    assert!(opening.is_asked(cx));
+    opening.with(cx, |window, cx| {
+        window.click(ElementId::from(("prompt-answer", 1usize)), cx);
+    });
+    assert!(!opening.is_asked(cx));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "select 3");
+    assert_eq!(copy_all(cx).as_deref(), Some("select 3"));
+
+    opening.with(cx, |window, cx| window.input("select 4", cx));
+    fs::write(&path, "select 5").unwrap();
+    opening.press("secondary-w", cx);
+    opening.press("enter", cx);
+    assert!(opening.is_asked(cx));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "select 5");
+    opening.press("enter", cx);
+    opening.with(cx, |_, _| {});
+    assert_eq!(fs::read_to_string(&path).unwrap(), "select 4");
+    // The keys go to the empty tab behind it
+    opening.with(cx, |window, cx| window.input("left", cx));
+    assert_eq!(copy_all(cx).as_deref(), Some("left"));
+}
+
+// An answer covers only the text the question was about.
+// GIVEN a changed query, a Latin-1 file in its place, and the question about it on the screen
+// WHEN the file becomes another Latin-1 text, and the user picks Overwrite
+// THEN the file is as it was, and the question is there again
+#[gpui_kit::test]
+fn asks_again_when_the_file_changes_under_the_question(cx: &mut TestAppContext) {
+    let (opening, path) = open_changed_query(cx);
+    fs::write(&path, b"select 'caf\xe9'").unwrap();
+    opening.press("secondary-s", cx);
+    assert!(opening.is_asked(cx));
+
+    let newer = b"select 'caf\xe9 au lait'";
+    fs::write(&path, newer).unwrap();
+    opening.press("enter", cx);
+
+    assert!(opening.is_asked(cx));
+    assert_eq!(fs::read(&path).unwrap(), newer);
+}
+
+// Reload shows what the file holds at that moment.
+// GIVEN a changed query, and the question that its file says "select 3" now
+// WHEN the file becomes "select 4", and the user picks Reload
+// THEN the tab shows "select 4"
+#[gpui_kit::test]
+fn reloads_the_newest_text(cx: &mut TestAppContext) {
+    let (opening, path) = open_changed_query(cx);
+    fs::write(&path, "select 3").unwrap();
+    opening.press("secondary-s", cx);
+
+    fs::write(&path, "select 4").unwrap();
+    opening.with(cx, |window, cx| {
+        window.click(ElementId::from(("prompt-answer", 1usize)), cx);
+    });
+    opening.press("secondary-a", cx);
+    opening.press("secondary-c", cx);
+
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("select 4"));
+}
+
+// A closing window takes the scratchpad to the disk first.
+// GIVEN a scratchpad with "select 1" typed just now
+// WHEN the window closes before the scratchpad saves itself
+// THEN its file has "select 1", and nothing is asked
+#[gpui_kit::test]
+fn a_closing_window_writes_the_scratchpad(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    opening.press("secondary-shift-p", cx);
+    opening.with(cx, |window, cx| window.input("Scratchpad", cx));
+    opening.press("enter", cx);
+    opening.with(cx, |window, cx| window.input("select 1", cx));
+
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    cx.run_until_parked();
+
+    assert!(cx.windows().is_empty());
+    let scratchpads = fs::read_dir(opening.data.path().join("scratchpads")).unwrap();
+    let texts: Vec<String> = scratchpads
+        .map(|file| file.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|name| name == "sql"))
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect();
+    assert_eq!(texts, ["select 1"]);
+}
+
+// A closed window lets the next one have the project.
+// GIVEN a project open in a window with its scratchpad in a tab
+// WHEN another window asks for the scratchpad before and after the first one closes
+// THEN it is refused, and then given
+#[gpui_kit::test]
+fn a_closed_window_gives_the_project_back(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let scratchpads = opening.data.path().join("scratchpads");
+    let lock = fs::read_dir(&scratchpads).unwrap().next().unwrap().unwrap();
+    let scratchpad = lock.path().with_extension("sql");
+    assert!(Claim::new(&scratchpad).is_err());
+
+    opening.with(cx, |window, _| window.remove_window());
+    cx.run_until_parked();
+
+    assert!(Claim::new(&scratchpad).is_ok());
 }
 
 // A long script runs to its end, not up to the results that can be kept.

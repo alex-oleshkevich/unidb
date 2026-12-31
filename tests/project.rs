@@ -2,7 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use unidb::db::{Access, CertFile, ClientCert, Server, Target, Tls};
-use unidb::project::{Connection, ConnectionKind, Project};
+use unidb::files::OnDisk;
+use unidb::project::{Connection, ConnectionKind, NewestFile, Project, save_query};
 
 const FILE: &str = r#"# shared with the team
 [[connections]]
@@ -327,4 +328,79 @@ fn does_not_save_a_query_it_could_not_open() {
 
     assert!(error.contains("larger than 16 MB"), "{error}");
     assert_eq!(project.queries().unwrap().len(), 1);
+}
+
+// A save replaces only what it knows.
+// GIVEN a file that says "theirs", and a tab that read "before"
+// WHEN the tab saves "mine", and then saves it again with the user's consent to lose "theirs"
+// THEN the first save tells what is there and leaves the folder as it was, and the second writes
+#[test]
+fn a_save_tells_what_it_would_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sql");
+    fs::write(&path, "theirs").unwrap();
+
+    let found = save_query(&path, "mine", "before", None).unwrap();
+    assert_eq!(found, Some(OnDisk::Text("theirs".into())));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "theirs");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    let found = save_query(&path, "mine", "before", found.as_ref()).unwrap();
+    assert_eq!(found, None);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+}
+
+// A slow write does not bring an old text back.
+// GIVEN a file with two writes on their way
+// WHEN the newer one lands first
+// THEN the file keeps its text
+#[test]
+fn a_late_write_loses_to_a_newer_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scratchpad.sql");
+    let file = NewestFile::new(path.clone());
+
+    assert!(file.clone().write(2, "newer").unwrap());
+    assert!(!file.write(1, "older").unwrap());
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), "newer");
+}
+
+// Consent to lose one unreadable file does not cover the next one.
+// GIVEN a Latin-1 file the user agreed to lose
+// WHEN another one of the same size and time takes its place before the save
+// THEN the save tells about it and leaves it alone
+#[test]
+fn consent_covers_one_unreadable_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sql");
+    fs::write(&path, b"caf\xe9").unwrap();
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let agreed = save_query(&path, "mine", "before", None).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&path, b"th\xe9s").unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(time).unwrap();
+    let found = save_query(&path, "mine", "before", agreed.as_ref()).unwrap();
+
+    assert!(matches!(found, Some(OnDisk::Unreadable { .. })));
+    assert_eq!(fs::read(&path).unwrap(), b"th\xe9s");
+}
+
+// Ctrl+S pressed twice is no change by another program.
+// GIVEN a query file that an earlier save has just written
+// WHEN the same text is saved again by a tab that still knows the text before it
+// THEN nothing is asked, and the file has the text
+#[test]
+fn the_same_text_is_saved_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sql");
+    fs::write(&path, "before").unwrap();
+
+    for _ in 0..2 {
+        assert!(save_query(&path, "mine", "before", None).unwrap().is_none());
+    }
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
 }

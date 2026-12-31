@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
@@ -13,7 +13,31 @@ use crate::project::{Connection, replace_file};
 
 const FILE: &str = "local.json";
 const LOCK: &str = "local.lock";
-const MAX_PROJECTS: usize = 50;
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("it is open in another window")]
+pub struct AlreadyOpen;
+
+// The right to write a scratchpad: one window at a time has it, and it ends with the process
+pub struct Claim {
+    _lock: File,
+}
+
+impl Claim {
+    pub fn new(scratchpad: &Path) -> Result<Self> {
+        let dir = scratchpad
+            .parent()
+            .context("the scratchpad has no folder")?;
+        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        let lock =
+            File::create(scratchpad.with_extension("lock")).context("cannot open the lock file")?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Self { _lock: lock }),
+            Err(TryLockError::WouldBlock) => Err(AlreadyOpen.into()),
+            Err(TryLockError::Error(error)) => Err(error).context("cannot lock the scratchpad"),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownProject {
@@ -63,7 +87,7 @@ impl Approval {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
-    // The one opened last comes first
+    // The one opened last comes first. None is dropped: its id names its scratchpad
     pub projects: Vec<KnownProject>,
     approvals: BTreeMap<String, Approval>,
     pub history: Settings,
@@ -132,16 +156,27 @@ impl Local {
 
     pub fn opened(&self, root: &Path) -> Result<KnownProject> {
         self.update(|state| {
-            let place = state.projects.iter().position(|known| known.root == root);
+            let known = &state.projects;
+            let place = known
+                .iter()
+                .position(|known| known.root == root)
+                // Kept under a link by an earlier version
+                .or_else(|| {
+                    known
+                        .iter()
+                        .position(|known| known.root.canonicalize().is_ok_and(|it| it == root))
+                });
             let project = match place {
-                Some(index) => state.projects.remove(index),
+                Some(index) => KnownProject {
+                    root: root.to_path_buf(),
+                    ..state.projects.remove(index)
+                },
                 None => KnownProject {
                     project_id: uuid::Uuid::new_v4().to_string(),
                     root: root.to_path_buf(),
                 },
             };
             state.projects.insert(0, project.clone());
-            state.projects.truncate(MAX_PROJECTS);
 
             project
         })
