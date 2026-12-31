@@ -115,11 +115,19 @@ fn refused_channel(line: &str) -> Option<&str> {
         .map(|(_, reason)| reason)
 }
 
+// What only -v says
+const NOISE: [&str; 6] = [
+    "debug1: ",
+    "debug2: ",
+    "debug3: ",
+    "OpenSSH_",
+    "Transferred: ",
+    "Bytes per second: ",
+];
+
 fn is_for_people(line: &str) -> bool {
     !line.trim().is_empty()
-        && !["debug1: ", "debug2: ", "debug3: ", "OpenSSH_"]
-            .iter()
-            .any(|start| line.starts_with(start))
+        && !NOISE.iter().any(|start| line.starts_with(start))
         && !line.chars().all(|next| next == '@')
 }
 
