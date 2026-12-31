@@ -286,7 +286,8 @@ impl History {
                 [&self.project_id],
             )?;
             db.execute(
-                "insert or replace into clears (project_id, at) values (?1, ?2)",
+                "insert into clears (project_id, at) values (?1, ?2)
+                 on conflict (project_id) do update set at = max(at, excluded.at)",
                 params![self.project_id, cleared_at],
             )?;
             mark_removed(db)

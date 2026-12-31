@@ -175,6 +175,14 @@ fn a_command_with_a_password_is_not_stored() {
             "insert into password_log (note) select set_password(1, 'hunter2')",
         ),
         (
+            Engine::Postgres,
+            "insert into password_resets (user_id) select id from users where password = 'hunter2'",
+        ),
+        (
+            Engine::MySql,
+            "insert into log set kind = 'password', note = set_password(1, 'hunter2')",
+        ),
+        (
             Engine::MySql,
             "insert into log set note = password('hunter2')",
         ),
