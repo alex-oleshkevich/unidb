@@ -139,6 +139,25 @@ pub fn open(project: Option<OpenProject>, cx: &mut App) {
     .detach();
 }
 
+// The next window of a closed project reads its file anew, and would not see what is set here
+pub fn leave(settings: &Entity<Settings>, cx: &mut App) {
+    let Some((window, view)) = cx.default_global::<Slot>().0.clone() else {
+        return;
+    };
+
+    window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                let project = view.project.as_ref();
+                if project.is_some_and(|project| project.settings == *settings) {
+                    view.bind(None, window, cx);
+                }
+            })
+            .ok();
+        })
+        .ok();
+}
+
 // With the last project gone, it would keep the program running
 pub fn close(cx: &mut App) {
     if let Some((window, view)) = cx.default_global::<Slot>().0.take() {

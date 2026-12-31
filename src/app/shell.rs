@@ -20,7 +20,8 @@ use gpui_kit::{
     AnyView, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
     Focusable as _, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     PathPromptOptions, PromptButton, PromptLevel, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, canvas,
+    div, px,
 };
 use rever_ui::{
     Palette, Panel, Panels, PanelsChanged, Side, WorkbenchState, empty_state, icon_button,
@@ -239,8 +240,11 @@ impl Shell {
             });
         })
         .detach();
-        cx.observe(&settings, |this, _, cx| this.build_tree(cx))
-            .detach();
+        cx.observe(&settings, |this, _, cx| {
+            this.build_tree(cx);
+            this.save_layout_later(cx);
+        })
+        .detach();
         cx.observe_global::<Updates>(|_, cx| cx.notify()).detach();
         let (layout_file, layout, problem) = match opened.layout {
             Some((file, Ok(layout))) => (Some(file), layout, None),
@@ -473,6 +477,9 @@ impl Shell {
 
     // None when there is nothing new to write; the answer is false when it could not be written
     fn write_layout(&mut self, cx: &mut Context<Self>) -> Option<Task<bool>> {
+        if !self.settings.read(cx).is_on(Setting::RestoreTabs) {
+            return None;
+        }
         let file = self.layout_file.clone()?;
         let layout = self.current_layout(cx);
         if self.layout.as_ref() == Some(&layout) {
@@ -1837,8 +1844,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         // The next start brings back what the layout has
-        let is_kept =
-            self.layout_file.is_some() && self.layout.as_ref() == Some(&self.current_layout(cx));
+        let is_kept = self.settings.read(cx).is_on(Setting::RestoreTabs)
+            && self.layout_file.is_some()
+            && self.layout.as_ref() == Some(&self.current_layout(cx));
         let unsaved: Vec<String> = self
             .tabs
             .iter()

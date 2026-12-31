@@ -226,6 +226,7 @@ impl TableTab {
             estimated_rows: None,
             has_rowid: false,
             columns: Vec::new(),
+            has_hidden_columns: false,
         };
         let first = Page {
             filter: saved.filter,

@@ -16,6 +16,8 @@ pub struct Preferences {
     pub user: Layer,
     pub keys: ChosenKeys,
     pub error: Option<SharedString>,
+    // Why nothing of the user is saved, for as long as it is so
+    unread: Option<SharedString>,
     // None before the first project is open, and when the file can not be read
     local: Option<Local>,
     saving: Option<Saving>,
@@ -62,6 +64,7 @@ pub fn start(local: Local, state: &State, cx: &mut App) {
 
     let preferences = cx.global_mut::<Preferences>();
     preferences.error = None;
+    preferences.unread = None;
     preferences.local = Some(local);
     adopt(state, cx);
 }
@@ -81,7 +84,9 @@ fn adopt(state: &State, cx: &mut App) {
 }
 
 pub fn fail(error: String, cx: &mut App) {
-    cx.global_mut::<Preferences>().error = Some(error.into());
+    let preferences = cx.global_mut::<Preferences>();
+    preferences.unread = Some(error.into());
+    preferences.error = preferences.unread.clone();
 }
 
 pub fn set(setting: Setting, value: Option<Value>, cx: &mut App) {
@@ -173,7 +178,7 @@ fn save(
         })
         .shared();
     let preferences = cx.global_mut::<Preferences>();
-    preferences.error = None;
+    preferences.error = preferences.unread.clone();
     preferences.saving = Some(saving.clone());
     let owner = settings.as_ref().map(Entity::entity_id);
     preferences.unsaved.push(owner);

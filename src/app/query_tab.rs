@@ -1088,6 +1088,12 @@ impl QueryTab {
             End::Failed(error) => self.open_on_offer(error, cx),
             _ => None,
         };
+        if let End::Failed(error) = &end
+            && error.connection_lost
+            && !error.is_login_refused()
+        {
+            self.recheck(false, window, cx);
+        }
         let pane = &mut self.results[index];
         pane.control = None;
         pane.offer = offer;
@@ -1099,9 +1105,6 @@ impl QueryTab {
             self.view = View::Rows;
             if error.connection_lost {
                 self.session = None;
-                if !error.is_login_refused() {
-                    self.recheck(false, window, cx);
-                }
             }
             if let Some(position) = error.position {
                 let start = pane.statement.start + position;
@@ -1897,7 +1900,7 @@ impl Render for QueryTab {
                                                 Editor::new(&self.editor)
                                                     .appearance(false)
                                                     .h(relative(1.))
-                                                    .line_height(px(22.)),
+                                                    .line_height(relative(1.7)),
                                                 cx,
                                             ),
                                         ),

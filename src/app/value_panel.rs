@@ -587,11 +587,12 @@ impl ValuePanel {
             Content::Bytes { bytes, .. } => {
                 let bytes = bytes.clone();
                 let rows = bytes.len().div_ceil(HEX_ROW_BYTES);
+                let row_height = size * 1.55;
                 let list = uniform_list("hex", rows, move |range, _, _| {
                     range
                         .map(|row| {
                             div()
-                                .h(px(20.))
+                                .h(row_height)
                                 .px(px(10.))
                                 .whitespace_nowrap()
                                 .child(hex_row(&bytes, row))

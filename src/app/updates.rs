@@ -68,7 +68,7 @@ fn follow_setting(cx: &mut App) {
 
     let check = is_on.then(|| {
         let url = cx.global::<Updates>().url.clone();
-        let latest = cx.background_spawn(async move { latest(&url) });
+        let latest = cx.background_executor().spawn(async move { latest(&url) });
         cx.spawn(async move |cx| {
             // Without an answer there is nothing to tell: the next start asks again
             let Ok(latest) = latest.await else {

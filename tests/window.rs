@@ -1485,3 +1485,75 @@ fn the_same_version_is_not_told(cx: &mut TestAppContext) {
     opening.with(cx, |window, _| assert!(window.try_find("update").is_none()));
     assert_eq!(requests.lock().unwrap().len(), 1);
 }
+
+// The setting counts from the moment it is changed, and no text is lost by it.
+// GIVEN a query with "select 7" that was never saved
+// WHEN Restore tabs is turned off and the window closes, and then the setting is turned on again
+// THEN the window asks about the text, and with the setting on it closes and brings the text back
+#[gpui_kit::test]
+fn turning_the_restore_off_asks_about_unsaved_text(cx: &mut TestAppContext) {
+    let mut opening = open(SQLITE_FILE, cx);
+    opening.with(cx, |window, cx| window.input("select 7", cx));
+    let settings = opening.settings(cx);
+
+    settings.click(("restore_tabs", 0usize), cx);
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    assert!(opening.is_asked(cx));
+    opening.press("escape", cx);
+    assert!(!opening.is_asked(cx));
+
+    settings.click(("restore_tabs", 0usize), cx);
+    opening.restart(cx);
+    assert_eq!(opening.text(cx).as_deref(), Some("select 7"));
+}
+
+// Tabs are kept from the moment the setting is turned on.
+// GIVEN a program started with Restore tabs off
+// WHEN the setting is turned on, "select 7" is typed, and the program starts again
+// THEN the text is there
+#[gpui_kit::test]
+fn turning_the_restore_on_keeps_the_tabs(cx: &mut TestAppContext) {
+    let mut opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click(("restore_tabs", 0usize), cx);
+    opening.restart(cx);
+
+    opening.settings(cx).click(("restore_tabs", 0usize), cx);
+    opening.with(cx, |window, cx| window.input("select 7", cx));
+    opening.restart(cx);
+
+    assert_eq!(opening.text(cx).as_deref(), Some("select 7"));
+}
+
+// The settings let go of a project whose window is closed.
+// GIVEN two projects, and the settings opened from the first one on its own side
+// WHEN the window of the first one closes
+// THEN the settings stay open with the side of the user alone
+#[gpui_kit::test]
+fn the_settings_leave_a_closed_project(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click(("scope", 1usize), cx);
+    let has_sides = |cx: &mut TestAppContext| {
+        settings.with(cx, |window, _| window.try_find(("scope", 1usize)).is_some())
+    };
+    assert!(has_sides(cx));
+    let other = tempfile::tempdir().unwrap();
+    fs::create_dir(other.path().join("queries")).unwrap();
+    fs::write(other.path().join("unidb.toml"), SQLITE_FILE).unwrap();
+    let mut second = opened_at(other.path(), opening.data.path());
+    cx.update(|cx| {
+        let claim = second.claim().unwrap();
+        app::open(second, claim, cx);
+    });
+
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(cx.windows().len(), 2);
+    assert!(!has_sides(cx));
+}
