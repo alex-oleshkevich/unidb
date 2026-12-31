@@ -99,7 +99,7 @@ impl SavedQuery {
             Place::File(path) if self.saved.is_none() => {
                 match OnDisk::read(path, MAX_QUERY_MEGABYTES) {
                     OnDisk::Text(text) => self.text = text.into(),
-                    OnDisk::Gone | OnDisk::Unreadable(_) => self.saved = Some("".into()),
+                    OnDisk::Gone | OnDisk::Unreadable { .. } => self.saved = Some("".into()),
                 }
             }
             Place::File(_) => {}
