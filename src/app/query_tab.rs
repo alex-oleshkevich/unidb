@@ -8,41 +8,50 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
-    Editor, EditorState, IndentInline, InputEvent, InputState, Position, RopeExt as _,
+    Copy, Cut, Editor, EditorState, IndentInline, InputEvent, InputState, Paste, Position,
+    RopeExt as _, SelectAll,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem, ShowContextMenu};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, PromptButton, PromptLevel,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window,
-    div, px, relative,
+    Action, Anchor, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle,
+    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    Point, PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, WeakEntity, Window, div, px, relative,
 };
-use rever_ui::{Palette, icon_button, menu_entry, picker};
+use rever_ui::{
+    Palette, disabled_option_row, icon_button, key_text, menu_entry, option_row, picker,
+};
 
 use super::cell_menu::{
     CellMenu, copies, copy_items, copy_selected, focus_rows, follow, open_value,
 };
 use super::controls::{menu_item, normal, segments, small, text_input};
 use super::grid::{Grid, GridView};
-use super::result::{ResultPane, RunState, Statement};
+use super::result::{Closed, Offer, ResultPane, RunState, Statement, grouped};
 use super::shell::{Entry, Shell};
 use super::suggest::{SharedCatalog, SqlCompletion, accept};
 use super::tree::engine_badge;
-use super::{CopyCell, RunAll, RunStatement, Runtime, SaveQuery};
-use crate::completion::matched;
+use super::{CopyCell, RunAll, RunCurrent, RunStatement, Runtime, SaveQuery};
+use crate::completion::{matched, table_fix};
 use crate::db::{Access, DbError, End, Engine, Event, Password, Session};
 use crate::project::{Connection, ConnectionKind, replace_file};
 use crate::secrets::{Keyring as _, SystemKeyring};
 use crate::split::{statement_at, statements};
+use crate::text;
 
 const PAGE: usize = 1_000;
 const ALL_ROWS: usize = 100_000;
 const MAX_RESULTS: usize = 50;
+const TEXT_ROWS: usize = 10_000;
+// Of the text view and the messages view
+const OUTPUT_BYTES: usize = 1024 * 1024;
+const MENU_ROW_HEIGHT: f32 = 30.;
+const BUTTON_NAME_CHARS: usize = 40;
 const EDITOR_HEIGHT: f32 = 230.;
 const EDITOR_MIN: f32 = 60.;
 const RESULT_MIN: f32 = 100.;
@@ -53,6 +62,13 @@ pub enum Source {
     Untitled,
     File(PathBuf),
     Scratchpad(PathBuf),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Rows,
+    Text,
+    Messages,
 }
 
 pub struct QueryTab {
@@ -73,6 +89,9 @@ pub struct QueryTab {
     notice: Option<SharedString>,
     results: Vec<ResultPane>,
     shown: usize,
+    view: View,
+    // What the text view and the messages view show
+    output: Entity<EditorState>,
     session: Option<Rc<Session>>,
     caret: Position,
     menu: Option<CellMenu>,
@@ -80,6 +99,8 @@ pub struct QueryTab {
     unlock_name: Entity<InputState>,
     allow_focus: FocusHandle,
     _run: Option<Task<()>>,
+    _output: Option<Task<()>>,
+    _fix: Option<Task<()>>,
     _clock: Option<Task<()>>,
     _autosave: Option<Task<()>>,
 }
@@ -126,6 +147,13 @@ impl QueryTab {
             },
         )
         .detach();
+        let output = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("text")
+                .line_number(false)
+                .folding(false)
+                .indent_guides(false)
+        });
         let unlock_name = cx.new(|cx| InputState::new(window, cx));
         cx.observe(&unlock_name, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&unlock_name, window, |this, _, event, window, cx| {
@@ -152,6 +180,8 @@ impl QueryTab {
             notice: None,
             results: Vec::new(),
             shown: 0,
+            view: View::Rows,
+            output,
             session: None,
             caret: Position::default(),
             menu: None,
@@ -159,6 +189,8 @@ impl QueryTab {
             unlock_name,
             allow_focus: cx.focus_handle(),
             _run: None,
+            _output: None,
+            _fix: None,
             _clock: None,
             _autosave: None,
         }
@@ -179,6 +211,13 @@ impl QueryTab {
                 diagnostics.clear();
             }
         });
+        self._fix = None;
+        for pane in &mut self.results {
+            if matches!(pane.offer, Some(Offer::Rename(_))) {
+                pane.offer = None;
+                cx.notify();
+            }
+        }
         let is_dirty = self.editor.read(cx).value() != self.saved;
         if is_dirty != self.is_dirty {
             self.is_dirty = is_dirty;
@@ -303,7 +342,7 @@ impl QueryTab {
         self.editor.read(cx).value()
     }
 
-    pub fn connect_to(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+    pub fn connect_to(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         self.connection = entry.connection.clone();
         self.access = entry.access;
         self.base_access = entry.access;
@@ -315,32 +354,40 @@ impl QueryTab {
         self.editor.update(cx, |editor, _| {
             editor.lsp_mut().completion_provider = Some(Rc::new(provider));
         });
-        self.disconnect(cx);
+        self.disconnect(window, cx);
     }
 
-    fn disconnect(&mut self, cx: &mut Context<Self>) {
+    fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.session = None;
         // Dropping the task stops its query, and a connection still opening is never stored
         self._run = None;
+        self._fix = None;
         self.results.retain_mut(|pane| {
             pane.control = None;
-            let end = match pane.state {
-                RunState::Waiting => return false,
-                RunState::Running { .. } => End::Cancelled,
-                RunState::AtLimit { .. } => End::Stopped,
-                RunState::Finished { .. } => return true,
-            };
+            pane.offer = None;
             let millis = elapsed(&pane.state);
-            pane.state = RunState::Finished { end, millis };
+            pane.state = match pane.state {
+                RunState::Waiting => return false,
+                RunState::Running { .. } => RunState::Finished {
+                    end: End::Cancelled,
+                    millis,
+                },
+                RunState::AtLimit { .. } => RunState::Closed {
+                    why: Closed::Disconnected,
+                    millis,
+                },
+                RunState::Closed { .. } | RunState::Finished { .. } => return true,
+            };
             true
         });
         self.shown = self.shown.min(self.results.len().saturating_sub(1));
+        self.refresh_output(window, cx);
         cx.notify();
     }
 
-    fn choose_schema(&mut self, schema: String, cx: &mut Context<Self>) {
+    fn choose_schema(&mut self, schema: String, window: &mut Window, cx: &mut Context<Self>) {
         self.schema.replace(Some(schema));
-        self.disconnect(cx);
+        self.disconnect(window, cx);
     }
 
     fn may_allow(&self, cx: &App) -> bool {
@@ -355,7 +402,7 @@ impl QueryTab {
 
         self.access = Access::Write;
         self.open_unlock(false, window, cx);
-        self.disconnect(cx);
+        self.disconnect(window, cx);
         self.focus(window, cx);
     }
 
@@ -376,6 +423,15 @@ impl QueryTab {
 
     // False when no rows are shown, or when they have the focus already
     pub fn focus_result(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.view != View::Rows && !self.results.is_empty() {
+            let focus = self.output.read(cx).focus_handle(cx);
+            if focus.contains_focused(window, cx) {
+                return false;
+            }
+            focus.focus(window, cx);
+            return true;
+        }
+
         self.shown_grid()
             .is_some_and(|grid| focus_rows(&grid, window, cx))
     }
@@ -431,9 +487,87 @@ impl QueryTab {
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
             copy_items(open_value(menu), copies)
         });
-        self.menu = Some(CellMenu::open(table, menu, window, cx, |this, _| {
-            this.menu = None;
-        }));
+        let focus = table.focus_handle(cx);
+        let position = window.mouse_position();
+        self.menu = Some(CellMenu::open(
+            focus,
+            position,
+            menu,
+            window,
+            cx,
+            |this, _| {
+                this.menu = None;
+            },
+        ));
+    }
+
+    // The menu of the SQL editor, and of the text and messages views, which only give text away
+    fn open_text_menu(
+        &mut self,
+        editor: &Entity<EditorState>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_sql = *editor == self.editor;
+        let can_run = !self.is_running();
+        let state = editor.read(cx);
+        let has_selection = !state.selected_range().is_empty();
+        let can_copy = state.context_menu_capabilities().is_copyable();
+        let focus = state.focus_handle(cx);
+        let action_focus = focus.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let mut menu = menu.action_context(action_focus);
+            if is_sql {
+                let run = Box::new(RunStatement);
+                menu = entry(menu, "Run selection", run, can_run && has_selection);
+                menu = entry(menu, "Run statement", Box::new(RunCurrent), can_run);
+                menu = entry(menu, "Run all", Box::new(RunAll), can_run).separator();
+                menu = entry(menu, "Cut", Box::new(Cut), can_copy);
+            }
+            menu = entry(menu, "Copy", Box::new(Copy), can_copy);
+            if is_sql {
+                menu = entry(menu, "Paste", Box::new(Paste), true);
+            }
+
+            entry(menu.separator(), "Select all", Box::new(SelectAll), true)
+        });
+        self.menu = Some(CellMenu::open(
+            focus,
+            position,
+            menu,
+            window,
+            cx,
+            |this, _| {
+                this.menu = None;
+            },
+        ));
+    }
+
+    // An editor under this one's own menu, on a right click and on Shift+F10
+    fn text_menu(&self, editor: &Entity<EditorState>, view: Editor, cx: &mut Context<Self>) -> Div {
+        let tab = cx.weak_entity();
+        let clicked = editor.clone();
+        let keyed = editor.clone();
+
+        div()
+            .size_full()
+            .on_action(cx.listener(move |this, _: &ShowContextMenu, window, cx| {
+                let state = keyed.read(cx);
+                let caret = state.cursor();
+                let position = state
+                    .range_to_bounds(&(caret..caret))
+                    .map_or_else(|| window.mouse_position(), |bounds| bounds.bottom_left());
+                this.open_text_menu(&keyed, position, window, cx);
+            }))
+            .child(view.context_menu(move |menu, window, cx| {
+                tab.update(cx, |tab, cx| {
+                    tab.open_text_menu(&clicked, window.mouse_position(), window, cx);
+                })
+                .ok();
+                // An empty menu is not shown
+                menu
+            }))
     }
 
     fn copy_cell(&mut self, cx: &mut Context<Self>) {
@@ -443,27 +577,30 @@ impl QueryTab {
     }
 
     pub fn is_running(&self) -> bool {
-        self.results
-            .iter()
-            .any(|pane| matches!(pane.state, RunState::Running { .. } | RunState::Waiting))
+        self.results.iter().any(|pane| is_busy(&pane.state))
     }
 
     pub fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let editor = self.editor.read(cx);
-        let text = editor.value();
         let selected = editor.selected_range();
-        let engine = self.connection.target.engine();
-        let ranges = if selected.is_empty() {
-            statement_at(&text, editor.cursor(), engine)
-                .into_iter()
-                .collect()
-        } else {
-            statements(&text[selected.clone()], engine)
-                .into_iter()
-                .map(|range| range.start + selected.start..range.end + selected.start)
-                .collect()
-        };
+        if selected.is_empty() {
+            self.run_current(window, cx);
+            return;
+        }
+
+        let text = editor.value();
+        let ranges = statements(&text[selected.clone()], self.connection.target.engine())
+            .into_iter()
+            .map(|range| range.start + selected.start..range.end + selected.start)
+            .collect();
         self.start(cut(&text, ranges), window, cx);
+    }
+
+    fn run_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        let text = editor.value();
+        let range = statement_at(&text, editor.cursor(), self.connection.target.engine());
+        self.start(cut(&text, range.into_iter().collect()), window, cx);
     }
 
     fn run_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -496,6 +633,17 @@ impl QueryTab {
             return;
         }
 
+        // A tab can run before anyone opened its connection in the tree
+        if self.catalog.borrow().is_none() {
+            let shell = self.shell.clone();
+            let connection_id = self.connection.connection_id.clone();
+            window.defer(cx, move |window, cx| {
+                shell
+                    .update(cx, |shell, cx| shell.load_tree(&connection_id, window, cx))
+                    .ok();
+            });
+        }
+
         let is_cut = queue.len() > MAX_RESULTS;
         queue.truncate(MAX_RESULTS);
         let count = queue.len();
@@ -505,6 +653,7 @@ impl QueryTab {
             .collect();
         self.shown = 0;
         self.menu = None;
+        self._fix = None;
         self.notice = is_cut.then(|| format!("Only the first {count} statements run").into());
         self.editor.update(cx, |editor, cx| {
             if let Some(diagnostics) = editor.diagnostics_mut() {
@@ -512,7 +661,7 @@ impl QueryTab {
             }
             cx.notify();
         });
-        self.begin(0);
+        self.begin(0, window, cx);
         self._clock = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(CLOCK).await;
@@ -532,15 +681,15 @@ impl QueryTab {
         let password = self.password.clone();
         let access = self.access;
         let schema = self.schema.borrow().clone();
-        self._run = Some(cx.spawn(async move |this, cx| {
+        self._run = Some(cx.spawn_in(window, async move |this, cx| {
             let session = match session {
                 Some(session) => session,
                 None => match open(runtime, connection, password, access, schema).await {
                     Ok(session) => Rc::new(session),
                     Err(error) => {
-                        this.update(cx, |this, cx| {
-                            this.finished(0, End::Failed(error), cx);
-                            this.results.truncate(1);
+                        this.update_in(cx, |this, window, cx| {
+                            this.keep(1, window, cx);
+                            this.finished(0, End::Failed(error), window, cx);
                         })
                         .ok();
                         return;
@@ -558,13 +707,13 @@ impl QueryTab {
                 } else {
                     session.run(sql, PAGE)
                 };
-                let started = this.update(cx, |this, cx| {
+                let started = this.update_in(cx, |this, window, cx| {
                     let was_stopped = matches!(
                         this.results[index].state,
                         RunState::Running { stopping: true, .. }
                     );
                     if !was_stopped {
-                        this.begin(index);
+                        this.begin(index, window, cx);
                     }
                     this.results[index].control = Some(run.control());
                     if was_stopped {
@@ -577,23 +726,24 @@ impl QueryTab {
                 }
 
                 while let Some(event) = run.next().await {
-                    let shown = this.update(cx, |this, cx| this.receive(index, event, cx));
+                    let shown = this.update_in(cx, |this, window, cx| {
+                        this.receive(index, event, window, cx);
+                    });
                     if shown.is_err() {
                         return;
                     }
                 }
 
-                let goes_on = this.update(cx, |this, cx| {
+                let goes_on = this.update_in(cx, |this, window, cx| {
                     let goes_on = matches!(
                         this.results[index].state,
                         RunState::Finished {
-                            end: End::Complete { .. } | End::Stopped,
+                            end: End::Complete { .. },
                             ..
-                        }
+                        } | RunState::Closed { .. }
                     );
                     if !goes_on {
-                        this.results.truncate(index + 1);
-                        cx.notify();
+                        this.keep(index + 1, window, cx);
                     }
                     goes_on
                 });
@@ -605,15 +755,28 @@ impl QueryTab {
         cx.notify();
     }
 
-    fn begin(&mut self, index: usize) {
+    // The statements after a failed one never run
+    fn keep(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.results.truncate(count);
+        // A later result can have been picked while this one ran
+        if self.shown >= count {
+            self.shown = count - 1;
+            self.refresh_output(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn begin(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = index;
         self.results[index].state = RunState::Running {
             since: Instant::now(),
             stopping: false,
         };
+        // The text of the result shown before must not stay under this one
+        self.refresh_output(window, cx);
     }
 
-    fn receive(&mut self, index: usize, event: Event, cx: &mut Context<Self>) {
+    fn receive(&mut self, index: usize, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         let pane = &mut self.results[index];
         match event {
             Event::Columns(columns) => pane.grid.update(cx, |grid, cx| {
@@ -635,21 +798,32 @@ impl QueryTab {
                         pane.state = RunState::AtLimit {
                             millis: elapsed(&pane.state),
                         };
+                        self.refresh_output(window, cx);
                     }
                 }
             }
-            Event::Finished(end) => self.finished(index, end, cx),
+            Event::Messages(messages) => pane.messages.extend(messages),
+            Event::Finished(end) => self.finished(index, end, window, cx),
         }
         cx.notify();
     }
 
-    fn finished(&mut self, index: usize, end: End, cx: &mut Context<Self>) {
+    fn finished(&mut self, index: usize, end: End, window: &mut Window, cx: &mut Context<Self>) {
+        // Only the last statement of a run is held open at the limit
+        let is_last = index + 1 == self.results.len();
+        let offer = match &end {
+            End::Failed(error) => self.open_on_offer(error, cx),
+            _ => None,
+        };
         let pane = &mut self.results[index];
         pane.control = None;
+        pane.offer = offer;
         pane.grid
             .update(cx, |grid, _| grid.delegate_mut().is_done = true);
         let millis = elapsed(&pane.state);
         if let End::Failed(error) = &end {
+            // The offers under an error are drawn with it, not in the text views
+            self.view = View::Rows;
             if error.connection_lost {
                 self.session = None;
             }
@@ -662,8 +836,210 @@ impl QueryTab {
                 });
             }
         }
-        self.results[index].state = RunState::Finished { end, millis };
+        self.results[index].state = match end {
+            End::Stopped => RunState::Closed {
+                why: if is_last {
+                    Closed::Expired
+                } else {
+                    Closed::AtLimit
+                },
+                millis,
+            },
+            end => RunState::Finished { end, millis },
+        };
+        self.find_rename(cx);
+        self.refresh_output(window, cx);
         cx.notify();
+    }
+
+    fn open_on_offer(&self, error: &DbError, cx: &App) -> Option<Offer> {
+        if self.access != Access::ReadOnly || !refuses_writes(error) {
+            return None;
+        }
+        let (connection_id, name) = self
+            .shell
+            .read_with(cx, |shell, _| shell.writable_like(&self.connection))
+            .ok()??;
+
+        Some(Offer::OpenOn {
+            connection_id,
+            name,
+        })
+    }
+
+    // The closest name is found off the main thread: it reads the whole catalog
+    fn find_rename(&mut self, cx: &mut Context<Self>) {
+        let failed = self.results.iter().enumerate().find_map(|(index, pane)| {
+            let RunState::Finished {
+                end: End::Failed(error),
+                ..
+            } = &pane.state
+            else {
+                return None;
+            };
+            pane.offer
+                .is_none()
+                .then(|| (index, pane.statement.clone(), error.clone()))
+        });
+        let Some((index, statement, error)) = failed else {
+            return;
+        };
+        let Some((engine, catalog)) = self.catalog.borrow().clone() else {
+            return;
+        };
+        let schema = self.schema.borrow().clone();
+        let text = self.editor.read(cx).value();
+
+        let work = cx.background_spawn(async move {
+            let schema = schema.as_ref().unwrap_or(&catalog.current_schema);
+            let fix = table_fix(&statement.sql, &error, engine, &catalog, schema)?;
+            // The text can have changed since the statement was sent
+            statements(&text, engine)
+                .into_iter()
+                .any(|range| range.start == statement.start && text[range] == statement.sql)
+                .then_some(fix)
+        });
+        // A new run, another connection or an edit drops the task, and its answer with it
+        self._fix = Some(cx.spawn(async move |this, cx| {
+            let Some(fix) = work.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if let Some(pane) = this.results.get_mut(index) {
+                    pane.offer = Some(Offer::Rename(fix));
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    // A statement can fail before the names to compare it with were read
+    pub fn catalog_loaded(&mut self, cx: &mut Context<Self>) {
+        self.find_rename(cx);
+    }
+
+    fn rename_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.results.get_mut(self.shown) else {
+            return;
+        };
+        let Some(Offer::Rename(fix)) = pane.offer.take() else {
+            return;
+        };
+
+        let start = pane.statement.start;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_selected_range(start + fix.range.start..start + fix.range.end, cx);
+            editor.replace(fix.insert, window, cx);
+            editor.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn open_elsewhere(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.results.get(self.shown) else {
+            return;
+        };
+        let Some(Offer::OpenOn { connection_id, .. }) = &pane.offer else {
+            return;
+        };
+
+        let connection_id = connection_id.clone();
+        let sql = pane.statement.sql.clone();
+        let shell = self.shell.clone();
+        // The new tab takes the focus from this one, which must not be in an update then
+        window.defer(cx, move |window, cx| {
+            shell
+                .update(cx, |shell, cx| {
+                    shell.open_sql(&connection_id, &sql, window, cx);
+                })
+                .ok();
+        });
+    }
+
+    fn choose_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = view;
+        self.refresh_output(window, cx);
+        cx.notify();
+    }
+
+    fn set_output(
+        &mut self,
+        text: String,
+        wraps: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.output.update(cx, |output, cx| {
+            output.set_soft_wrap(wraps, window, cx);
+            output.set_value(text, window, cx);
+        });
+    }
+
+    // Called whenever what the view shows can have changed
+    fn refresh_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._output = None;
+        match self.view {
+            View::Rows => {}
+            View::Messages => {
+                let messages = self.messages();
+                self.set_output(messages, true, window, cx);
+            }
+            View::Text => {
+                self.set_output(String::new(), false, window, cx);
+                let Some(pane) = self.results.get(self.shown) else {
+                    return;
+                };
+                let grid = pane.grid.read(cx).delegate();
+                if is_busy(&pane.state) || !grid.has_columns() {
+                    return;
+                }
+
+                let total = grid.len();
+                let (columns, order, rows) = grid.snapshot(TEXT_ROWS);
+                let work = cx.background_spawn(async move {
+                    text::table(&columns, &order, &rows, total, OUTPUT_BYTES)
+                });
+                self._output = Some(cx.spawn_in(window, async move |this, cx| {
+                    let text = work.await;
+                    this.update_in(cx, |this, window, cx| {
+                        this.set_output(text, false, window, cx);
+                    })
+                    .ok();
+                }));
+            }
+        }
+    }
+
+    // Of every statement of the run, errors too
+    fn messages(&self) -> String {
+        let is_numbered = self.results.len() > 1;
+        let mut text = String::new();
+        for (index, pane) in self.results.iter().enumerate() {
+            let error = match &pane.state {
+                RunState::Finished {
+                    end: End::Failed(error),
+                    ..
+                } => Some(headline(error)),
+                _ => None,
+            };
+            for message in pane.messages.iter().chain(&error) {
+                if text.len() >= OUTPUT_BYTES {
+                    text.push_str("More messages left out\n");
+                    return text;
+                }
+                if is_numbered {
+                    text.push_str(&format!("{}: ", index + 1));
+                }
+                text.push_str(message);
+                text.push('\n');
+            }
+        }
+        if text.is_empty() && !self.results.iter().any(|pane| is_busy(&pane.state)) {
+            text.push_str("No messages");
+        }
+
+        text
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
@@ -790,8 +1166,8 @@ impl QueryTab {
                     let tab = tab.clone();
                     let schema = name.clone();
                     menu.item(menu_item(name.clone()).checked(*name == current).on_click(
-                        move |_, _, cx| {
-                            tab.update(cx, |tab, cx| tab.choose_schema(schema.clone(), cx))
+                        move |_, window, cx| {
+                            tab.update(cx, |tab, cx| tab.choose_schema(schema.clone(), window, cx))
                                 .ok();
                         },
                     ))
@@ -813,9 +1189,9 @@ impl QueryTab {
                 small(Button::new("lock"))
                     .icon(Lucide::LockOpen)
                     .label("Writes allowed")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.access = Access::ReadOnly;
-                        this.disconnect(cx);
+                        this.disconnect(window, cx);
                     }))
                     .into_any_element(),
             );
@@ -896,21 +1272,149 @@ impl QueryTab {
             return div().size_full().into_any_element();
         };
 
-        let mono = cx.theme().mono_font_family.clone();
+        let has_columns = pane.grid.read(cx).delegate().has_columns();
         let body = match &pane.state {
+            _ if self.view == View::Messages => self.output_view(cx).into_any_element(),
             RunState::Finished {
                 end: End::Failed(error),
                 ..
             } => self.error(pane, error, palette, cx).into_any_element(),
-            _ if pane.grid.read(cx).delegate().has_columns() => {
-                GridView(pane.grid.clone()).into_any_element()
-            }
+            _ if self.view == View::Text => self.output_view(cx).into_any_element(),
+            _ if has_columns => GridView(pane.grid.clone()).into_any_element(),
             _ => div().into_any_element(),
         };
-        let strip = match &pane.state {
-            RunState::AtLimit { .. } => Some(
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(self.result_bar(pane, palette, cx))
+            .child(div().flex_1().min_h_0().child(body))
+            .children(self.strip(pane, palette, cx))
+            .into_any_element()
+    }
+
+    fn output_view(&self, cx: &mut Context<Self>) -> Div {
+        let view = Editor::new(&self.output)
+            .readonly(true)
+            .appearance(false)
+            .h(relative(1.))
+            .aria_label(if self.view == View::Messages {
+                "Messages"
+            } else {
+                "Result as text"
+            });
+
+        self.text_menu(&self.output, view, cx)
+    }
+
+    fn result_bar(&self, pane: &ResultPane, palette: Palette, cx: &mut Context<Self>) -> Div {
+        let selected = match self.view {
+            View::Rows => 0,
+            View::Text => 1,
+            View::Messages => 2,
+        };
+        let views = segments(
+            "view",
+            ["Result", "Text", "Messages"],
+            selected,
+            cx,
+            |this: &mut Self, index, window, cx| {
+                let view = [View::Rows, View::Text, View::Messages][index];
+                this.choose_view(view, window, cx);
+            },
+        );
+        let numbers = (self.results.len() > 1).then(|| {
+            segments(
+                "results",
+                (1..=self.results.len()).map(|number| number.to_string()),
+                self.shown,
+                cx,
+                |this: &mut Self, index, window, cx| {
+                    this.shown = index;
+                    this.refresh_output(window, cx);
+                    cx.notify();
+                },
+            )
+        });
+        let copies = self.view != View::Rows;
+
+        h_flex()
+            .h(px(36.))
+            .flex_none()
+            .pl(px(8.))
+            .pr(px(if copies { 6. } else { 12. }))
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(palette.line)
+            .child(views)
+            .child(
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
                     .gap(px(8.))
+                    .children(numbers.map(|numbers| {
+                        div()
+                            .id("numbers")
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .pl(px(8.))
+                            .border_l_1()
+                            .border_color(palette.line)
+                            .child(numbers)
+                    }))
+                    .when(self.results.len() > 1, |title| {
+                        title.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(px(12.))
+                                .text_color(palette.muted)
+                                .child(pane.label.clone()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(palette.muted)
+                    .child(pane.summary(cx)),
+            )
+            .when(copies, |bar| {
+                bar.child(
+                    icon_button("copy-output", IconName::Copy, false, cx)
+                        .accessibility_label("Copy")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let text = this.output.read(cx).value().to_string();
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        })),
+                )
+            })
+    }
+
+    fn strip(&self, pane: &ResultPane, palette: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let note = |text: String| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(palette.muted)
+                .child(text)
+        };
+        let buttons = match &pane.state {
+            RunState::AtLimit { .. } => {
+                let is_capped = pane.grid.read(cx).delegate().len() >= ALL_ROWS;
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
+                    .gap(px(8.))
+                    .when(is_capped, |strip| {
+                        let cap = grouped(ALL_ROWS);
+                        strip.child(note(format!(
+                            "Load all stops at {cap} rows. Each click now reads 1,000 more"
+                        )))
+                    })
                     .child(
                         normal(Button::new("more"))
                             .label("Load 1,000 more")
@@ -920,95 +1424,39 @@ impl QueryTab {
                         normal(Button::new("all"))
                             .ghost()
                             .label("Load all")
+                            .disabled(is_capped)
                             .on_click(cx.listener(|this, _, _, cx| this.more(true, cx))),
-                    ),
-            ),
-            RunState::Finished {
-                end: End::Stopped, ..
-            } if self.results.len() == 1 => Some(
-                h_flex()
-                    .flex_1()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(palette.muted)
-                            .child("Closed after 30 s"),
                     )
-                    .child(
-                        normal(Button::new("again"))
-                            .icon(Lucide::Play)
-                            .label("Run again")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.run_again(window, cx)),
-                            ),
-                    ),
-            ),
-            _ => None,
-        };
-        let choose = |this: &mut Self, index, _: &mut Window, cx: &mut Context<Self>| {
-            this.shown = index;
-            cx.notify();
-        };
-        let title = if self.results.len() == 1 {
-            segments("results", ["Result"], 0, cx, choose).into_any_element()
-        } else {
-            h_flex()
+            }
+            RunState::Closed { why, .. } if *why != Closed::AtLimit => h_flex()
+                .flex_1()
                 .min_w_0()
                 .gap(px(8.))
-                .child(segments(
-                    "results",
-                    (1..=self.results.len()).map(|number| number.to_string()),
-                    self.shown,
-                    cx,
-                    choose,
-                ))
+                .child(note(match why {
+                    Closed::Expired => "Closed after 30 s".to_string(),
+                    _ => "Closed".to_string(),
+                }))
                 .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(mono)
-                        .text_size(px(12.))
-                        .text_color(palette.muted)
-                        .child(pane.label.clone()),
-                )
-                .into_any_element()
+                    normal(Button::new("again"))
+                        .icon(Lucide::Play)
+                        .label("Run again")
+                        .on_click(cx.listener(|this, _, window, cx| this.run_again(window, cx))),
+                ),
+            _ => return None,
         };
 
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .child(
-                h_flex()
-                    .h(px(36.))
-                    .flex_none()
-                    .pl(px(8.))
-                    .pr(px(12.))
-                    .gap(px(12.))
-                    .border_b_1()
-                    .border_color(palette.line)
-                    .child(div().flex_1().min_w_0().child(title))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(palette.muted)
-                            .child(pane.summary(cx)),
-                    ),
-            )
-            .child(div().flex_1().min_h_0().child(body))
-            .children(strip.map(|strip| {
-                h_flex()
-                    .h(px(37.))
-                    .flex_none()
-                    .pl(px(10.))
-                    .pr(px(6.))
-                    .justify_end()
-                    .border_t_1()
-                    .border_color(palette.line)
-                    .bg(palette.panel)
-                    .child(strip)
-            }))
-            .into_any_element()
+        Some(
+            h_flex()
+                .min_h(px(37.))
+                .flex_none()
+                .pl(px(10.))
+                .pr(px(6.))
+                .py(px(4.))
+                .border_t_1()
+                .border_color(palette.line)
+                .bg(palette.panel)
+                .child(buttons),
+        )
     }
 
     fn error(
@@ -1023,11 +1471,25 @@ impl QueryTab {
             let place = text.offset_to_position((pane.statement.start + position).min(text.len()));
             format!("line {}, column {}", place.line + 1, place.character + 1)
         });
-        let code = error
-            .code
-            .as_ref()
-            .map_or_else(String::new, |code| format!("{code}: "));
         let is_refused_write = self.access == Access::ReadOnly && refuses_writes(error);
+        let offer = pane.offer.as_ref().map(|offer| {
+            let name = |name: &str| -> String { name.chars().take(BUTTON_NAME_CHARS).collect() };
+            match offer {
+                Offer::Rename(fix) => normal(Button::new("rename"))
+                    .label(format!("Use {}", name(&fix.insert)))
+                    .on_click(cx.listener(|this, _, window, cx| this.rename_table(window, cx))),
+                Offer::OpenOn { name: other, .. } => normal(Button::new("elsewhere"))
+                    .ghost()
+                    .label(format!("Open on {}", name(other)))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_elsewhere(window, cx))),
+            }
+        });
+        let allow = is_refused_write.then(|| {
+            normal(Button::new("allow-writes"))
+                .icon(Lucide::LockOpen)
+                .label("Allow writes…")
+                .on_click(cx.listener(|this, _, window, cx| this.open_unlock(true, window, cx)))
+        });
 
         v_flex()
             .id("error")
@@ -1037,27 +1499,21 @@ impl QueryTab {
             .gap(px(8.))
             .font_family(cx.theme().mono_font_family.clone())
             .text_size(cx.theme().mono_font_size)
-            .child(
-                div()
-                    .text_color(palette.error)
-                    .child(format!("ERROR {code}{}", error.message)),
-            )
+            .child(div().text_color(palette.error).child(headline(error)))
             .children(
                 [place, error.detail.clone(), error.hint.clone()]
                     .into_iter()
                     .flatten()
                     .map(|line| div().text_color(palette.muted).child(line)),
             )
-            .when(is_refused_write, |content| {
+            .when(allow.is_some() || offer.is_some(), |content| {
                 content.child(
-                    h_flex().font_family(cx.theme().font_family.clone()).child(
-                        normal(Button::new("allow-writes"))
-                            .icon(Lucide::LockOpen)
-                            .label("Allow writes…")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_unlock(true, window, cx);
-                            })),
-                    ),
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .font_family(cx.theme().font_family.clone())
+                        .children(allow)
+                        .children(offer),
                 )
             })
     }
@@ -1072,6 +1528,9 @@ impl Render for QueryTab {
             .key_context("Query")
             .on_action(cx.listener(|this, _: &RunStatement, window, cx| this.run(window, cx)))
             .on_action(cx.listener(|this, _: &RunAll, window, cx| this.run_all(window, cx)))
+            .on_action(cx.listener(|this, _: &RunCurrent, window, cx| {
+                this.run_current(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &CopyCell, _, cx| this.copy_cell(cx)))
             .child(self.toolbar(palette, cx))
             .children(self.notice.clone().map(|notice| {
@@ -1117,10 +1576,14 @@ impl Render for QueryTab {
                                             },
                                         ))
                                         .child(
-                                            Editor::new(&self.editor)
-                                                .appearance(false)
-                                                .h(relative(1.))
-                                                .line_height(px(22.)),
+                                            self.text_menu(
+                                                &self.editor,
+                                                Editor::new(&self.editor)
+                                                    .appearance(false)
+                                                    .h(relative(1.))
+                                                    .line_height(px(22.)),
+                                                cx,
+                                            ),
                                         ),
                                 ),
                         )
@@ -1133,6 +1596,39 @@ impl Render for QueryTab {
             )
             .children(self.menu.as_ref().map(CellMenu::layer))
     }
+}
+
+// A row of the app's menus, greyed out when it cannot run
+fn entry(menu: PopupMenu, label: &'static str, action: Box<dyn Action>, is_on: bool) -> PopupMenu {
+    let row_action = action.boxed_clone();
+
+    menu.item(
+        PopupMenuItem::element(move |_, cx| {
+            let keys = key_text(row_action.as_ref(), cx);
+            let row = if is_on {
+                option_row(label, keys, cx)
+            } else {
+                disabled_option_row(label, keys, cx)
+            };
+            row.h(px(MENU_ROW_HEIGHT))
+        })
+        .action(action)
+        .disabled(!is_on)
+        .accessibility_label(label),
+    )
+}
+
+fn headline(error: &DbError) -> String {
+    let code = error
+        .code
+        .as_ref()
+        .map_or_else(String::new, |code| format!("{code}: "));
+
+    format!("ERROR {code}{}", error.message)
+}
+
+fn is_busy(state: &RunState) -> bool {
+    matches!(state, RunState::Running { .. } | RunState::Waiting)
 }
 
 pub fn file_title(path: &Path) -> SharedString {
@@ -1169,7 +1665,9 @@ fn elapsed(state: &RunState) -> u128 {
     match state {
         RunState::Waiting => 0,
         RunState::Running { since, .. } => since.elapsed().as_millis(),
-        RunState::AtLimit { millis } | RunState::Finished { millis, .. } => *millis,
+        RunState::AtLimit { millis }
+        | RunState::Closed { millis, .. }
+        | RunState::Finished { millis, .. } => *millis,
     }
 }
 

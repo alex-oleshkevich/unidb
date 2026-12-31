@@ -3,12 +3,13 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
-use super::DbError;
+use super::{DbError, MAX_MESSAGE_CHARS};
 
 pub(super) const HOLD: Duration = Duration::from_secs(30);
 const BATCH_ROWS: usize = 200;
 const BATCH_AGE: Duration = Duration::from_millis(50);
 const BATCHES_IN_FLIGHT: usize = 8;
+pub(super) const MAX_MESSAGES: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Column {
@@ -76,7 +77,43 @@ pub enum Event {
     Columns(Vec<Column>),
     Rows(Vec<Row>),
     LimitReached,
+    // What the server said besides the result: notices and warnings
+    Messages(Vec<String>),
     Finished(End),
+}
+
+#[derive(Default)]
+pub(super) struct Messages {
+    lines: Vec<String>,
+    left_out: usize,
+}
+
+impl Messages {
+    // The server sets the length of each part, so only what is kept gets copied
+    pub fn push(&mut self, parts: &[&str]) {
+        if self.lines.len() < MAX_MESSAGES {
+            let line = parts.iter().flat_map(|part| part.chars());
+            self.lines.push(line.take(MAX_MESSAGE_CHARS).collect());
+        } else {
+            self.left_out += 1;
+        }
+    }
+
+    pub fn leave_out(&mut self, count: usize) {
+        self.left_out += count;
+    }
+
+    pub fn take(&mut self) -> Vec<String> {
+        let Self {
+            mut lines,
+            left_out,
+        } = std::mem::take(self);
+        if left_out > 0 {
+            lines.push(format!("{left_out} more messages left out"));
+        }
+
+        lines
+    }
 }
 
 pub struct Run {
@@ -182,6 +219,11 @@ pub(super) fn channel(
 }
 
 impl Sink {
+    // A closed run is one that another statement of the same session follows
+    pub fn is_closed(&self) -> bool {
+        self.hold.is_zero()
+    }
+
     pub fn stopped(&self) -> bool {
         self.stopped
     }
@@ -221,6 +263,13 @@ impl Sink {
         }
 
         !self.stopped
+    }
+
+    pub async fn messages(&mut self, lines: Vec<String>) {
+        if !lines.is_empty() {
+            self.flush().await;
+            self.send(Event::Messages(lines)).await;
+        }
     }
 
     pub async fn finish(mut self, end: End) {

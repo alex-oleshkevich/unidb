@@ -2,9 +2,11 @@ use mysql_async::consts::ColumnType;
 use mysql_async::prelude::Queryable as _;
 use mysql_async::{Conn, Error, Opts, OptsBuilder, SslOpts, Value};
 use secrecy::ExposeSecret as _;
+use std::borrow::Cow;
 use tokio::time::timeout;
 
-use super::run::{Cell, Column, Kind, Sink};
+use super::MAX_MESSAGE_CHARS;
+use super::run::{Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
 use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads};
 
 const BINARY_CHARSET: u16 = 63;
@@ -81,6 +83,21 @@ impl MySql {
     pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
         let is_mariadb = self.conn.server_version().0 >= 10;
         let mut result = self.statement(sql, sink).await;
+        // A statement killed at the limit warns only about being killed
+        let was_killed = sink.stopped() && (self.access == Access::ReadOnly || only_reads(sql));
+        let warned = self.conn.get_warnings();
+        if result.is_ok() && !was_killed && warned > 0 {
+            // SHOW WARNINGS would change what the next statement sees, as in ROW_COUNT()
+            let messages = if sink.is_closed() {
+                let noun = if warned == 1 { "warning" } else { "warnings" };
+                vec![format!(
+                    "{warned} {noun}, not read: another statement follows"
+                )]
+            } else {
+                self.warnings().await
+            };
+            sink.messages(messages).await;
+        }
         if let Err(error) = &mut result {
             error.connection_lost |=
                 !is_mariadb && error.code.as_deref() == Some(MYSQL_IDLE_TOO_LONG);
@@ -151,6 +168,46 @@ impl MySql {
             Err(error) => Err(db_error(error, sql)),
             Ok(()) => Ok(None),
         }
+    }
+
+    // Read once the rows of a run's last statement are through; the statement is not sent again
+    async fn warnings(&mut self) -> Vec<String> {
+        let total = usize::from(self.conn.get_warnings());
+        let mut messages = Messages::default();
+        if let Err(error) = self.read_warnings(total, &mut messages).await {
+            // A server's message can be as long as it likes, so it is not copied whole
+            let said = match &error {
+                Error::Server(server) => Cow::Borrowed(server.message.as_str()),
+                other => Cow::Owned(other.to_string()),
+            };
+            messages.push(&["The warnings could not be read: ", &said]);
+        }
+
+        messages.take()
+    }
+
+    // One row at a time, so that no more than one long message is held besides the kept ones
+    async fn read_warnings(&mut self, total: usize, messages: &mut Messages) -> Result<(), Error> {
+        let mut result = self
+            .conn
+            .query_iter(format!("SHOW WARNINGS LIMIT {MAX_MESSAGES}"))
+            .await?;
+        let mut read = 0;
+        while let Some(row) = result.next().await? {
+            // The text protocol sends every value as bytes; a character has at most four
+            let part = |place| match row.as_ref(place) {
+                Some(Value::Bytes(bytes)) => {
+                    let end = bytes.len().min(4 * MAX_MESSAGE_CHARS);
+                    String::from_utf8_lossy(&bytes[..end])
+                }
+                _ => Cow::Borrowed(""),
+            };
+            messages.push(&[&part(0), " ", &part(1), ": ", &part(2)]);
+            read += 1;
+        }
+        messages.leave_out(total.saturating_sub(read));
+
+        Ok(())
     }
 
     async fn guard(&mut self, sql: &str) -> Result<(), DbError> {

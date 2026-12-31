@@ -1,0 +1,119 @@
+use std::sync::Arc;
+
+use unicode_width::UnicodeWidthStr as _;
+
+use crate::db::{Cell, Column, Row};
+use crate::value::is_number;
+
+const SHOWN_CHARS: usize = 300;
+const SHOWN_BYTES: usize = 32;
+
+// One line, however the value is written
+pub fn line(text: &str) -> String {
+    text.chars()
+        .take(SHOWN_CHARS)
+        .map(|next| if next.is_control() { ' ' } else { next })
+        .collect()
+}
+
+pub fn shown(cell: &Cell) -> String {
+    match cell {
+        Cell::Null => "NULL".to_string(),
+        Cell::Number(text) | Cell::Text(text) => line(text),
+        Cell::CutText { head, .. } => format!("{}…", line(head)),
+        Cell::Bytes { head, len } => {
+            let hex = hex::encode(&head[..head.len().min(SHOWN_BYTES)]);
+            let more = if *len > SHOWN_BYTES { "…" } else { "" };
+            format!("0x{hex}{more}")
+        }
+    }
+}
+
+pub fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+
+    text
+}
+
+// The rows as aligned columns, as many of them as fit into max_bytes
+pub fn table(
+    columns: &[Column],
+    order: &[usize],
+    rows: &[Arc<Row>],
+    total: usize,
+    max_bytes: usize,
+) -> String {
+    let names: Vec<String> = order
+        .iter()
+        .map(|column| line(&columns[*column].name))
+        .collect();
+    let numbers: Vec<bool> = order
+        .iter()
+        .map(|column| is_number(&columns[*column].type_name))
+        .collect();
+    let mut widths: Vec<usize> = names.iter().map(|name| name.width()).collect();
+    // A mark of no width still takes bytes, so those beyond the width are counted apart
+    let spare = |text: &String| text.len().saturating_sub(text.width());
+    let mut spare_bytes: usize = names.iter().map(spare).sum();
+    let line_bytes = |widths: &[usize]| widths.iter().sum::<usize>() + 3 * widths.len();
+    let is_headed = 2 * line_bytes(&widths) + spare_bytes <= max_bytes;
+    let mut cells = Vec::new();
+    for row in rows {
+        let next: Vec<String> = order.iter().map(|column| shown(&row[*column])).collect();
+        let wider: Vec<usize> = widths
+            .iter()
+            .zip(&next)
+            .map(|(width, text)| (*width).max(text.width()))
+            .collect();
+        // Padding makes every line as long as the longest
+        let with_next = spare_bytes + next.iter().map(spare).sum::<usize>();
+        if (cells.len() + 3) * line_bytes(&wider) + with_next > max_bytes {
+            break;
+        }
+        spare_bytes = with_next;
+        widths = wider;
+        cells.push(next);
+    }
+
+    let write = |values: &[String], numbers: &[bool]| {
+        let padded: Vec<String> = values
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .map(|(place, (value, width))| {
+                let space = " ".repeat(width.saturating_sub(value.width()));
+                if numbers.get(place) == Some(&true) {
+                    format!(" {space}{value} ")
+                } else {
+                    format!(" {value}{space} ")
+                }
+            })
+            .collect();
+        padded.join("|").trim_end().to_string() + "\n"
+    };
+    let rule: Vec<String> = widths.iter().map(|width| "-".repeat(width + 2)).collect();
+
+    let mut text = String::new();
+    if is_headed {
+        text.push_str(&write(&names, &[]));
+        text.push_str(&rule.join("+"));
+        text.push('\n');
+    }
+    for row in &cells {
+        text.push_str(&write(row, &numbers));
+    }
+    text.push_str(&match (cells.len(), total) {
+        (1, 1) => "(1 row)".to_string(),
+        (written, total) if written == total => format!("({} rows)", grouped(total)),
+        (written, total) => format!("(first {} of {} rows)", grouped(written), grouped(total)),
+    });
+
+    text
+}

@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::base::input::CompletionProvider;
 use gpui_kit::component::input::{EditorState, Enter, Rope, RopeExt as _};
@@ -17,13 +18,13 @@ use crate::filter::complete_field;
 
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 
-pub type SharedCatalog = Rc<RefCell<Option<(Engine, Rc<Catalog>)>>>;
+pub type SharedCatalog = Rc<RefCell<Option<(Engine, Arc<Catalog>)>>>;
 
 pub struct SqlCompletion {
     shared: SharedCatalog,
     schema: Rc<RefCell<Option<String>>>,
     // The shared catalog as this tab's schema sees it
-    adapted: RefCell<Option<(Rc<Catalog>, Rc<Catalog>)>>,
+    adapted: RefCell<Option<(Arc<Catalog>, Arc<Catalog>)>>,
 }
 
 impl SqlCompletion {
@@ -35,7 +36,7 @@ impl SqlCompletion {
         }
     }
 
-    fn catalog(&self) -> Option<(Engine, Rc<Catalog>)> {
+    fn catalog(&self) -> Option<(Engine, Arc<Catalog>)> {
         let (engine, shared) = self.shared.borrow().clone()?;
         let schema = self.schema.borrow();
         let Some(schema) = schema
@@ -48,12 +49,12 @@ impl SqlCompletion {
         let mut adapted = self.adapted.borrow_mut();
         match &*adapted {
             Some((source, catalog))
-                if Rc::ptr_eq(source, &shared) && catalog.current_schema == *schema =>
+                if Arc::ptr_eq(source, &shared) && catalog.current_schema == *schema =>
             {
                 Some((engine, catalog.clone()))
             }
             _ => {
-                let catalog = Rc::new(Catalog {
+                let catalog = Arc::new(Catalog {
                     current_schema: schema.clone(),
                     ..(*shared).clone()
                 });
@@ -95,7 +96,7 @@ pub struct FieldCompletion {
     pub field: Field,
     pub engine: Engine,
     pub table: Table,
-    pub catalog: Rc<Catalog>,
+    pub catalog: Arc<Catalog>,
     pub was_deleted: Cell<bool>,
 }
 

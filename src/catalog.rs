@@ -254,7 +254,7 @@ async fn read<const WIDTH: usize>(
             }
             Event::LimitReached => run.cancel(),
             Event::Finished(End::Failed(error)) => return Err(error),
-            Event::Columns(_) | Event::Finished(_) => {}
+            Event::Columns(_) | Event::Messages(_) | Event::Finished(_) => {}
         }
     }
 

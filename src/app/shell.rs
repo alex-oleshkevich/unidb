@@ -63,7 +63,7 @@ type ActOnConnection = fn(&mut Shell, usize, &mut Window, &mut Context<Shell>);
 pub enum Schema {
     Closed,
     Loading,
-    Loaded { catalog: Rc<Catalog> },
+    Loaded { catalog: Arc<Catalog> },
     // The project file points somewhere the user has not agreed to
     Changed,
     Failed(DbError),
@@ -297,7 +297,7 @@ impl Shell {
                 if matches!(&loaded, Err(error) if error.connection_lost) {
                     reader.forget(&session).await;
                 }
-                loaded.map(Rc::new)
+                loaded.map(Arc::new)
             };
             let mut loaded = load().await;
             // The session was open before, and the server may have closed it since
@@ -327,6 +327,13 @@ impl Shell {
                 }
                 this.build_tree(cx);
                 let entry = &this.entries[index];
+                for tab in &this.tabs {
+                    if let OpenTab::Query(tab) = tab
+                        && tab.read(cx).connection.connection_id == entry.connection.connection_id
+                    {
+                        tab.update(cx, |tab, cx| tab.catalog_loaded(cx));
+                    }
+                }
                 for (place, tab) in this.tabs.iter().enumerate() {
                     let OpenTab::Table(tab) = tab else {
                         continue;
@@ -496,6 +503,51 @@ impl Shell {
                 )
             })
             .collect()
+    }
+
+    // Another connection of the same engine that may write, the nearest to this one first
+    pub fn writable_like(&self, connection: &Connection) -> Option<(String, String)> {
+        let database = |connection: &Connection| match &connection.target {
+            Target::Postgres(server) | Target::MySql(server) => server.database.clone(),
+            Target::Sqlite(_) => None,
+        };
+
+        self.entries
+            .iter()
+            .filter(|entry| entry.access == Access::Write && !entry.is_changed())
+            .map(|entry| &entry.connection)
+            .filter(|other| {
+                other.connection_id != connection.connection_id
+                    && other.target.engine() == connection.target.engine()
+            })
+            .min_by_key(|other| {
+                let risk = match other.kind {
+                    ConnectionKind::Local => 0,
+                    ConnectionKind::Staging => 1,
+                    ConnectionKind::Production => 2,
+                };
+                (database(other) != database(connection), risk)
+            })
+            .map(|other| (other.connection_id.clone(), other.name.clone()))
+    }
+
+    // The text in a new tab on that connection, not run
+    pub fn open_sql(
+        &mut self,
+        connection_id: &str,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.connection.connection_id == connection_id);
+        if let Some(index) = index {
+            self.untitled += 1;
+            let title = format!("Query {}", self.untitled);
+            self.add_tab(index, title, Source::Untitled, sql, window, cx);
+        }
     }
 
     pub fn connect_tab(
