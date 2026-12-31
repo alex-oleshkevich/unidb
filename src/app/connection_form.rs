@@ -234,9 +234,8 @@ impl ConnectionForm {
         }
         for input in [&inputs.ssh_host, &inputs.ssh_user, &inputs.ssh_jump] {
             cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) && this.secret_place != this.ssh_place(cx) {
-                    this.secret_place = this.ssh_place(cx);
-                    set(&this.inputs.ssh_secret, "", window, cx);
+                if matches!(event, InputEvent::Change) {
+                    this.forget_strange_secret(window, cx);
                 }
             })
             .detach();
@@ -654,9 +653,18 @@ impl ConnectionForm {
         [&inputs.ssh_host, &inputs.ssh_user, &inputs.ssh_jump].map(|input| input.read(cx).value())
     }
 
+    fn forget_strange_secret(&mut self, window: &mut Window, cx: &mut App) {
+        if self.secret_place != self.ssh_place(cx) {
+            self.secret_place = self.ssh_place(cx);
+            set(&self.inputs.ssh_secret, "", window, cx);
+        }
+    }
+
     fn ssh_secret(&self, cx: &App) -> Option<Password> {
         let secret = self.inputs.ssh_secret.read(cx).value();
-        let is_used = self.is_through_ssh && self.sign_in != SignInKind::Agent;
+        let is_used = self.is_through_ssh
+            && self.sign_in != SignInKind::Agent
+            && self.secret_place == self.ssh_place(cx);
 
         (is_used && !secret.is_empty()).then(|| Password::from(secret.to_string()))
     }
@@ -1203,6 +1211,7 @@ impl ConnectionForm {
                     menu.item(menu_item(host).on_click(move |_, window, cx| {
                         form.update(cx, |form, cx| {
                             set(&form.inputs.ssh_host, &name, window, cx);
+                            form.forget_strange_secret(window, cx);
                             form.reset_check();
                             form.follow_host(cx);
                         })

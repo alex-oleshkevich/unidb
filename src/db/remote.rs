@@ -202,7 +202,7 @@ impl Helper {
                 // As for a local file: this one is no database
                 connection_lost: code.as_deref() == Some("26"),
                 message,
-                code: code.filter(|code| is_sqlite_code(code)),
+                code: code.as_deref().and_then(sqlite_code),
                 ..DbError::default()
             },
         }
@@ -268,9 +268,10 @@ impl DbError {
 }
 
 // The screens know the codes of other databases, and those are not for a server to pick
-fn is_sqlite_code(code: &str) -> bool {
-    code.parse::<u16>()
-        .is_ok_and(|code| (1..=26).contains(&(code % 256)) && code != 1045)
+fn sqlite_code(code: &str) -> Option<String> {
+    let code: u16 = code.parse().ok()?;
+
+    ((1..=26).contains(&(code % 256)) && code != 1045).then(|| code.to_string())
 }
 
 fn ended_with(said: &str, host: &str) -> DbError {
@@ -373,7 +374,7 @@ fn said_text(said: &Mutex<Vec<u8>>) -> String {
 
 // Empty tables with the columns of those that a statement names. The declared types and the place
 // of an error come from preparing it here, for Python tells neither. Nothing here is ever run, and
-// no SQL of the server gets in
+// what the server names is only ever a quoted name, its types too
 struct Mirror(Option<Connection>);
 
 impl Mirror {
@@ -391,7 +392,7 @@ impl Mirror {
             }
             let columns: Vec<_> = columns
                 .iter()
-                .map(|(name, type_name)| format!("{} {}", quoted(name), declared(type_name)))
+                .map(|(name, type_name)| format!("{} {}", quoted(name), quoted(type_name)))
                 .collect();
             let temporary = if *is_temporary { "temp" } else { "" };
             let sql = format!(
@@ -431,6 +432,9 @@ impl Mirror {
                     type_name: known
                         .and_then(|known| known.decl_type())
                         .unwrap_or_default()
+                        .chars()
+                        .take(MAX_NAME_CHARS)
+                        .collect::<String>()
                         .to_lowercase(),
                 }
             })
@@ -449,15 +453,6 @@ impl Mirror {
 
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-// Whatever does not look like a type is left out
-fn declared(type_name: &str) -> &str {
-    let is_plain = type_name
-        .chars()
-        .all(|next| next.is_alphanumeric() || " _(),".contains(next));
-
-    if is_plain { type_name } else { "" }
 }
 
 // Python before 3.7 takes a "[" for the start of a note

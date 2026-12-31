@@ -27,6 +27,7 @@ SQLITE = (3, 26)
 # The program sends an empty line every 30 seconds
 SILENCE = 120
 FLUSH_AFTER = 0.05
+CLOSING = 8
 MAX_VALUE = 8 * 1024 * 1024
 MAX_TABLES = 100
 MAX_COLUMNS = 10000
@@ -164,8 +165,11 @@ class Server:
                 except sqlite3.Error:
                     pass
             sleep(0.1)
-        # The answer is stuck on its way, and so is the thread that would close
-        self.close()
+        # The answer is stuck on its way, and so is the thread that would close. A long function of
+        # SQL cannot be interrupted, and closing would wait for it
+        closing = threading.Thread(target=self.close, daemon=True)
+        closing.start()
+        closing.join(CLOSING)
         os._exit(1)
 
     # Without it an open transaction leaves its journal, and nobody can read before a writer comes

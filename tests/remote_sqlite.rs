@@ -450,6 +450,35 @@ async fn a_hostile_server_gets_an_error() {
     assert_eq!(seen.columns[0].type_name, "cake", "{seen:?}");
     assert!(!target.exists());
 
+    // Nor is a type: as a generated column each of these would double the work of the one before
+    let slow = |number: usize| {
+        let same = vec![format!("c{number}"); 60].join(",");
+        format!("int as (max({same}))")
+    };
+    let mut made = vec![["c0".to_string(), "int".to_string()]];
+    made.extend((0..12).map(|number| [format!("c{}", number + 1), slow(number)]));
+    made.push(["long".to_string(), "x".repeat(100_000)]);
+    let tables = serde_json::json!({"columns": {
+        "names": ["c12", "long"], "writes": false, "tables": [[false, "t", made]]
+    }});
+    is(&format!(
+        "{opened}; {}; {}",
+        message(&tables.to_string()),
+        message(r#"{"end": {"affected": null}}"#)
+    ));
+    let session = open(&tunnel, "/x", Access::ReadOnly).await.unwrap();
+    let started = Instant::now();
+    let seen = all(&session, "select c12, long from t").await;
+    assert!(started.elapsed() < PATIENCE);
+    assert_eq!(seen.columns[0].type_name, slow(11), "{seen:?}");
+    assert_eq!(seen.columns[1].type_name.len(), 1_000);
+
+    let zeros = format!("{}1", "0".repeat(100_000));
+    let failed = format!(r#"{{"failed": {{"message": "no", "code": "{zeros}"}}}}"#);
+    is(&format!("echo unidb-ready; {}", message(&failed)));
+    let error = refused(open(&tunnel, "/x", Access::ReadOnly).await);
+    assert_eq!(error.code.as_deref(), Some("1"));
+
     // Codes that belong to other databases
     for code in ["1045", "28P01", "42601", "x"] {
         let failed = format!(r#"{{"failed": {{"message": "no", "code": "{code}"}}}}"#);

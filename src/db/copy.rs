@@ -25,7 +25,8 @@ const SUM: &str = r#"exec /bin/sh -c 'p=$(cat; echo x); p=${p%x}; case $p in "~/
 const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 const TRIES: usize = 3;
 const TRY_AGAIN: Duration = Duration::from_secs(1);
-const STEPS: i32 = 10_000;
+// One step can take long in a file made to be slow
+const STEPS: i32 = 100;
 const CHUNK: usize = 64 * 1024;
 const MAX_GREETING_LINES: usize = 1_000;
 const MAX_LINE_BYTES: u64 = 4_096;

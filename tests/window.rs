@@ -3335,6 +3335,18 @@ fn a_file_on_a_server_opens_or_is_copied(cx: &mut TestAppContext) {
     });
     opening.press("escape", cx);
     steps_shown(&opening, cx);
+    opening.type_into("SSH password", "test", cx);
+    opening.with(cx, |window, cx| window.click("ssh-hosts", cx));
+    opening.press("down", cx);
+    opening.press("enter", cx);
+    assert_ne!(opening.value("SSH host", cx), lab.plain);
+    opening.with(cx, |window, cx| window.click("test", cx));
+    wait_until("the password went to another host", || {
+        opening.with(cx, |window, _| window.try_find("ssh-text").is_some())
+    });
+    opening.press("escape", cx);
+    steps_shown(&opening, cx);
+    opening.type_into("SSH host", &lab.plain, cx);
     opening.with(cx, |window, cx| window.click(("sign-in", 0_usize), cx));
     opening.with(cx, |window, cx| window.click(("page", 0_usize), cx));
 
