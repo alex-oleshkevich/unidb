@@ -166,6 +166,7 @@ impl Postgres {
             .map_err(|error| db_error(&error, sql))?;
         let mut stream = pin!(stream);
         let mut affected = None;
+        let droppable = self.access == Access::ReadOnly || only_reads(sql);
         while let Some(message) = stream.next().await {
             match message {
                 Ok(SimpleQueryMessage::Row(row)) => {
@@ -178,8 +179,6 @@ impl Postgres {
                         .collect();
                     let was_stopped = sink.stopped();
                     let wanted = sink.row(cells).await;
-
-                    let droppable = self.access == Access::ReadOnly || only_reads(sql);
                     if !wanted && !was_stopped && droppable {
                         self.canceller().cancel().await;
                     }
@@ -191,7 +190,7 @@ impl Postgres {
                 Err(error) => {
                     // Reading goes on until the server is ready again
                     while stream.next().await.is_some_and(|message| message.is_ok()) {}
-                    if sink.stopped() && !error.is_closed() {
+                    if droppable && sink.stopped() && !error.is_closed() {
                         return Ok(None);
                     }
                     return Err(db_error(&error, sql));

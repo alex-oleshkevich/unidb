@@ -179,12 +179,12 @@ impl MySql {
                     }
                 }
                 Ok(None) => break,
-                Err(Error::Server(_)) if sink.stopped() => return Ok(None),
+                Err(Error::Server(_)) if droppable && sink.stopped() => return Ok(None),
                 Err(error) => return Err(db_error(error, sql)),
             }
         }
         match result.drop_result().await {
-            Err(Error::Server(_)) if sink.stopped() => Ok(None),
+            Err(Error::Server(_)) if droppable && sink.stopped() => Ok(None),
             Err(error) => Err(db_error(error, sql)),
             Ok(()) => Ok(None),
         }

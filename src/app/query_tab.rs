@@ -727,34 +727,36 @@ impl QueryTab {
 
             for (number, statement) in queue.into_iter().enumerate() {
                 let index = number.min(MAX_RESULTS - 1);
-                let sql = statement.sql.clone();
-                let mut run = if number + 1 < count {
-                    session.run_closed(sql, PAGE)
-                } else {
-                    session.run(sql, PAGE)
-                };
-                let started = this.update_in(cx, |this, window, cx| {
+                let sent = this.update_in(cx, |this, window, cx| {
+                    let is_stopped = |pane: &ResultPane| {
+                        matches!(pane.state, RunState::Running { stopping: true, .. })
+                    };
+                    // Stop came while the connection was opening
+                    if this.results.iter().any(is_stopped) {
+                        this.keep(1, window, cx);
+                        this.finished(0, End::Cancelled, window, cx);
+                        return None;
+                    }
+
+                    let sql = statement.sql.clone();
                     if number > index {
                         this.results.remove(0);
                         this.results.push(ResultPane::new(statement, window, cx));
                         this.dropped += 1;
                     }
-                    let was_stopped = matches!(
-                        this.results[index].state,
-                        RunState::Running { stopping: true, .. }
-                    );
-                    if !was_stopped {
-                        this.begin(index, window, cx);
-                    }
+                    this.begin(index, window, cx);
+                    let run = if number + 1 < count {
+                        session.run_closed(sql, PAGE)
+                    } else {
+                        session.run(sql, PAGE)
+                    };
                     this.results[index].control = Some(run.control());
-                    if was_stopped {
-                        run.cancel();
-                    }
                     cx.notify();
+                    Some(run)
                 });
-                if started.is_err() {
+                let Ok(Some(mut run)) = sent else {
                     return;
-                }
+                };
 
                 while let Some(event) = run.next().await {
                     let shown = this.update_in(cx, |this, window, cx| {
@@ -820,6 +822,8 @@ impl QueryTab {
                 }
                 cx.notify();
             }),
+            // A statement that others follow is closed by the session and can still fail
+            Event::LimitReached if self.dropped + index + 1 < self.total => {}
             Event::LimitReached => {
                 let has_room = pane.grid.read(cx).delegate().len() < ALL_ROWS;
                 match &pane.control {
