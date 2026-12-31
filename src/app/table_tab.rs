@@ -54,6 +54,15 @@ const MESSAGE_CHARS: usize = 2_000;
 // A page that comes sooner shows no Stop button, which would only flash
 const STOP_AFTER: Duration = Duration::from_millis(300);
 
+// What the server can have had of a page when the connection was lost
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    // Read as soon as the server is back
+    Unsent,
+    // It may be what took the server down, so only the user sends it again
+    Sent,
+}
+
 enum Load {
     Idle,
     // Back from the last run, or not approved yet: only the user sends its query
@@ -68,8 +77,8 @@ enum Load {
     Failed {
         message: SharedString,
         fix: Option<(Page, Mistake)>,
-        // The server was away
-        is_lost: bool,
+        // None when the server answered
+        lost: Option<Lost>,
     },
     Stopped,
 }
@@ -363,7 +372,8 @@ impl TableTab {
         self.close_menu(window, cx);
         self.shown = None;
         // A condition written for one server is not sent to another
-        if self.connection.target != entry.connection.target {
+        let is_same_server = self.connection.target == entry.connection.target;
+        if !is_same_server {
             self.asked = Page::default();
             for field in [&self.filter, &self.order] {
                 field.update(cx, |field, cx| field.set_value("", window, cx));
@@ -382,6 +392,7 @@ impl TableTab {
         self._load = None;
         let waits = match self.load {
             Load::Restored { is_asked } => !is_asked || self.needs_approval,
+            Load::Failed { lost, .. } => is_same_server && lost == Some(Lost::Sent),
             _ => false,
         };
         if !waits {
@@ -414,13 +425,25 @@ impl TableTab {
 
     pub fn fail_first(&mut self, error: &DbError, cx: &mut Context<Self>) {
         if matches!(self.load, Load::Idle) {
-            self.fail(error.message.clone(), error.connection_lost, cx);
+            let lost = error.connection_lost.then_some(Lost::Unsent);
+            self.fail(error.message.clone(), lost, cx);
         }
     }
 
-    // What failed because the server was away can be read now
     pub fn back_online(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.load, Load::Failed { is_lost: true, .. }) {
+        if let Load::Failed {
+            lost: Some(Lost::Unsent),
+            ..
+        } = self.load
+        {
+            self.load = Load::Idle;
+            cx.notify();
+        }
+    }
+
+    // The user asks for the lost page once more, so it waits like one that was never sent
+    pub fn ask_lost(&mut self, cx: &mut Context<Self>) {
+        if let Load::Failed { lost: Some(_), .. } = self.load {
             self.load = Load::Idle;
             cx.notify();
         }
@@ -518,7 +541,14 @@ impl TableTab {
         }
     }
 
-    fn refuse(&mut self, error: DbError, sql: &PageSql, page: Page, cx: &mut Context<Self>) {
+    fn refuse(
+        &mut self,
+        error: DbError,
+        lost: Option<Lost>,
+        sql: &PageSql,
+        page: Page,
+        cx: &mut Context<Self>,
+    ) {
         let engine = self.connection.target.engine();
         // Text typed since the request has its own places
         let is_same = self.page(page.number, cx) == page;
@@ -530,7 +560,7 @@ impl TableTab {
                 cx.notify();
             });
         }
-        self.fail(error.message, error.connection_lost, cx);
+        self.fail(error.message, lost, cx);
         if let Load::Failed { fix, .. } = &mut self.load {
             *fix = found
                 .filter(|found| found.column.is_some())
@@ -707,7 +737,7 @@ impl TableTab {
                 "The tree has no table {}.{}",
                 self.table.schema, self.table.name
             );
-            self.fail(message, false, cx);
+            self.fail(message, None, cx);
             return;
         };
         self.table = table;
@@ -716,7 +746,7 @@ impl TableTab {
         let sql = match PageSql::new(&self.table, engine, &page) {
             Ok(sql) => sql,
             Err(error) => {
-                self.fail(error.to_string(), false, cx);
+                self.fail(error.to_string(), None, cx);
                 return;
             }
         };
@@ -731,7 +761,7 @@ impl TableTab {
             let columns = if is_current { grid.columns() } else { &[] };
             let shown: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
             if let Some(error) = misread_name(&sql, &page, &self.table, &shown) {
-                self.refuse(error, &sql, page, cx);
+                self.refuse(error, None, &sql, page, cx);
                 return;
             }
         }
@@ -757,9 +787,11 @@ impl TableTab {
         let catalog = Arc::downgrade(&catalog);
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
             let text = sql.text.clone();
-            let run = |session: &Session| session.run_page(text, limits);
-            // The page is not sent yet, so a new session cannot make it run twice
-            reader.drop_dead().await;
+            let mut lost = Lost::Unsent;
+            let run = |session: &Session| {
+                lost = Lost::Sent;
+                session.run_page(text, limits)
+            };
             let result = read(reader, runtime, connection, login, run).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(read) => {
@@ -768,7 +800,8 @@ impl TableTab {
                 }
                 Err(error) => {
                     this.recheck(Heard::of(&error), window, cx);
-                    this.refuse(error, &sql, page, cx);
+                    let lost = error.connection_lost.then_some(lost);
+                    this.refuse(error, lost, &sql, page, cx);
                 }
             })
             .ok();
@@ -776,12 +809,12 @@ impl TableTab {
         cx.notify();
     }
 
-    fn fail(&mut self, message: String, is_lost: bool, cx: &mut Context<Self>) {
+    fn fail(&mut self, message: String, lost: Option<Lost>, cx: &mut Context<Self>) {
         let message: String = message.chars().take(MESSAGE_CHARS).collect();
         self.load = Load::Failed {
             message: message.into(),
             fix: None,
-            is_lost,
+            lost,
         };
         cx.notify();
     }
@@ -1325,7 +1358,7 @@ impl Render for TableTab {
         let has_rows = self.grid.read(cx).delegate().has_columns();
         let strip = match &self.load {
             // The strip of the connection says it
-            Load::Failed { is_lost: true, .. } if offline.is_some() => None,
+            Load::Failed { lost: Some(_), .. } if offline.is_some() => None,
             Load::Failed { message, .. } if self.shown.is_some() => Some(message.clone()),
             _ => None,
         };
@@ -1420,6 +1453,8 @@ async fn read(
     login: Login,
     start: impl FnOnce(&Session) -> Run,
 ) -> Result<(Vec<Column>, Vec<Row>), DbError> {
+    // Nothing is sent yet, so a new session cannot make it run twice
+    reader.drop_dead().await;
     let session = reader.session(runtime, connection, login).await?;
 
     let mut run = start(&session);

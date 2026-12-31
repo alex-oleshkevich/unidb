@@ -141,7 +141,7 @@ impl Offline {
                         "Reconnect"
                     })
                     .disabled(self.is_trying)
-                    .on_click(on_shell(Shell::load_tree)),
+                    .on_click(on_shell(Shell::reconnect)),
             )
             .children(edit)
     }

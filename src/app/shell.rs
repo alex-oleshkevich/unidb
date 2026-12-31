@@ -1035,6 +1035,18 @@ impl Shell {
         }
     }
 
+    // Asked for by the user, unlike a tree that looks again by itself
+    pub fn reconnect(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            if let OpenTab::Table(tab) = tab
+                && tab.read(cx).connection.connection_id == connection_id
+            {
+                tab.update(cx, |tab, cx| tab.ask_lost(cx));
+            }
+        }
+        self.load_tree(connection_id, window, cx);
+    }
+
     // A tab has learned whether the server answers. When the tree says otherwise, it looks again
     pub fn recheck(
         &mut self,

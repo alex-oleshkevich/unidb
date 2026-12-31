@@ -372,8 +372,11 @@ fn type_name(column_type: ColumnType, charset: u16) -> &'static str {
 }
 
 fn db_error(error: Error, sql: &str) -> DbError {
-    let Error::Server(server) = error else {
-        return DbError::lost(error.to_string());
+    let server = match error {
+        Error::Server(server) => server,
+        // The outer error repeats the words of the inner one
+        Error::Io(error) => return DbError::lost(error.to_string()),
+        error => return DbError::lost(error.to_string()),
     };
 
     // MySQL names the place only by quoting the text that follows it

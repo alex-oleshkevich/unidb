@@ -2150,8 +2150,12 @@ struct Served {
 
 impl Served {
     fn run(&self, sql: &str) -> common::Seen {
+        self.run_at(&self.address, sql)
+    }
+
+    fn run_at(&self, address: &str, sql: &str) -> common::Seen {
         self.runtime.block_on(async {
-            let session = common::open(&self.address, Access::Write).await;
+            let session = common::open(address, Access::Write).await;
             let seen = common::all(&session, sql).await;
             assert!(seen.is_complete(), "{seen:?}");
             seen
@@ -2166,6 +2170,27 @@ impl Served {
         assert!(!ended.rows.is_empty());
         // The end of a session crosses from another thread
         thread::sleep(Duration::from_millis(500));
+    }
+
+    // Takes no new session, and ends the ones it is told to
+    fn go_away(&self, ended: &str) {
+        self.accept(false);
+        let (_, database) = self.address.rsplit_once('/').unwrap();
+        self.run_at(
+            &common::server("UNIDB_TEST_POSTGRES"),
+            &format!(
+                "select pg_terminate_backend(pid) from pg_stat_activity \
+                 where datname = '{database}' and {ended}"
+            ),
+        );
+    }
+
+    fn accept(&self, accepts: bool) {
+        let (_, database) = self.address.rsplit_once('/').unwrap();
+        self.run_at(
+            &common::server("UNIDB_TEST_POSTGRES"),
+            &format!("alter database {database} allow_connections {accepts}"),
+        );
     }
 
     fn sleepers(&self) -> usize {
@@ -2249,6 +2274,90 @@ fn an_ended_page_is_not_sent_again(cx: &mut TestAppContext) {
     }
     assert_eq!(served.sleepers(), 0);
     assert!(!opening.sees("Stop", cx));
+}
+
+// The page can be what took the server down, so an answer to something else does not send it again.
+// GIVEN a page lost while the server was reading it, and a server that takes no new session
+// WHEN the server is back, and a query in another tab is answered
+// THEN the page is not sent, also when its tab is in front
+// AND Reconnect sends it
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn only_the_user_sends_an_ended_page_again(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_twice", cx);
+    let run_query = |cx: &mut TestAppContext| {
+        let runs = outcomes(&served.history).len();
+        opening.press("secondary-enter", cx);
+        wait_until("the query did not run", || {
+            opening.with(cx, |_, _| {});
+            outcomes(&served.history).len() > runs
+        });
+        assert_eq!(outcomes(&served.history)[0], Outcome::Done);
+    };
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| window.input("select 1", cx));
+    run_query(cx);
+    opening.show_orders(cx);
+    opening.filter("pg_sleep(60) is not null", cx);
+    wait_until("the page was not sent", || {
+        opening.with(cx, |_, _| {});
+        served.sleepers() == 1
+    });
+
+    served.go_away("state = 'active'");
+    wait_until("not offline", || {
+        opening.sees("Reconnect", cx) && !opening.sees("Stop", cx)
+    });
+    served.accept(true);
+    opening.press("secondary-shift-s", cx);
+    run_query(cx);
+    wait_until("still offline", || opening.is_online(cx));
+    opening.show_orders(cx);
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(1) {
+        assert!(!opening.sees("Stop", cx));
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(served.sleepers(), 0);
+
+    served.go_away("true");
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline again", || opening.sees("Reconnect", cx));
+    served.accept(true);
+    opening.with(cx, |window, cx| window.click("reconnect", cx));
+    wait_until("the page was not sent again", || {
+        opening.with(cx, |_, _| {});
+        served.sleepers() == 1
+    });
+}
+
+// The rest of a long value is read on its own, and that costs no second try either.
+// GIVEN a table whose first note is longer than the grid keeps, and every session ended by the server
+// WHEN the note is opened
+// THEN the whole note can be copied
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_long_value_outlives_an_idle_session(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_value", cx);
+    served.run("insert into orders values (0, repeat('x', 100000))");
+    opening.with(cx, |window, cx| window.click("reload", cx));
+    opening.wait_for("long note", cx, |window| {
+        !window.find_all_by_label("0").is_empty()
+    });
+    opening.press("right", cx);
+    served.end_sessions();
+
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(ShowValue), cx);
+    });
+
+    wait_until("the value is not whole", || {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        opening.with(cx, |window, cx| window.click("copy-value", cx));
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        copied.is_some_and(|text| text.len() == 100_000)
+    });
 }
 
 // The session of a query tab has settings, temporary tables and a transaction: it never changes

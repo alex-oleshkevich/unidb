@@ -167,6 +167,22 @@ async fn knows_an_ended_session() {
     assert!(seen.error().connection_lost, "{seen:?}");
 }
 
+// The driver wraps the error of the system twice, and the user reads its words once.
+// GIVEN an address where nothing listens
+// WHEN a session is opened
+// THEN the message says "Input/output error" once
+#[tokio::test(flavor = "multi_thread")]
+async fn says_once_what_went_wrong() {
+    let (target, password) = Target::parse("mysql://ann@127.0.0.1:1/shop").unwrap();
+
+    let error = Session::open(target, password, Access::ReadOnly)
+        .await
+        .err()
+        .unwrap();
+
+    assert_eq!(error.message.matches("Input/output error").count(), 1);
+}
+
 // A session is known to be dead before the next page is sent.
 // GIVEN an open session
 // WHEN the server ends it while nothing runs
