@@ -123,6 +123,34 @@ fn no_address_weakens_a_saved_connection() {
     }
 }
 
+// An address does not go below a mode picked for this computer, although that pick is not used there.
+// GIVEN a new form with "Not verified" picked for localhost
+// WHEN addresses of remote hosts with "sslmode=disable" are pasted one after another
+// THEN TLS is "Not verified" after each, never off
+// AND an address without a mode is verified
+// AND Off picked for localhost does not let an address weaken a saved verified connection
+#[test]
+fn no_address_goes_below_a_pick_for_localhost() {
+    let mut draft = saved_local();
+    draft.choose_tls("localhost", TlsMode::Unverified);
+    for host in [REMOTE, OTHER] {
+        draft.paste(host, Some(TlsMode::Off));
+        assert_eq!(draft.tls, TlsMode::Unverified, "{host}");
+    }
+    draft.paste(REMOTE, None);
+    assert_guarded(&draft, "no mode");
+
+    let mut saved = Draft::new(
+        REMOTE,
+        TlsMode::Verified,
+        ConnectionKind::Production,
+        Access::ReadOnly,
+    );
+    saved.choose_tls("localhost", TlsMode::Off);
+    saved.paste(OTHER, Some(TlsMode::Off));
+    assert_eq!(saved.tls, TlsMode::Verified);
+}
+
 // What the user picked stays, except that what is fine for this computer is not for another server.
 // GIVEN a remote host with "Off", "Staging" and writing picked by hand
 // WHEN another remote host is typed and then pasted

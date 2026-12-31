@@ -131,11 +131,16 @@ impl Draft {
             .or(chosen.map(|chosen| chosen.value))
             .or(is_saved.then_some(self.origin.tls))
             .unwrap_or_else(|| TlsMode::default_for(host));
-        self.tls = asked.max(chosen.map_or(self.saved_tls, |chosen| chosen.value));
-        self.chosen_tls = chosen.map(|chosen| Chosen {
-            value: self.tls,
-            ..chosen
-        });
+        // A pick for this computer does not count there, but the address may not go below it either
+        let picked = self.chosen_tls.map_or(TlsMode::Off, |chosen| chosen.value);
+        let least = chosen.map_or(self.saved_tls.max(picked), |chosen| chosen.value);
+        self.tls = asked.max(least);
+        if let Some(chosen) = chosen {
+            self.chosen_tls = Some(Chosen {
+                value: self.tls,
+                ..chosen
+            });
+        }
 
         self.follow_kind(host);
         self.chosen_kind = self.chosen_kind(host);
