@@ -91,7 +91,10 @@ pub struct QueryTab {
     saved: SharedString,
     is_dirty: bool,
     scratchpad: Option<NewestFile>,
+    // Writes of the scratchpad: started, on their way, and the newest one in the file
     writes: u64,
+    in_flight: usize,
+    landed: u64,
     needs_approval: bool,
     notice: Option<SharedString>,
     results: Vec<ResultPane>,
@@ -144,15 +147,11 @@ impl QueryTab {
             }
         })
         .detach();
-        cx.subscribe_in(
-            &editor,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.changed(window, cx);
-                }
-            },
-        )
+        cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.changed(cx);
+            }
+        })
         .detach();
         let output = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -186,6 +185,8 @@ impl QueryTab {
             is_dirty: false,
             scratchpad: None,
             writes: 0,
+            in_flight: 0,
+            landed: 0,
             needs_approval: entry.is_changed(),
             notice: None,
             results: Vec::new(),
@@ -252,9 +253,9 @@ impl QueryTab {
         }
     }
 
-    // A scratchpad has typed text that its file has not
+    // The file of a scratchpad has not the typed text, or a write on its way may still change it
     pub fn needs_write(&self) -> bool {
-        self.is_dirty && matches!(self.source, Source::Scratchpad(_))
+        (self.is_dirty || self.in_flight > 0) && matches!(self.source, Source::Scratchpad(_))
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -266,7 +267,7 @@ impl QueryTab {
         cx.notify();
     }
 
-    fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn changed(&mut self, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, _| {
             if let Some(diagnostics) = editor.diagnostics_mut() {
                 diagnostics.clear();
@@ -280,15 +281,22 @@ impl QueryTab {
             }
         }
         let text = self.editor.read(cx).value();
-        let is_dirty = text != self.saved;
-        self.is_dirty = is_dirty;
+        self.is_dirty = text != self.saved;
         self.text = text.into();
         cx.notify();
-        if is_dirty && matches!(self.source, Source::Scratchpad(_)) {
-            self._autosave = Some(cx.spawn_in(window, async move |this, cx| {
+        self.autosave(cx);
+    }
+
+    fn autosave(&mut self, cx: &mut Context<Self>) {
+        if self.is_dirty && matches!(self.source, Source::Scratchpad(_)) {
+            self._autosave = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(AUTOSAVE).await;
-                this.update_in(cx, |this, window, cx| this.save(false, window, cx))
-                    .ok();
+                this.update(cx, |this, cx| {
+                    if let Some(work) = this.write_scratchpad(cx) {
+                        work.detach();
+                    }
+                })
+                .ok();
             }));
         }
     }
@@ -402,15 +410,20 @@ impl QueryTab {
             return;
         };
         let path = path.clone();
+        let before = self.editor.read(cx).value();
         let work = cx.background_spawn(async move { files::read_text(&path, MAX_QUERY_MEGABYTES) });
         cx.spawn_in(window, async move |this, cx| {
             let text = work.await;
             this.update_in(cx, |this, window, cx| match text {
+                // Typed after the answer, which did not cover it
+                Ok(text) if this.editor.read(cx).value() != before => {
+                    this.ask_overwrite(OnDisk::Text(text), false, window, cx);
+                }
                 Ok(text) => {
                     this.saved = text.clone().into();
                     this.editor
                         .update(cx, |editor, cx| editor.set_value(text, window, cx));
-                    this.changed(window, cx);
+                    this.changed(cx);
                 }
                 Err(error) => this.notify_error(format!("cannot reload: {error}"), cx),
             })
@@ -426,7 +439,7 @@ impl QueryTab {
         cx.spawn_in(window, async move |this, cx| {
             let is_written = work.await;
             this.update_in(cx, |this, window, cx| {
-                if closes && is_written && !this.is_dirty {
+                if closes && is_written && !this.needs_write() {
                     this.close(window, cx);
                 }
             })
@@ -449,6 +462,7 @@ impl QueryTab {
             .get_or_insert_with(|| NewestFile::new(path.clone()))
             .clone();
         self.writes += 1;
+        self.in_flight += 1;
         let number = self.writes;
         let text = self.editor.read(cx).value();
         let written = text.clone();
@@ -457,14 +471,21 @@ impl QueryTab {
         Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let is_written = result.is_ok();
-            this.update(cx, |this, cx| match result {
-                Ok(()) => {
-                    this.is_dirty = this.editor.read(cx).value() != text;
-                    this.saved = text;
-                    this.notice = None;
-                    cx.notify();
+            this.update(cx, |this, cx| {
+                this.in_flight -= 1;
+                match result {
+                    Ok(true) if number > this.landed => {
+                        this.landed = number;
+                        this.is_dirty = this.editor.read(cx).value() != text;
+                        this.saved = text;
+                        this.notice = None;
+                        // An undo during the write left the tab without a save of its own
+                        this.autosave(cx);
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(error) => this.notify_error(format!("{error:#}"), cx),
                 }
-                Err(error) => this.notify_error(format!("{error:#}"), cx),
             })
             .ok();
 

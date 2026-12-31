@@ -145,6 +145,6 @@ impl LayoutFile {
         let text = serde_json::to_string(layout)?;
         files::check_size(text.len(), MAX_MEGABYTES).context("cannot keep the tabs")?;
 
-        self.newest.write(number, &text)
+        self.newest.write(number, &text).map(|_| ())
     }
 }

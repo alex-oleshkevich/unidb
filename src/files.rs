@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::{Error, ErrorKind, Read as _, Result};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
-use std::time::SystemTime;
 
 const MEGABYTE: u64 = 1024 * 1024;
 
@@ -21,22 +21,28 @@ pub fn read(path: &Path, max_megabytes: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Tells two texts nobody can read apart. No program can set the change time back
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    inode: u64,
+    changed: (i64, i64),
+}
+
 // What stands at a path now: a save must not replace what the user has not seen
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OnDisk {
     Gone,
     Text(String),
-    // Two texts nobody can read differ by their time and size
-    Unreadable {
-        error: String,
-        stamp: Option<(SystemTime, u64)>,
-    },
+    Unreadable { error: String, stamp: Option<Stamp> },
 }
 
 impl OnDisk {
     pub fn read(path: &Path, max_megabytes: u64) -> Self {
         let stamp = fs::metadata(path)
-            .and_then(|found| Ok((found.modified()?, found.len())))
+            .map(|found| Stamp {
+                inode: found.ino(),
+                changed: (found.ctime(), found.ctime_nsec()),
+            })
             .ok();
         match read_text(path, max_megabytes) {
             Ok(text) => Self::Text(text),

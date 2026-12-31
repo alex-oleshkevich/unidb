@@ -398,8 +398,30 @@ fn a_late_write_loses_to_a_newer_one() {
     let path = dir.path().join("scratchpad.sql");
     let file = NewestFile::new(path.clone());
 
-    file.clone().write(2, "newer").unwrap();
-    file.write(1, "older").unwrap();
+    assert!(file.clone().write(2, "newer").unwrap());
+    assert!(!file.write(1, "older").unwrap());
 
     assert_eq!(fs::read_to_string(&path).unwrap(), "newer");
+}
+
+// Consent to lose one unreadable file does not cover the next one.
+// GIVEN a Latin-1 file the user agreed to lose
+// WHEN another one of the same size and time takes its place before the save
+// THEN the save tells about it and leaves it alone
+#[test]
+fn consent_covers_one_unreadable_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sql");
+    fs::write(&path, b"caf\xe9").unwrap();
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let agreed = save_query(&path, "mine", "before", None).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&path, b"th\xe9s").unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(time).unwrap();
+    let found = save_query(&path, "mine", "before", agreed.as_ref()).unwrap();
+
+    assert!(matches!(found, Some(OnDisk::Unreadable { .. })));
+    assert_eq!(fs::read(&path).unwrap(), b"th\xe9s");
 }

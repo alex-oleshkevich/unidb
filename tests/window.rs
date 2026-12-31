@@ -1089,3 +1089,25 @@ fn a_question_gives_no_focus_to_a_hidden_tree(cx: &mut TestAppContext) {
     opening.press("secondary-b", cx);
     assert!(has_tree(cx));
 }
+
+// Two tabs of one scratchpad would write over each other.
+// GIVEN a project without its scratchpad open
+// WHEN Ctrl+Shift+S is pressed twice before the file is read
+// THEN one tab is added
+#[gpui_kit::test]
+fn two_presses_open_one_scratchpad(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let has_tab = |index: usize, cx: &mut TestAppContext| {
+        let close = ElementId::from(("close-tab", index));
+        opening.with(cx, |window, _| window.try_find(close).is_some())
+    };
+    assert!(has_tab(0, cx) && !has_tab(1, cx));
+
+    opening.with(cx, |window, cx| {
+        window.press("secondary-shift-s", cx);
+        window.press("secondary-shift-s", cx);
+    });
+
+    assert!(has_tab(1, cx));
+    assert!(!has_tab(2, cx));
+}
