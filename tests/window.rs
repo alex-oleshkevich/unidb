@@ -2109,6 +2109,12 @@ fn a_saved_connection_does_not_repeat_a_page(cx: &mut TestAppContext) {
     }
     opening.with(cx, |window, cx| window.click("again", cx));
     wait_until("the page is not read again", || opening.sees("Stop", cx));
+
+    // The test ends only when the endless page is over
+    opening.filter("id = 1", cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("1").is_empty()
+    });
 }
 
 // A tab with a session of its own shows that the server is there.
