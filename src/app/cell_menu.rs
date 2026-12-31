@@ -1,7 +1,7 @@
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::{
-    App, ClipboardItem, Context, DismissEvent, Entity, Focusable as _, IntoElement,
+    App, ClipboardItem, Context, DismissEvent, Entity, FocusHandle, Focusable as _, IntoElement,
     ParentElement as _, Pixels, Point, Subscription, Window, anchored, deferred, px,
 };
 
@@ -13,23 +13,27 @@ use super::grid::{Grid, whole};
 pub struct CellMenu {
     menu: Entity<PopupMenu>,
     position: Point<Pixels>,
+    focus: FocusHandle,
     _closed: Subscription,
 }
 
 impl CellMenu {
+    // The focus goes back to what the menu was opened on
     pub fn open<V: 'static>(
-        table: Entity<TableState<Grid>>,
+        focus: FocusHandle,
+        position: Point<Pixels>,
         menu: Entity<PopupMenu>,
         window: &mut Window,
         cx: &mut Context<V>,
         closed: fn(&mut V, &mut Context<V>),
     ) -> Self {
+        let focus_before = focus.clone();
         let subscription = cx.subscribe_in(
             &menu,
             window,
             move |this, _, _: &DismissEvent, window, cx| {
                 closed(this, cx);
-                table.focus_handle(cx).focus(window, cx);
+                focus_before.focus(window, cx);
                 cx.notify();
             },
         );
@@ -38,9 +42,14 @@ impl CellMenu {
 
         Self {
             menu,
-            position: window.mouse_position(),
+            position,
+            focus,
             _closed: subscription,
         }
+    }
+
+    pub fn close(self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
     }
 
     pub fn layer(&self) -> impl IntoElement + use<> {

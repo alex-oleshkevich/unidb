@@ -1,6 +1,8 @@
+use std::io::Write as _;
+use std::time::Instant;
 use unidb::catalog::{Catalog, ForeignKey, ObjectKind, Table, TableColumn};
-use unidb::completion::{complete, quoted};
-use unidb::db::Engine;
+use unidb::completion::{complete, quoted, table_fix};
+use unidb::db::{DbError, Engine};
 
 fn table(schema: &str, name: &str, columns: &[&str]) -> Table {
     Table {
@@ -214,4 +216,168 @@ fn offers_keywords_by_their_beginning() {
     let found = offered("select p|");
     assert!(found.contains(&"primary key".to_string()));
     assert!(found.iter().all(|word| word.starts_with('p')), "{found:?}");
+}
+
+// The statement as it reads once the offered name is written into it
+fn fixed(engine: Engine, sql: &str, error: DbError) -> Option<String> {
+    let fix = table_fix(sql, &error, engine, &shop(), "public")?;
+    let mut sql = sql.to_string();
+    sql.replace_range(fix.range, &fix.insert);
+
+    Some(sql)
+}
+
+fn unknown(sql: &str, name: &str) -> DbError {
+    DbError {
+        code: Some("42P01".into()),
+        position: sql.find(name),
+        ..DbError::default()
+    }
+}
+
+// An unknown table is answered with the closest name, or with nothing.
+// GIVEN the tables public.customers, public.orders and audit.entries
+// WHEN a statement names "ordres", "public.custmers", "entries" or "invoices"
+// THEN the name becomes "orders", "public.customers" and "audit.entries"
+// AND nothing is offered for "invoices", nor for an error that is not about a table
+#[test]
+fn offers_the_closest_table_for_an_unknown_one() {
+    let fix = |sql: &str, name: &str| fixed(Engine::Postgres, sql, unknown(sql, name));
+
+    assert_eq!(
+        fix("select * from ordres o", "ordres").unwrap(),
+        "select * from orders o"
+    );
+    assert_eq!(
+        fix("select 1 from public.custmers", "public").unwrap(),
+        "select 1 from public.customers"
+    );
+    assert_eq!(
+        fix("select * from orders join entries on true", "entries").unwrap(),
+        "select * from orders join audit.entries on true"
+    );
+    assert_eq!(fix("select * from invoices", "invoices"), None);
+
+    let other = DbError {
+        code: Some("42703".into()),
+        position: Some(14),
+        ..DbError::default()
+    };
+    assert_eq!(fixed(Engine::Postgres, "select * from ordres", other), None);
+}
+
+// The closest name is found in a very large catalog; how long it takes is printed.
+// GIVEN 200,000 tables, one of them shipments
+// WHEN "select * from shipment" fails
+// THEN the fix puts "shipments" there
+#[test]
+fn finds_the_closest_among_200_000_tables() {
+    let mut catalog = shop();
+    catalog.tables = (0..199_999)
+        .map(|number| table("public", &format!("archive_{number}"), &[]))
+        .chain([table("public", "shipments", &[])])
+        .collect();
+    let sql = "select * from shipment";
+
+    let started = Instant::now();
+    let fix = table_fix(
+        sql,
+        &unknown(sql, "shipment"),
+        Engine::Postgres,
+        &catalog,
+        "public",
+    );
+    // Written past the capture of the test runner, to be read in its log
+    let _ = writeln!(
+        std::io::stderr(),
+        "table_fix over 200,000 tables took {:?}",
+        started.elapsed()
+    );
+
+    assert_eq!(fix.unwrap().insert, "shipments");
+}
+
+// The name the server points at is the one that changes.
+// GIVEN a table orders, and "ordres" written twice, once with its schema
+// WHEN the server cannot find the one with the schema
+// THEN that one becomes "orders" and the other stays
+// AND with two places it could mean, nothing is offered
+#[test]
+fn changes_the_reference_the_error_points_at() {
+    let lite = |sql: &str, message: &str| {
+        let error = DbError {
+            code: Some("1".into()),
+            message: message.into(),
+            ..DbError::default()
+        };
+        fixed(Engine::Sqlite, sql, error)
+    };
+    let my = DbError {
+        code: Some("1146".into()),
+        message: "Table 'audit.entriez' doesn't exist".into(),
+        ..DbError::default()
+    };
+
+    assert_eq!(
+        lite(
+            "select * from ordres a join public.ordres b",
+            "no such table: public.ordres"
+        )
+        .unwrap(),
+        "select * from ordres a join public.orders b"
+    );
+    assert_eq!(
+        fixed(
+            Engine::MySql,
+            "select * from entriez join audit.entriez",
+            my
+        )
+        .unwrap(),
+        "select * from entriez join audit.entries"
+    );
+    assert_eq!(
+        lite(
+            "select * from ordres a join ordres b",
+            "no such table: ordres"
+        ),
+        None
+    );
+}
+
+// A name the statement writes in more than one place is never replaced.
+// GIVEN "ordres" as a CTE and, in brackets, as a table the list of relations does not see
+// WHEN the server cannot find "ordres"
+// THEN nothing is offered, in any engine
+// AND the same holds for a column written behind the name
+// AND the name inside a string or a comment does not count
+#[test]
+fn offers_nothing_for_a_name_written_twice() {
+    let hidden = "select * from (with ordres as (select 1) select * from ordres) a join (ordres) b";
+    let lite = |sql: &str| {
+        let error = DbError {
+            code: Some("1".into()),
+            message: "no such table: ordres".into(),
+            ..DbError::default()
+        };
+        fixed(Engine::Sqlite, sql, error)
+    };
+    let my = DbError {
+        code: Some("1146".into()),
+        message: "Table 'public.ordres' doesn't exist".into(),
+        ..DbError::default()
+    };
+    let pg = DbError {
+        code: Some("42P01".into()),
+        position: hidden.rfind("ordres"),
+        ..DbError::default()
+    };
+
+    assert_eq!(lite(hidden), None);
+    assert_eq!(fixed(Engine::MySql, hidden, my), None);
+    assert_eq!(fixed(Engine::Postgres, hidden, pg), None);
+    assert_eq!(lite("select ordres.id from ordres"), None);
+    assert_eq!(
+        lite("select 'ordres' from ordres -- ordres").unwrap(),
+        "select 'ordres' from orders -- ordres"
+    );
 }

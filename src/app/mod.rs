@@ -55,6 +55,7 @@ gpui_kit::actions!(
     [
         RunStatement,
         RunAll,
+        RunCurrent,
         StopStatement,
         NewQuery,
         SaveQuery,

@@ -1,0 +1,85 @@
+use std::sync::Arc;
+
+use unidb::db::{Cell, Column, Row};
+use unidb::text::table;
+
+fn column(name: &str, type_name: &str) -> Column {
+    Column {
+        name: name.into(),
+        type_name: type_name.into(),
+    }
+}
+
+fn rows(values: &[(&str, &str)]) -> Vec<Arc<Row>> {
+    values
+        .iter()
+        .map(|(id, name)| {
+            Arc::new(vec![
+                Cell::Number(id.to_string()),
+                Cell::Text(name.to_string()),
+            ])
+        })
+        .collect()
+}
+
+// Rows read as aligned columns, numbers to the right, whatever the value holds.
+// GIVEN the columns id and name, and names with a wide letter and a line break
+// WHEN both columns are written as text
+// THEN every "|" stands under the one above it
+// AND the line break does not start a new line
+#[test]
+fn writes_rows_as_aligned_text() {
+    let columns = [column("id", "int8"), column("name", "text")];
+    let rows = rows(&[("7", "茶"), ("1204", "two\nlines")]);
+
+    let text = table(&columns, &[0, 1], &rows, 2, 1_000);
+
+    assert_eq!(
+        text,
+        " id   | name\n------+-----------\n    7 | 茶\n 1204 | two lines\n(2 rows)"
+    );
+}
+
+// A text too long to show says which part of the rows it holds.
+// GIVEN 500 loaded rows and room for 200 bytes of text
+// WHEN they are written as text
+// THEN the text keeps to the room
+// AND its last line names how many of the 500 rows it shows
+#[test]
+fn cuts_a_long_text_and_says_so() {
+    let columns = [column("id", "int8"), column("name", "text")];
+    let rows = rows(&[("1", "a"); 500]);
+
+    let text = table(&columns, &[1, 0], &rows, 500, 200);
+
+    let footer = text.lines().last().unwrap();
+    let written = text.lines().count() - 3;
+    assert!(text.len() < 250, "{}", text.len());
+    assert!(written > 0);
+    assert_eq!(footer, format!("(first {written} of 500 rows)"));
+}
+
+// The room is counted in bytes, whatever width the letters have on screen.
+// GIVEN 20 columns and 100 rows of 300 combining marks each, which take no width
+// WHEN they are written with room for 100,000 bytes
+// THEN the text keeps to the room, the footer aside
+// AND names too long for the room leave only the footer
+#[test]
+fn counts_bytes_not_screen_width() {
+    let marks = "\u{301}".repeat(300);
+    let columns = vec![column(&marks, "text"); 20];
+    let order: Vec<usize> = (0..20).collect();
+    let row = Arc::new(vec![Cell::Text(marks.clone()); 20]);
+    let rows = vec![row; 100];
+
+    let text = table(&columns, &order, &rows, 100, 100_000);
+
+    let footer = text.lines().last().unwrap();
+    assert!(footer.starts_with("(first "), "{footer}");
+    assert!(text.len() <= 100_000 + footer.len(), "{}", text.len());
+    assert!(text.lines().count() > 3);
+    assert_eq!(
+        table(&columns, &order, &rows, 100, 1_000),
+        "(first 0 of 100 rows)"
+    );
+}

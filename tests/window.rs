@@ -212,13 +212,8 @@ fn a_dialog_keeps_the_focus(cx: &mut TestAppContext) {
     opening.with(cx, |window, _| assert!(window.has_active_prompt()));
 }
 
-// A refused login is told even when the palette was open at that moment.
-// GIVEN a database opened by its address, and the palette open while the server thinks
-// WHEN the server refuses the password
-// THEN nothing covers the palette, and the question comes once the palette is closed
-// AND after "Escape" it does not come again
-#[gpui_kit::test]
-fn a_refused_login_waits_for_the_palette(cx: &mut TestAppContext) {
+// A database opened by its address, whose server refuses the password once it is told to
+fn open_refused(cx: &mut TestAppContext) -> (Opening, impl FnOnce() + use<>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (refuse, wait_refuse) = mpsc::channel();
@@ -239,6 +234,21 @@ fn a_refused_login_waits_for_the_palette(cx: &mut TestAppContext) {
     opened.scratchpad = data.path().join("scratchpad.sql");
     let root = tempfile::tempdir().unwrap();
     let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+
+    (opening, move || {
+        refuse.send(()).unwrap();
+        server.join().unwrap();
+    })
+}
+
+// A refused login is told even when the palette was open at that moment.
+// GIVEN a database opened by its address, and the palette open while the server thinks
+// WHEN the server refuses the password
+// THEN nothing covers the palette, and the question comes once the palette is closed
+// AND after "Escape" it does not come again
+#[gpui_kit::test]
+fn a_refused_login_waits_for_the_palette(cx: &mut TestAppContext) {
+    let (opening, refuse) = open_refused(cx);
     let asks = |cx: &mut TestAppContext| {
         opening.with(cx, |window, _| {
             window.try_find_by_label("Password").is_some()
@@ -246,8 +256,7 @@ fn a_refused_login_waits_for_the_palette(cx: &mut TestAppContext) {
     };
 
     opening.with(cx, |window, cx| window.press("secondary-p", cx));
-    refuse.send(()).unwrap();
-    server.join().unwrap();
+    refuse();
     // The answer crosses from the server's thread to the window
     for _ in 0..30 {
         assert!(!asks(cx));
@@ -258,6 +267,43 @@ fn a_refused_login_waits_for_the_palette(cx: &mut TestAppContext) {
 
     opening.with(cx, |window, cx| window.press("escape", cx));
     assert!(!asks(cx));
+}
+
+// A menu left open does not take a password into the SQL.
+// GIVEN a database opened by its address, and the menu of its SQL open while the server thinks
+// WHEN the server refuses the password, and the user clicks into the question and types
+// THEN the menu is gone, and the question has the focus
+// AND "Escape" gives the focus back to the SQL, which is still empty
+#[gpui_kit::test]
+fn a_question_closes_the_menu_behind_it(cx: &mut TestAppContext) {
+    let (opening, refuse) = open_refused(cx);
+    let sees = |label: &str, cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| window.try_find_by_label(label).is_some())
+    };
+    opening.with(cx, |window, cx| window.press("shift-f10", cx));
+    assert!(sees("Select all", cx));
+
+    refuse();
+    let started = Instant::now();
+    while !sees("Password", cx) {
+        assert!(started.elapsed() < PATIENCE);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!sees("Select all", cx));
+    opening.type_into("Password", "secret", cx);
+    opening.with(cx, |window, _| {
+        assert_eq!(window.find_by_label("Password").focused(), Some(true));
+    });
+
+    opening.with(cx, |window, cx| window.press("escape", cx));
+    assert!(!sees("Password", cx));
+    opening.with(cx, |window, cx| {
+        window.input("select", cx);
+        window.press("secondary-a", cx);
+        window.press("secondary-c", cx);
+    });
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("select"));
 }
 
 // A long project file can not push a row out of sight and have it approved unseen.

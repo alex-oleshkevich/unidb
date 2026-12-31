@@ -1,21 +1,23 @@
 use std::pin::pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use futures_util::StreamExt as _;
+use futures_util::{StreamExt as _, stream};
 use secrecy::ExposeSecret as _;
 use tokio::time::timeout;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::{ErrorPosition, Severity};
 use tokio_postgres::types::Type;
-use tokio_postgres::{CancelToken, Client, Config, Error, SimpleQueryMessage};
+use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, Error, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use super::run::{Cell, Column, Kind, Sink};
+use super::run::{Cell, Column, Kind, Messages, Sink};
 use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads, tls};
 
 pub struct Postgres {
     client: Client,
     tls: MakeRustlsConnect,
     access: Access,
+    notices: Arc<Mutex<Messages>>,
 }
 
 pub struct Canceller {
@@ -62,16 +64,33 @@ impl Postgres {
         }
 
         let tls = MakeRustlsConnect::new(tls::read_files(server, tls::client_config).await?);
-        let (client, connection) = config
+        let (client, mut connection) = config
             .connect(tls.clone())
             .await
             .map_err(|error| db_error(&error, ""))?;
-        tokio::spawn(connection);
+        let notices = Arc::new(Mutex::new(Messages::default()));
+        let heard = notices.clone();
+        tokio::spawn(async move {
+            let mut messages = stream::poll_fn(move |cx| connection.poll_message(cx));
+            while let Some(Ok(message)) = messages.next().await {
+                if let AsyncMessage::Notice(notice) = message {
+                    let mut parts = vec![notice.severity(), ": ", notice.message()];
+                    if let Some(detail) = notice.detail() {
+                        parts.extend(["\nDETAIL: ", detail]);
+                    }
+                    if let Some(hint) = notice.hint() {
+                        parts.extend(["\nHINT: ", hint]);
+                    }
+                    lock(&heard).push(&parts);
+                }
+            }
+        });
 
         Ok(Self {
             client,
             tls,
             access,
+            notices,
         })
     }
 
@@ -124,6 +143,22 @@ impl Postgres {
             sink.columns(columns).await;
         }
 
+        // Opening the transaction and preparing can warn too, and none of that is the statement's
+        lock(&self.notices).take();
+        let result = self.rows(sql, width, &kinds, sink).await;
+        let notices = lock(&self.notices).take();
+        sink.messages(notices).await;
+
+        result
+    }
+
+    async fn rows(
+        &self,
+        sql: &str,
+        width: usize,
+        kinds: &[Kind],
+        sink: &mut Sink,
+    ) -> Result<Option<u64>, DbError> {
         let stream = self
             .client
             .simple_query_raw(sql)
@@ -166,6 +201,10 @@ impl Postgres {
 
         Ok(affected)
     }
+}
+
+fn lock(messages: &Mutex<Messages>) -> MutexGuard<'_, Messages> {
+    messages.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn kind(column_type: &Type) -> Kind {

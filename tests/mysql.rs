@@ -3,7 +3,9 @@ mod common;
 use std::time::Duration;
 
 use common::{all, finish, open, server, to_limit};
-use unidb::db::{Access, Cell, End, Password, Session, Target};
+use unidb::catalog::Catalog;
+use unidb::completion::table_fix;
+use unidb::db::{Access, Cell, End, Engine, Password, Session, Target};
 
 const ADDRESS: &str = "UNIDB_TEST_MYSQL";
 
@@ -163,4 +165,79 @@ async fn knows_an_ended_session() {
     let seen = all(&session, "select 1").await;
 
     assert!(seen.error().connection_lost, "{seen:?}");
+}
+
+// Warnings come with the run that caused them, and the statement is not sent again.
+// GIVEN a table with a unique column that holds 1
+// WHEN "insert ignore" of 1 and 2 is run, and a select that divides by zero is run read-only
+// THEN each run has the server's warning
+// AND the table holds two rows
+// AND a statement without warnings has none
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn hears_the_warnings_of_a_run() {
+    let writer = open(&server(ADDRESS), Access::Write).await;
+    all(&writer, "create temporary table warned (a int unique)").await;
+    all(&writer, "insert into warned values (1)").await;
+
+    let seen = all(&writer, "insert ignore into warned values (1), (2)").await;
+
+    assert_eq!(seen.messages.len(), 1, "{:?}", seen.messages);
+    assert!(
+        seen.messages[0].starts_with("Warning 1062: "),
+        "{:?}",
+        seen.messages
+    );
+    assert_eq!(
+        all(&writer, "select count(*) from warned").await.texts(),
+        [["2"]]
+    );
+    assert_eq!(all(&writer, "select 1").await.messages, [""; 0]);
+
+    let reader = open(&server(ADDRESS), Access::ReadOnly).await;
+    let seen = all(&reader, "select cast('a' as signed)").await;
+
+    assert_eq!(seen.texts(), [["0"]]);
+    assert_eq!(seen.messages.len(), 1, "{:?}", seen.messages);
+    assert!(seen.messages[0].contains("1292"), "{:?}", seen.messages);
+}
+
+// The server's own error for an unknown table leads to the closest name.
+// GIVEN a table shipments
+// WHEN "select * from shipment" fails
+// THEN the fix puts "shipments" where "shipment" stands
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn names_the_closest_table() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    all(&session, "create table if not exists shipments (id int)").await;
+    let catalog = Catalog::load(&session, Engine::MySql).await.unwrap();
+    let sql = "select * from shipment";
+
+    let seen = all(&session, sql).await;
+    let current = catalog.current_schema.clone();
+    let fix = table_fix(sql, seen.error(), Engine::MySql, &catalog, &current).unwrap();
+
+    assert_eq!((fix.range, fix.insert.as_str()), (14..22, "shipments"));
+}
+
+// Warnings are left unread where reading them would change what the next statement sees.
+// GIVEN a row that "insert ignore" skips with a warning, and another statement to follow
+// WHEN "select row_count()" runs next on the same session
+// THEN it answers 1, the row the insert added
+// AND the messages of the insert say there was a warning
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn leaves_the_session_to_the_next_statement() {
+    let writer = open(&server(ADDRESS), Access::Write).await;
+    all(&writer, "create temporary table counted (a int unique)").await;
+
+    let insert = "insert ignore into counted values (1), (1)";
+    let seen = finish(&mut writer.run_closed(insert, 10)).await;
+
+    assert_eq!(
+        seen.messages,
+        ["1 warning, not read: another statement follows"]
+    );
+    assert_eq!(all(&writer, "select row_count()").await.texts(), [["1"]]);
 }

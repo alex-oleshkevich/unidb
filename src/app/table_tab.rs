@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
@@ -81,7 +82,7 @@ pub struct TableTab {
     shell: WeakEntity<Shell>,
     pub grid: Entity<TableState<Grid>>,
     // The foreign keys of this table in the catalog they come from
-    links: Option<(Rc<Catalog>, Vec<Link>)>,
+    links: Option<(Arc<Catalog>, Vec<Link>)>,
     filter: Entity<EditorState>,
     order: Entity<EditorState>,
     focus: FocusHandle,
@@ -174,7 +175,7 @@ impl TableTab {
         }
     }
 
-    pub fn catalog(&self) -> Option<Rc<Catalog>> {
+    pub fn catalog(&self) -> Option<Arc<Catalog>> {
         self.catalog
             .borrow()
             .as_ref()
@@ -189,7 +190,7 @@ impl TableTab {
             return Relations::default();
         };
         let known = self.links.take();
-        let known = known.filter(|(from, _)| Rc::ptr_eq(from, &catalog));
+        let known = known.filter(|(from, _)| Arc::ptr_eq(from, &catalog));
         let (_, links) = self.links.insert(known.unwrap_or_else(|| {
             let links = links(&catalog, table, engine);
             (catalog.clone(), links)
@@ -361,7 +362,7 @@ impl TableTab {
         }
     }
 
-    fn suggest(&self, catalog: &Rc<Catalog>, cx: &mut Context<Self>) {
+    fn suggest(&self, catalog: &Arc<Catalog>, cx: &mut Context<Self>) {
         for field in [Field::Filter, Field::Order] {
             let provider = FieldCompletion {
                 field,
@@ -788,10 +789,27 @@ impl TableTab {
                 .item(act("Hide column", Grid::toggle))
         });
         self.set_menu_open(true, cx);
-        self.menu = Some(CellMenu::open(table, menu, window, cx, |this, cx| {
-            this.menu = None;
-            this.set_menu_open(false, cx);
-        }));
+        let focus = table.focus_handle(cx);
+        let position = window.mouse_position();
+        self.menu = Some(CellMenu::open(
+            focus,
+            position,
+            menu,
+            window,
+            cx,
+            |this, cx| {
+                this.menu = None;
+                this.set_menu_open(false, cx);
+            },
+        ));
+    }
+
+    pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.take() {
+            menu.close(window, cx);
+            self.set_menu_open(false, cx);
+            cx.notify();
+        }
     }
 
     // The tooltip of a header would cover the menu
@@ -1130,7 +1148,7 @@ async fn read(
         match event {
             Event::Columns(found) => columns = found,
             Event::Rows(batch) => rows.extend(batch),
-            Event::LimitReached => {}
+            Event::LimitReached | Event::Messages(_) => {}
             Event::Finished(End::Failed(error)) => {
                 if error.connection_lost {
                     reader.forget(&session).await;

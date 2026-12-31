@@ -2,7 +2,9 @@ mod common;
 
 use common::{all, finish, to_limit};
 use tempfile::TempDir;
-use unidb::db::{Access, Cell, End, Session, Target};
+use unidb::catalog::Catalog;
+use unidb::completion::table_fix;
+use unidb::db::{Access, Cell, End, Engine, Session, Target};
 
 async fn shop(access: Access) -> (TempDir, Session) {
     let dir = tempfile::tempdir().unwrap();
@@ -233,4 +235,39 @@ async fn cuts_a_long_error() {
     let seen = all(&session, &format!("select * from {}", "x".repeat(5_000))).await;
 
     assert_eq!(seen.error().message.chars().count(), 2_000);
+}
+
+// The server's own error for an unknown table leads to the closest name.
+// GIVEN a table orders
+// WHEN "select * from ordres" fails
+// THEN the fix puts "orders" where "ordres" stands
+#[tokio::test(flavor = "multi_thread")]
+async fn names_the_closest_table() {
+    let (_dir, session) = shop(Access::ReadOnly).await;
+    let catalog = Catalog::load(&session, Engine::Sqlite).await.unwrap();
+    let sql = "select * from ordres";
+
+    let seen = all(&session, sql).await;
+    let current = catalog.current_schema.clone();
+    let fix = table_fix(sql, seen.error(), Engine::Sqlite, &catalog, &current).unwrap();
+
+    assert_eq!((fix.range, fix.insert.as_str()), (14..20, "orders"));
+}
+
+// SQLite names the schema of the table it cannot find, and only that one changes.
+// GIVEN a table orders and a temporary table ordres
+// WHEN "select * from ordres a join main.ordres b" fails
+// THEN the fix puts "orders" behind "main."
+#[tokio::test(flavor = "multi_thread")]
+async fn names_the_table_of_the_schema_it_missed() {
+    let (_dir, session) = shop(Access::Write).await;
+    all(&session, "create temporary table ordres (id integer)").await;
+    let catalog = Catalog::load(&session, Engine::Sqlite).await.unwrap();
+    let sql = "select * from ordres a join main.ordres b";
+
+    let seen = all(&session, sql).await;
+    let current = catalog.current_schema.clone();
+    let fix = table_fix(sql, seen.error(), Engine::Sqlite, &catalog, &current).unwrap();
+
+    assert_eq!((fix.range, fix.insert.as_str()), (33..39, "orders"));
 }

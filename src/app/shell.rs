@@ -65,7 +65,7 @@ type ActOnConnection = fn(&mut Shell, usize, &mut Window, &mut Context<Shell>);
 pub enum Schema {
     Closed,
     Loading,
-    Loaded { catalog: Rc<Catalog> },
+    Loaded { catalog: Arc<Catalog> },
     // The project file points somewhere the user has not agreed to, or at a key file
     Changed,
     Failed(DbError),
@@ -311,7 +311,7 @@ impl Shell {
                 if matches!(&loaded, Err(error) if error.connection_lost) {
                     reader.forget(&session).await;
                 }
-                loaded.map(Rc::new)
+                loaded.map(Arc::new)
             };
             let mut loaded = load().await;
             // The session was open before, and the server may have closed it since
@@ -341,6 +341,13 @@ impl Shell {
                 }
                 this.build_tree(cx);
                 let entry = &this.entries[index];
+                for tab in &this.tabs {
+                    if let OpenTab::Query(tab) = tab
+                        && tab.read(cx).connection.connection_id == entry.connection.connection_id
+                    {
+                        tab.update(cx, |tab, cx| tab.catalog_loaded(cx));
+                    }
+                }
                 for (place, tab) in this.tabs.iter().enumerate() {
                     let OpenTab::Table(tab) = tab else {
                         continue;
@@ -394,6 +401,15 @@ impl Shell {
         let message: String = message.into().chars().take(MESSAGE_CHARS).collect();
         self.message = Some(message.into());
         cx.notify();
+    }
+
+    // A menu left open under a dialog would take the focus back while a password is typed
+    fn close_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.close_menu(window, cx);
+        }
+
+        window.focused(cx)
     }
 
     fn set_overlay(
@@ -454,7 +470,7 @@ impl Shell {
         let entry = &self.entries[index];
         let approval = entry.approval.clone();
         let connection = entry.connection.clone();
-        let previous = window.focused(cx);
+        let previous = self.close_menu(window, cx);
         let dialog = cx.new(|cx| Changed::new(connection, approval.as_ref(), window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
@@ -504,7 +520,7 @@ impl Shell {
                 .collect::<String>()
         });
         let connection = entry.connection.clone();
-        let previous = window.focused(cx);
+        let previous = self.close_menu(window, cx);
         let dialog = cx.new(|cx| SignIn::new(&connection, refused.map(Into::into), window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
@@ -606,6 +622,47 @@ impl Shell {
                 )
             })
             .collect()
+    }
+
+    // Another connection of the same engine that may write, the nearest to this one first
+    pub fn writable_like(&self, connection: &Connection) -> Option<(String, String)> {
+        let database = |connection: &Connection| match &connection.target {
+            Target::Postgres(server) | Target::MySql(server) => server.database.clone(),
+            Target::Sqlite(_) => None,
+        };
+
+        self.entries
+            .iter()
+            .filter(|entry| entry.access == Access::Write && !entry.is_changed())
+            .map(|entry| &entry.connection)
+            .filter(|other| {
+                other.connection_id != connection.connection_id
+                    && other.target.engine() == connection.target.engine()
+            })
+            .min_by_key(|other| {
+                let risk = match other.kind {
+                    ConnectionKind::Local => 0,
+                    ConnectionKind::Staging => 1,
+                    ConnectionKind::Production => 2,
+                };
+                (database(other) != database(connection), risk)
+            })
+            .map(|other| (other.connection_id.clone(), other.name.clone()))
+    }
+
+    // The text in a new tab on that connection, not run
+    pub fn open_sql(
+        &mut self,
+        connection_id: &str,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.index_of(connection_id) {
+            self.untitled += 1;
+            let title = format!("Query {}", self.untitled);
+            self.add_tab(index, title, Source::Untitled, sql, window, cx);
+        }
     }
 
     pub fn connect_tab(
@@ -804,7 +861,7 @@ impl Shell {
         };
 
         let root = home.root.clone();
-        let previous = window.focused(cx);
+        let previous = self.close_menu(window, cx);
         let form = cx.new(|cx| ConnectionForm::new(root, connection, password, window, cx));
         let subscription =
             cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
@@ -1263,7 +1320,7 @@ impl Shell {
             return;
         }
 
-        let previous = window.focused(cx);
+        let previous = self.close_menu(window, cx);
         let dialog = cx.new(|cx| SaveAs::new(window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
@@ -1440,7 +1497,7 @@ impl Shell {
             }),
         );
 
-        let previous = window.focused(cx);
+        let previous = self.close_menu(window, cx);
         let finder = cx.new(|cx| Finder::new(all, window, cx));
         let subscription = cx.subscribe_in(&finder, window, |this, finder, event, window, cx| {
             if let FinderEvent::NewQuery(index) = event

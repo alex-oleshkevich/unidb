@@ -99,7 +99,7 @@ impl OpenTab {
 
     pub fn connect_to(&self, entry: &Entry, window: &mut Window, cx: &mut App) {
         match self {
-            Self::Query(tab) => tab.update(cx, |tab, cx| tab.connect_to(entry, cx)),
+            Self::Query(tab) => tab.update(cx, |tab, cx| tab.connect_to(entry, window, cx)),
             Self::Table(tab) => tab.update(cx, |tab, cx| tab.connect_to(entry, window, cx)),
         }
     }
@@ -122,6 +122,13 @@ impl OpenTab {
         match self {
             Self::Query(tab) => tab.update(cx, |tab, cx| tab.focus(window, cx)),
             Self::Table(tab) => tab.update(cx, |tab, cx| tab.focus(window, cx)),
+        }
+    }
+
+    pub fn close_menu(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Query(tab) => tab.update(cx, |tab, cx| tab.close_menu(window, cx)),
+            Self::Table(tab) => tab.update(cx, |tab, cx| tab.close_menu(window, cx)),
         }
     }
 
