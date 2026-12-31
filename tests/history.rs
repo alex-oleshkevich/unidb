@@ -156,6 +156,22 @@ fn a_command_with_a_password_is_not_stored() {
         (Engine::Postgres, "alter role ann password hunter2"),
         (
             Engine::Postgres,
+            "insert into log (note) select auth.set_password(1, 'hunter2')",
+        ),
+        (
+            Engine::Postgres,
+            "insert into users (id, password) values (1, '') on conflict (id) do update set password = 'hunter2'",
+        ),
+        (
+            Engine::Postgres,
+            "insert into servers (address, password) values ('postgres://ann:hunter2@db/shop', '')",
+        ),
+        (
+            Engine::Postgres,
+            "create table t (id int) server s options (password 'hunter2')",
+        ),
+        (
+            Engine::Postgres,
             "select id from users where password = crypt('hunter2', password)",
         ),
         (
@@ -216,8 +232,8 @@ fn a_command_with_a_password_is_not_stored() {
     assert!(!is_on_disk(dir.path(), "hunter2"));
 }
 
-// Commands that only name a password column stay in the history, and so does every insert.
-// GIVEN reads, table definitions and inserts
+// Commands that only name a password column stay in the history, and so do two kinds that may hold one.
+// GIVEN reads, table definitions, and inserts into a password column
 // WHEN they are checked
 // THEN none is taken for a command that sets one
 #[test]
@@ -232,7 +248,9 @@ fn a_password_column_alone_is_no_password() {
         "select id from users where password <> ''",
         "select * from passengers where name = 'ann'",
         "insert into users (name, password) values ('ann', 'x1')",
-        "with u as (select 1) insert into users (password) select 'x1' from u",
+        "insert into users (id, password) select id, 123456 from staging",
+        "insert into users (\"password\") values (crypt('x1', gen_salt('bf')))",
+        "create table users (id int, password text default 'x1')",
         "create table users (id int, password text not null, role text default 'user')",
         "-- who has no password yet\nselect * from users where password is null",
         "update orders set status = 'paid' where id = 7",

@@ -460,8 +460,10 @@ pub fn sets_password(sql: &str, engine: Engine) -> bool {
 struct Seen<'a> {
     words: Vec<&'a str>,
     writes: bool,
-    inserts: bool,
     updates: bool,
+    // In an insert the columns come before the values
+    past_columns: bool,
+    has_secret_column: bool,
     sets_secret: bool,
     has_secret: bool,
     has_key: bool,
@@ -475,10 +477,8 @@ impl Seen<'_> {
                 .get(place)
                 .is_some_and(|word| is_one_of(word, all))
         };
-        // The owner's decision: an insert is kept, even with a password in it
-        let is_insert = is(0, &["insert", "replace"])
-            || (is(0, &["with", "explain"]) && self.inserts && !self.updates);
-        if is_insert {
+        // The owner's decision: an insert into a password column is kept with its values
+        if is(0, &["insert", "replace"]) && self.has_secret_column && !self.updates {
             return false;
         }
         if self.sets_secret {
@@ -513,8 +513,8 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
                     seen.words.push(word);
                 }
                 seen.writes |= is_one_of(word, &WRITES);
-                seen.inserts |= is_one_of(word, &["insert"]);
-                seen.updates |= is_one_of(word, &["update", "merge"]);
+                seen.updates |= is_one_of(word, &["update"]);
+                seen.past_columns |= is_one_of(word, &["values", "value", "select", "with"]);
                 // The bundled SQLite has no encryption, but the command can be typed
                 let is_key = engine == Engine::Sqlite
                     && is_one_of(seen.words[0], &["pragma", "attach"])
@@ -522,6 +522,7 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
                 let is_secret = is_key || is_secret_name(word);
                 seen.has_key |= is_key;
                 seen.has_secret |= is_secret;
+                seen.has_secret_column |= is_secret && !seen.past_columns;
                 follows_secret = is_secret || (follows_secret && after_symbol);
                 continue;
             }
@@ -552,6 +553,7 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
         };
         let is_number = text.starts_with(|first: char| first.is_ascii_digit());
         seen.has_secret |= is_secret;
+        seen.has_secret_column |= is_secret && !seen.past_columns;
         seen.has_string |= is_value && !is_number;
         follows_secret = is_secret || (follows_secret && after_symbol);
     }
