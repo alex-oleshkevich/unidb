@@ -450,8 +450,8 @@ impl<W: Write + Send> Writer<W> {
         }
 
         let sheet = self.workbook.worksheet_from_index(0)?;
-        // The crate writes no cell for an empty text, and a row without a cell is not in the file
-        if cells.iter().all(|cell| plain(cell).is_empty()) {
+        // A row without a cell is not in the file at all
+        if cells.iter().all(|cell| matches!(cell, Cell::Null)) {
             sheet.write_blank(row as u32, 0, &SheetFormat::new())?;
         }
         for (place, cell) in cells.iter().enumerate() {
@@ -518,20 +518,15 @@ fn line_of(
 
 fn cell_field(options: &Options, cell: &Cell) -> String {
     let separator = separator(options.format);
-    if matches!(cell, Cell::Null) {
-        return if options.format == Format::Tabs {
-            String::new()
-        } else {
-            field(&options.null_text, separator)
-        };
-    }
-
-    let value = plain(cell);
-    // Quotes tell a value from a NULL that is written the same
-    if options.format == Format::Csv && value == options.null_text {
-        enclosed(&value)
-    } else {
-        field(&value, separator)
+    match cell {
+        Cell::Null if options.format == Format::Tabs => String::new(),
+        Cell::Null => field(&options.null_text, separator),
+        // Quotes tell a text from a NULL that is written the same
+        Cell::Text(text) if options.format == Format::Csv && *text == options.null_text => {
+            enclosed(text)
+        }
+        Cell::Number(text) | Cell::Text(text) => field(text, separator),
+        cell => field(&plain(cell), separator),
     }
 }
 
