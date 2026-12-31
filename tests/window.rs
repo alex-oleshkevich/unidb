@@ -2075,6 +2075,38 @@ fn a_page_on_its_way_is_lost_with_the_server(cx: &mut TestAppContext) {
     assert_eq!(opening.saved_filter(cx), slow);
 }
 
+// A saved connection is opened again, but it is no wish to read a heavy page once more.
+// GIVEN the table "items" in a tab, and a page that is still being read
+// WHEN the connection is saved in its form as it was
+// THEN the page is stopped, and it is read again when the user asks for it
+#[gpui_kit::test]
+fn a_saved_connection_does_not_repeat_a_page(cx: &mut TestAppContext) {
+    let opening = open_items(cx);
+    opening.filter(
+        "id <= (with recursive n(x) as (select 1 union all select x + 1 from n) \
+         select count(*) from n)",
+        cx,
+    );
+    wait_until("the page is not read", || opening.sees("Stop", cx));
+
+    opening.with(cx, |window, cx| click(window, 79., MouseButton::Right, cx));
+    for key in ["down", "down", "enter"] {
+        opening.press(key, cx);
+    }
+    opening.with(cx, |window, cx| window.click("save", cx));
+
+    let again =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("again").is_some());
+    wait_until("the page is not stopped", || again(cx));
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(1) {
+        assert!(again(cx));
+        thread::sleep(Duration::from_millis(20));
+    }
+    opening.with(cx, |window, cx| window.click("again", cx));
+    wait_until("the page is not read again", || opening.sees("Stop", cx));
+}
+
 // A tab with a session of its own shows that the server is there.
 // GIVEN a query that has run, and a tree that could not read the file later
 // WHEN the file is readable again, and the query runs in the same tab
@@ -2203,6 +2235,14 @@ impl Served {
 }
 
 fn open_served(database: &str, cx: &mut TestAppContext) -> (Opening, Served) {
+    open_served_as(None, database, cx)
+}
+
+fn open_served_as(
+    role: Option<&str>,
+    database: &str,
+    cx: &mut TestAppContext,
+) -> (Opening, Served) {
     let address = common::server("UNIDB_TEST_POSTGRES");
     let (server, _) = address.rsplit_once('/').unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -2218,7 +2258,17 @@ fn open_served(database: &str, cx: &mut TestAppContext) -> (Opening, Served) {
         served.run(statement);
     }
 
-    let mut opened = Opened::quick(&served.address).unwrap();
+    let address = if let Some(role) = role {
+        served.run(&format!("drop role if exists {role}"));
+        served.run(&format!("create role {role} login password 'test'"));
+        served.run(&format!("grant select on orders to {role}"));
+        let (_, place) = served.address.rsplit_once('@').unwrap();
+        format!("postgres://{role}:test@{place}")
+    } else {
+        served.address.clone()
+    };
+
+    let mut opened = Opened::quick(&address).unwrap();
     opened.scratchpad = data.path().join("scratchpad.sql");
     opened.history = served.history.clone();
     let root = tempfile::tempdir().unwrap();
@@ -2329,6 +2379,30 @@ fn only_the_user_sends_an_ended_page_again(cx: &mut TestAppContext) {
     wait_until("the page was not sent again", || {
         opening.with(cx, |_, _| {});
         served.sleepers() == 1
+    });
+}
+
+// A refused login is not "offline", and the page it kept back is read all the same.
+// GIVEN the rows of a table, and a server that has ended the session and refuses the role
+// WHEN Reload is clicked, the role is let in again, and the tree is refreshed
+// THEN the page is read without another click
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_page_that_never_left_is_read_after_a_refusal(cx: &mut TestAppContext) {
+    let (opening, served) = open_served_as(Some("shut_out"), "refused_page", cx);
+    served.run("alter role shut_out nologin");
+    served.run("insert into orders values (4, 'later')");
+    served.end_sessions();
+    opening.with(cx, |window, cx| window.click("reload", cx));
+    opening.wait_for("refusal", cx, |window| {
+        window.try_find("table-error").is_some()
+    });
+
+    served.run("alter role shut_out login");
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+
+    opening.wait_for("new row", cx, |window| {
+        !window.find_all_by_label("later").is_empty()
     });
 }
 

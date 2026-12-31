@@ -5,6 +5,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
     Editor, EditorState, Enter, IndentInline, InputEvent, OutdentInline,
@@ -15,7 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_fl
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Task, WeakEntity, Window, div, px, transparent_black,
 };
 use rever_ui::{Palette, icon_button};
@@ -54,10 +55,10 @@ const MESSAGE_CHARS: usize = 2_000;
 // A page that comes sooner shows no Stop button, which would only flash
 const STOP_AFTER: Duration = Duration::from_millis(300);
 
-// What the server can have had of a page when the connection was lost
+// Whether the server can have a page that it has not answered
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Lost {
-    // Read as soon as the server is back
+enum Reach {
+    // Read as soon as there is a session
     Unsent,
     // It may be what took the server down, so only the user sends it again
     Sent,
@@ -72,13 +73,14 @@ enum Load {
     },
     Running {
         since: Instant,
+        reach: Rc<Cell<Reach>>,
     },
     Ready,
     Failed {
         message: SharedString,
         fix: Option<(Page, Mistake)>,
         // None when the server answered
-        lost: Option<Lost>,
+        lost: Option<Reach>,
     },
     Stopped,
 }
@@ -351,7 +353,7 @@ impl TableTab {
     }
 
     pub fn status(&self) -> Vec<String> {
-        if let Load::Running { since } = self.load {
+        if let Load::Running { since, .. } = &self.load {
             return vec![format!("{:.1} s", since.elapsed().as_secs_f32())];
         }
 
@@ -390,13 +392,17 @@ impl TableTab {
         self.reader = entry.reader.clone();
         // Rows of the old address must not stand under the new one
         self._load = None;
-        let waits = match self.load {
+        let waits = match &self.load {
             Load::Restored { is_asked } => !is_asked || self.needs_approval,
-            Load::Failed { lost, .. } => is_same_server && lost == Some(Lost::Sent),
-            _ => false,
+            Load::Failed { lost, .. } => is_same_server && *lost == Some(Reach::Sent),
+            Load::Running { reach, .. } => is_same_server && reach.get() == Reach::Sent,
+            Load::Stopped => is_same_server,
+            Load::Idle | Load::Ready => false,
         };
         if !waits {
             self.load = Load::Idle;
+        } else if matches!(self.load, Load::Running { .. }) {
+            self.load = Load::Stopped;
         }
         self.grid.update(cx, |grid, cx| {
             grid.delegate_mut().set_columns(Vec::new());
@@ -425,14 +431,15 @@ impl TableTab {
 
     pub fn fail_first(&mut self, error: &DbError, cx: &mut Context<Self>) {
         if matches!(self.load, Load::Idle) {
-            let lost = error.connection_lost.then_some(Lost::Unsent);
+            let lost = error.connection_lost.then_some(Reach::Unsent);
             self.fail(error.message.clone(), lost, cx);
         }
     }
 
+    // The tree has read the server, so a page that never left can go
     pub fn back_online(&mut self, cx: &mut Context<Self>) {
         if let Load::Failed {
-            lost: Some(Lost::Unsent),
+            lost: Some(Reach::Unsent),
             ..
         } = self.load
         {
@@ -544,7 +551,7 @@ impl TableTab {
     fn refuse(
         &mut self,
         error: DbError,
-        lost: Option<Lost>,
+        lost: Option<Reach>,
         sql: &PageSql,
         page: Page,
         cx: &mut Context<Self>,
@@ -767,7 +774,11 @@ impl TableTab {
         }
 
         let since = Instant::now();
-        self.load = Load::Running { since };
+        let reach = Rc::new(Cell::new(Reach::Unsent));
+        self.load = Load::Running {
+            since,
+            reach: reach.clone(),
+        };
         self._clock = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(CLOCK).await;
@@ -787,9 +798,8 @@ impl TableTab {
         let catalog = Arc::downgrade(&catalog);
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
             let text = sql.text.clone();
-            let mut lost = Lost::Unsent;
             let run = |session: &Session| {
-                lost = Lost::Sent;
+                reach.set(Reach::Sent);
                 session.run_page(text, limits)
             };
             let result = read(reader, runtime, connection, login, run).await;
@@ -800,7 +810,7 @@ impl TableTab {
                 }
                 Err(error) => {
                     this.recheck(Heard::of(&error), window, cx);
-                    let lost = error.connection_lost.then_some(lost);
+                    let lost = error.connection_lost.then_some(reach.get());
                     this.refuse(error, lost, &sql, page, cx);
                 }
             })
@@ -809,7 +819,7 @@ impl TableTab {
         cx.notify();
     }
 
-    fn fail(&mut self, message: String, lost: Option<Lost>, cx: &mut Context<Self>) {
+    fn fail(&mut self, message: String, lost: Option<Reach>, cx: &mut Context<Self>) {
         let message: String = message.chars().take(MESSAGE_CHARS).collect();
         self.load = Load::Failed {
             message: message.into(),
@@ -1392,6 +1402,8 @@ impl Render for TableTab {
             .children(strip.map(|message| {
                 h_flex()
                     .id("table-error")
+                    .role(Role::Status)
+                    .test_support()
                     .gap(px(10.))
                     .min_h(px(36.))
                     .max_h(px(120.))

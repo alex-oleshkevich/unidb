@@ -221,7 +221,7 @@ impl MySql {
             // A server's message can be as long as it likes, so it is not copied whole
             let said = match &error {
                 Error::Server(server) => Cow::Borrowed(server.message.as_str()),
-                other => Cow::Owned(other.to_string()),
+                other => Cow::Owned(said_once(other)),
             };
             messages.push(&["The warnings could not be read: ", &said]);
         }
@@ -371,12 +371,17 @@ fn type_name(column_type: ColumnType, charset: u16) -> &'static str {
     }
 }
 
+// An outer error of the driver repeats the words of the inner one
+fn said_once(error: &Error) -> String {
+    match error {
+        Error::Io(error) => error.to_string(),
+        error => error.to_string(),
+    }
+}
+
 fn db_error(error: Error, sql: &str) -> DbError {
-    let server = match error {
-        Error::Server(server) => server,
-        // The outer error repeats the words of the inner one
-        Error::Io(error) => return DbError::lost(error.to_string()),
-        error => return DbError::lost(error.to_string()),
+    let Error::Server(server) = error else {
+        return DbError::lost(said_once(&error));
     };
 
     // MySQL names the place only by quoting the text that follows it

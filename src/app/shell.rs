@@ -695,7 +695,7 @@ impl Shell {
                     }
                     Err(error) => Schema::Failed(error),
                 };
-                let was_offline = entry.offline.take().is_some();
+                entry.offline = None;
                 if let Schema::Failed(error) = &entry.schema
                     && error.connection_lost
                     && !error.is_login_refused()
@@ -731,9 +731,7 @@ impl Shell {
                         Schema::Failed(error) => tab.fail_first(error, cx),
                         _ => {
                             tab.catalog_loaded(cx);
-                            if was_offline {
-                                tab.back_online(cx);
-                            }
+                            tab.back_online(cx);
                             if place == this.active {
                                 tab.load_first(window, cx);
                             }
