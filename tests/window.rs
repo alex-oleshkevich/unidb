@@ -200,6 +200,13 @@ impl Opening {
         self.with(cx, |window, _| !window.find_all_by_label(label).is_empty())
     }
 
+    // The tab says that a lost statement may have been carried out
+    fn is_in_doubt(&self, cx: &mut TestAppContext) -> bool {
+        self.with(cx, |window, _| {
+            window.try_find("may-have-written").is_some()
+        })
+    }
+
     fn is_online(&self, cx: &mut TestAppContext) -> bool {
         !self.sees("Reconnect", cx) && !self.sees("Connecting…", cx)
     }
@@ -1931,6 +1938,9 @@ fn a_lost_connection_comes_back_by_a_click(cx: &mut TestAppContext) {
     wait_until("no way back", || {
         opening.sees("Reconnect", cx) && opening.sees("Edit connection", cx)
     });
+    // It never left, so nothing hints that it may have run
+    assert!(!opening.is_in_doubt(cx));
+    wait_until("no history", || opening.outcomes() == [Outcome::Failed]);
 
     let database = rusqlite::Connection::open(&file).unwrap();
     database
@@ -2245,7 +2255,8 @@ fn an_ended_page_is_not_sent_again(cx: &mut TestAppContext) {
 // without a word.
 // GIVEN a query tab that has run a statement, and its session ended by the server
 // WHEN the statement is run again
-// THEN it is lost with the connection, and only the next run opens a session
+// THEN it is lost with the connection, and the tab says that it may have been carried out
+// AND only the next run opens a session
 #[gpui_kit::test]
 #[ignore = "needs a server"]
 fn a_query_tab_does_not_reconnect_by_itself(cx: &mut TestAppContext) {
@@ -2264,7 +2275,9 @@ fn a_query_tab_does_not_reconnect_by_itself(cx: &mut TestAppContext) {
     served.end_sessions();
 
     run(&[Outcome::Lost, Outcome::Done], cx);
+    assert!(opening.is_in_doubt(cx));
     run(&[Outcome::Done, Outcome::Lost, Outcome::Done], cx);
+    assert!(!opening.is_in_doubt(cx));
 }
 
 // A wrong address is corrected from the tab that could not use it.

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
@@ -21,8 +22,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, Anchor, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
     FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point,
-    PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Task, WeakEntity, Window, div, px, relative,
+    PromptButton, PromptLevel, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, WeakEntity, Window, div, px, relative,
 };
 use rever_ui::{
     Palette, disabled_option_row, icon_button, key_text, menu_entry, option_row, picker,
@@ -1235,7 +1236,8 @@ impl QueryTab {
             _ => {}
         }
         let pane = &mut self.results[index];
-        pane.control = None;
+        // A connection that did not open got nothing
+        let was_sent = pane.control.take().is_some();
         pane.offer = offer;
         pane.grid
             .update(cx, |grid, _| grid.delegate_mut().is_done = true);
@@ -1243,11 +1245,10 @@ impl QueryTab {
         let outcome = match &end {
             End::Complete { .. } | End::Stopped => Outcome::Done,
             End::Cancelled => Outcome::Stopped,
-            End::Failed(error) if error.connection_lost => Outcome::Lost,
+            End::Failed(error) if was_sent && error.connection_lost => Outcome::Lost,
             End::Failed(_) => Outcome::Failed,
         };
-        pane.may_have_written =
-            outcome == Outcome::Lost && self.sent.is_some() && self.access == Access::Write;
+        pane.may_have_written = outcome == Outcome::Lost && self.access == Access::Write;
         if let End::Failed(error) = &end {
             // The offers under an error are drawn with it, not in the text views
             self.view = View::Rows;
@@ -1762,6 +1763,8 @@ impl QueryTab {
         let doubt = pane.may_have_written.then(|| {
             div()
                 .id("may-have-written")
+                .role(Role::Status)
+                .test_support()
                 .flex_none()
                 .px(px(10.))
                 .py(px(8.))
