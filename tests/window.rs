@@ -2333,21 +2333,20 @@ fn only_the_user_sends_an_ended_page_again(cx: &mut TestAppContext) {
 }
 
 // The rest of a long value is read on its own, and that costs no second try either.
-// GIVEN a table whose first note is longer than the grid keeps, and every session ended by the server
+// GIVEN a table whose first note is JSON longer than the grid keeps, and every session ended
 // WHEN the note is opened
-// THEN the whole note can be copied
+// THEN it is formatted, which only a whole document can be
 #[gpui_kit::test]
 #[ignore = "needs a server"]
 fn a_long_value_outlives_an_idle_session(cx: &mut TestAppContext) {
     let (opening, served) = open_served("ended_value", cx);
-    served.run("insert into orders values (0, repeat('x', 100000))");
+    served.run("insert into orders values (0, '[\"' || repeat('x', 100000) || '\"]')");
     opening.with(cx, |window, cx| window.click("reload", cx));
     opening.wait_for("long note", cx, |window| {
         !window.find_all_by_label("0").is_empty()
     });
     opening.press("right", cx);
     served.end_sessions();
-    cx.simulate_window_resize(opening.window, size(px(1280.), px(800.)));
 
     opening.with(cx, |window, cx| {
         window.dispatch_action(Box::new(ShowValue), cx);
@@ -2355,9 +2354,7 @@ fn a_long_value_outlives_an_idle_session(cx: &mut TestAppContext) {
 
     wait_until("the value is not whole", || {
         cx.executor().advance_clock(Duration::from_secs(1));
-        opening.with(cx, |window, cx| window.click("copy-value", cx));
-        let copied = cx.read_from_clipboard().and_then(|item| item.text());
-        copied.is_some_and(|text| text.len() == 100_000)
+        opening.sees("Original", cx)
     });
 }
 
