@@ -1602,7 +1602,7 @@ impl Shell {
                 .map(|(index, path)| plain(Lucide::FileCode, file_title(path), Pick::Query(index))),
         );
         all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
-        let commands: [(&str, Box<dyn gpui_kit::Action>); 17] = [
+        let commands: [(&str, Box<dyn gpui_kit::Action>); 18] = [
             ("Query: Run", Box::new(RunStatement)),
             ("Query: Run all", Box::new(RunAll)),
             ("Query: Stop", Box::new(StopStatement)),
