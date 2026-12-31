@@ -7,7 +7,7 @@ use gpui_kit::{
     MouseButton, ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _,
     Styled as _, Window, div, px,
 };
-use rever_ui::Palette;
+use rever_ui::{Palette, icon_button};
 
 use super::CloseForm;
 use super::controls::normal;
@@ -162,18 +162,14 @@ impl Render for ColumnOrder {
             .child(
                 dialog_foot(palette)
                     .child(
-                        normal(Button::new("column-up"))
-                            .outline()
-                            .icon(Lucide::ArrowUp)
+                        icon_button("column-up", Lucide::ArrowUp, false, cx)
                             .tooltip("Move up (Alt+Up)")
                             .accessibility_label("Move up")
                             .disabled(!can_go_up)
                             .on_click(cx.listener(|this, _, _, cx| this.shift(false, cx))),
                     )
                     .child(
-                        normal(Button::new("column-down"))
-                            .outline()
-                            .icon(Lucide::ArrowDown)
+                        icon_button("column-down", Lucide::ArrowDown, false, cx)
                             .tooltip("Move down (Alt+Down)")
                             .accessibility_label("Move down")
                             .disabled(!can_go_down)
