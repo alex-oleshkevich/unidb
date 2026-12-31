@@ -1506,6 +1506,7 @@ fn a_lost_connection_comes_back_by_a_click(cx: &mut TestAppContext) {
 // GIVEN the table "items" in a tab, and its file unreadable
 // WHEN "id = 1" is sent, "id = 2" is typed but not sent, and the connection comes back
 // THEN the tab reads the rows of "id = 1"
+// AND a restart before that would have brought "id = 1" too
 #[gpui_kit::test]
 fn a_lost_page_is_read_when_the_server_is_back(cx: &mut TestAppContext) {
     let opening = open_table(cx);
@@ -1515,6 +1516,7 @@ fn a_lost_page_is_read_when_the_server_is_back(cx: &mut TestAppContext) {
     opening.filter("id = 1", cx);
     wait_until("no way back", || opening.sees("Reconnect", cx));
     opening.type_filter("id = 2", cx);
+    assert_eq!(opening.saved_filter(cx), "id = 1");
 
     fs::write(&file, content).unwrap();
     opening.with(cx, |window, cx| window.click("reconnect", cx));
@@ -1545,6 +1547,26 @@ fn a_reload_sends_the_lost_page(cx: &mut TestAppContext) {
     });
 
     wait_until("still offline", || opening.is_online(cx));
+    assert_eq!(opening.saved_filter(cx), "id = 1");
+}
+
+// Only Enter sends the text of the fields, also after an error that has nothing to do with it.
+// GIVEN the table "items" in a tab, and "id = 1" that failed because the table is gone
+// WHEN "id = 2" is typed but not sent, and Reload is clicked
+// THEN the tab asks for "id = 1" again
+#[gpui_kit::test]
+fn a_reload_after_an_error_keeps_the_condition(cx: &mut TestAppContext) {
+    let opening = open_table(cx);
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute_batch("drop table items")
+        .unwrap();
+    opening.filter("id = 1", cx);
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.type_filter("id = 2", cx);
+
+    opening.with(cx, |window, cx| window.click("reload", cx));
+
     assert_eq!(opening.saved_filter(cx), "id = 1");
 }
 
