@@ -176,6 +176,20 @@ async fn answers_like_a_local_file() {
         "alter table more add column extra text",
         "select * from more",
         "drop table more",
+        "create temp table more (sum decimal(4, 1), \"price [usd]\" money, \"a \"\"b\"\"\" int)",
+        "select * from more",
+        "select mroe from more",
+        "drop table more",
+        "begin",
+        "create table more (n integer)",
+        "select n from more",
+        "rollback",
+        "create table more (n date)",
+        "select n from more",
+        "create view \"odd name\" as select n as m from more",
+        "select m, rowid from \"odd name\", orders",
+        "drop view \"odd name\"",
+        "drop table more",
         "begin",
         "delete from orders",
         "rollback",
@@ -235,6 +249,7 @@ async fn read_only_refuses_every_way_to_write() {
         "pragma journal_mode = wal",
         "pragma user_version = 7",
         "pragma writable_schema(1)",
+        "pragma hard_heap_limit = 200000",
         "select 1; delete from orders",
         &format!("select writefile('{other}', 'x')"),
         "select load_extension('/tmp/x')",
@@ -247,6 +262,12 @@ async fn read_only_refuses_every_way_to_write() {
         }
     }
     assert_eq!(lab.there(host, &state, b""), before);
+    // It would hold for the whole program, and preparing it is enough
+    let here = Connection::open_in_memory().unwrap();
+    let limit: i64 = here
+        .query_row("pragma hard_heap_limit", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(limit, 0);
     drop(session);
 
     let session = open(&tunnel, &path, Access::Write).await.unwrap();
@@ -361,7 +382,7 @@ async fn a_hostile_server_gets_an_error() {
             .collect();
         format!("printf 'J{len}%s' {}", quoted(json))
     };
-    let columns = message(r#"{"columns": {"names": ["a"], "writes": false, "schema": null}}"#);
+    let columns = message(r#"{"columns": {"names": ["a"], "writes": false, "tables": []}}"#);
     let opened = format!("echo unidb-ready; {}", message(r#""opened""#));
 
     for script in [
@@ -399,7 +420,7 @@ async fn a_hostile_server_gets_an_error() {
         ),
         format!("{columns}; printf 'Rx'; yes"),
         format!("{columns}; {columns}; yes"),
-        message(r#"{"columns": {"names": [], "writes": false, "schema": null}}"#),
+        message(r#"{"columns": {"names": [], "writes": false, "tables": []}}"#),
         format!("{columns}; exit"),
         message(r#""pong""#),
     ] {
@@ -410,12 +431,12 @@ async fn a_hostile_server_gets_an_error() {
         assert!(seen.error().connection_lost, "{answer}: {seen:?}");
     }
 
-    // A schema of the server builds nothing here but tables
+    // What the server says about a table is no SQL here
     let target = lab.dir.path().join("made");
     let evil = format!(
-        r#"{{"columns": {{"names": ["a"], "writes": false, "schema": [
-            "create table t (a cake)", "attach '{0}' as x", "create table x as select 1",
-            "vacuum into '{0}'", "create table é", "create view v as select load_extension('x')"
+        r#"{{"columns": {{"names": ["a"], "writes": false, "tables": [
+            [false, "t", [["a", "cake"], ["b); attach '{0}' as x", "int); vacuum into '{0}'"]]],
+            [true, "x\"; attach '{0}' as y", []]
         ]}}}}"#,
         target.display()
     );
@@ -428,6 +449,14 @@ async fn a_hostile_server_gets_an_error() {
     let seen = all(&session, "select a from t").await;
     assert_eq!(seen.columns[0].type_name, "cake", "{seen:?}");
     assert!(!target.exists());
+
+    // Codes that belong to other databases
+    for code in ["1045", "28P01", "42601", "x"] {
+        let failed = format!(r#"{{"failed": {{"message": "no", "code": "{code}"}}}}"#);
+        is(&format!("echo unidb-ready; {}", message(&failed)));
+        let error = refused(open(&tunnel, "/x", Access::ReadOnly).await);
+        assert_eq!(error.code, None);
+    }
 
     let mut files: Vec<_> = ["../up", "a/b", "..", "", "red\u{1b}", "good.db"]
         .map(|name| serde_json::json!([true, name]))
@@ -461,14 +490,14 @@ async fn without_python_there_is_a_copy() {
     let tunnel = reach(&lab, &lab.plain).await;
 
     let error = refused(open(&tunnel, &path, Access::ReadOnly).await);
-    assert!(error.is_without_python(), "{error:?}");
+    assert!(error.is_copy_only(), "{error:?}");
     assert_eq!(error.message, format!("No python3 on {}", lab.plain));
     assert!(
         remote_folder(&tunnel, "/")
             .await
             .err()
             .unwrap()
-            .is_without_python()
+            .is_copy_only()
     );
 
     let out = tempfile::tempdir().unwrap();
@@ -477,6 +506,14 @@ async fn without_python_there_is_a_copy() {
     assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
     assert_eq!(local(&to, "select a from t"), "in the wal");
     assert_eq!(local(&to, "pragma journal_mode"), "delete");
+
+    // What a table checks is the SQL of the server, and is not run
+    let evil = "create table t (a, check (a = 1)); \
+                pragma ignore_check_constraints = on; insert into t values (2)";
+    let path = format!("{}/evil.db", folder(&lab, &lab.plain));
+    put(&lab, &lab.plain, &path, &fs::read(made(evil).1).unwrap());
+    copy(&tunnel, &path, &to).await.unwrap();
+    assert_eq!(local(&to, "select a || '' from t"), "2");
 
     let missing = out.path().join("missing.db");
     let error = copy(&tunnel, "/nowhere.db", &missing).await.unwrap_err();
@@ -679,6 +716,73 @@ async fn hold(what: &str) -> ! {
     let _run = session.run(write_forever(), 10);
     println!("READY");
     std::future::pending().await
+}
+
+// What was begun is undone when the link breaks, and nobody has to come and repair the file.
+// GIVEN a transaction that has written much, and a query that sends rows without end
+// WHEN ssh is killed
+// THEN the next one can read the file at once, and finds it as it was
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_break_undoes_a_transaction() {
+    let lab = Lab::new();
+    let host = &lab.bastion;
+    let path = format!("{}/shop.db", folder(&lab, host));
+    put(&lab, host, &path, &fs::read(made(FILL).1).unwrap());
+    let tunnel = reach(&lab, host).await;
+    let session = open(&tunnel, &path, Access::Write).await.unwrap();
+    // So that the pages reach the file before the end
+    for sql in ["pragma cache_size = 10", "begin", "update t set a = 1"] {
+        assert!(all(&session, sql).await.is_complete(), "{sql}");
+    }
+    let list = COUNT_FOREVER.replace("count(*)", "i");
+    let mut run = session.run(&list, 500);
+    assert_eq!(to_limit(&mut run).await, 500);
+
+    lab.kill(host);
+    wait_until("held", || holders(&lab, host, &path) == 0).await;
+
+    let session = open(&reach(&lab, host).await, &path, Access::ReadOnly).await;
+    let seen = all(&session.unwrap(), "select max(a) from t").await;
+    assert_eq!(seen.texts(), [["0"]], "{seen:?}");
+}
+
+// Looking at a file never takes it from the program that writes it.
+// GIVEN a WAL database that belongs to "fish", in a folder where "deploy" may write
+// WHEN "deploy" opens it read-only, and downloads a copy
+// THEN opening says why it is refused, the copy is whole, and no file is left beside the database
+// AND its owner opens it as always
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn does_not_lock_out_the_owner() {
+    let lab = Lab::new();
+    let host = &lab.bastion;
+    let owner = format!("fish@{host}");
+    let dir = folder(&lab, host);
+    let path = format!("{dir}/shop.db");
+    let script = format!("pragma journal_mode = wal; {SHOP}");
+    put(&lab, &owner, &path, &fs::read(made(&script).1).unwrap());
+    lab.there(&owner, &format!("chmod 644 {path}"), b"");
+    let tunnel = reach(&lab, host).await;
+
+    let error = refused(open(&tunnel, &path, Access::ReadOnly).await);
+    assert!(error.is_copy_only(), "{error:?}");
+    assert!(error.message.contains("owner"), "{error}");
+    let out = tempfile::tempdir().unwrap();
+    let to = out.path().join("copy.db");
+    copy(&tunnel, &path, &to).await.unwrap();
+    assert_eq!(local(&to, "select count(*) || '' from orders"), "2");
+    assert_eq!(lab.there(host, &format!("ls {dir}"), b"").trim(), "shop.db");
+
+    let tunnel = reach(&lab, &owner).await;
+    let session = open(&tunnel, &path, Access::Write).await.unwrap();
+    let seen = all(&session, "delete from orders").await;
+    assert_eq!(seen.end, Some(End::Complete { affected: Some(2) }));
+    // While its files are there, reading makes no new ones
+    let tunnel = reach(&lab, host).await;
+    let reader = open(&tunnel, &path, Access::ReadOnly).await.unwrap();
+    let seen = all(&reader, "select count(*) from orders").await;
+    assert_eq!(seen.texts(), [["0"]], "{seen:?}");
 }
 
 // A server that allows one session says so, and the first tab goes on.

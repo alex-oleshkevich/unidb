@@ -10,7 +10,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px, transparent_black,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, div, px, relative,
+    transparent_black,
 };
 use rever_ui::Palette;
 
@@ -382,7 +383,12 @@ pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, has_focus: bool, cx: 
                 .child(div().flex_1())
                 .children(row.detail.clone().map(|detail| {
                     div()
+                        .id(("detail", index))
+                        .role(Role::Label)
+                        .aria_label(detail.clone())
                         .flex_none()
+                        .max_w(relative(0.5))
+                        .truncate()
                         .text_size(SMALL_TEXT)
                         .text_color(palette.faint)
                         .child(detail)

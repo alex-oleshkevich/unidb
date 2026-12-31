@@ -8,6 +8,7 @@ sys.stdout.buffer.write(b"unidb-ready\n")
 
 try:
     import json
+    import re
     import select
     import sqlite3
     import tempfile
@@ -27,13 +28,13 @@ SQLITE = (3, 26)
 SILENCE = 120
 FLUSH_AFTER = 0.05
 MAX_VALUE = 8 * 1024 * 1024
-MAX_SCHEMA = 4 * 1024 * 1024
-MAX_TABLES = 10000
+MAX_TABLES = 100
+MAX_COLUMNS = 10000
 MAX_SCANNED = 20000
 MAX_FILES = 1000
 CHUNK = 256 * 1024
 
-ATTACH, PRAGMA, LAST_ACTION = 24, 19, 33
+ATTACH, PRAGMA, READ, LAST_ACTION = 24, 19, 20, 33
 WRITES = set(range(1, 19)) | {23, 26, 27, 28, 29, 30}
 READING_PRAGMAS = {
     "table_info",
@@ -74,20 +75,42 @@ def tell(message):
     out.flush()
 
 
-def tell_failure(error, schema=None):
+class Refused(Exception):
+    pass
+
+
+def tell_failure(error, tables=None):
     message = str(error) or type(error).__name__
-    code = getattr(error, "sqlite_errorcode", None)
+    code = "owner" if isinstance(error, Refused) else getattr(error, "sqlite_errorcode", None)
     if code is None and isinstance(error, sqlite3.DatabaseError):
         code = next((code for start, code in CODES if message.startswith(start)), 1)
     code = None if code is None else str(code)
-    tell({"failed": {"message": message[:4000], "code": code, "schema": schema}})
+    tell({"failed": {"message": message[:4000], "code": code, "tables": tables or []}})
 
 
 def home(path):
     return os.path.expanduser(path) if path.startswith("~/") else path
 
 
+# Reading a WAL database makes the files beside it when they are not there. Those of another user
+# would lock out its owner
+def refuse_strange_owner(path):
+    path = os.path.realpath(home(path).encode("utf-8", "surrogateescape"))
+    try:
+        with open(path, "rb") as file:
+            is_wal = file.read(20)[18:] == b"\2\2"
+            owner = os.fstat(file.fileno()).st_uid
+    except OSError:
+        return
+    is_beside = all(os.path.exists(path + end) for end in (b"-wal", b"-shm"))
+    # SQLite gives those of root to the owner itself
+    if is_wal and not is_beside and os.geteuid() not in (0, owner):
+        raise Refused("Reading this file here would lock out the program of its owner")
+
+
 def connect(path, mode):
+    if mode == "ro":
+        refuse_strange_owner(path)
     address = "file://" + quote(home(path).encode("utf-8", "surrogateescape")) + "?mode=" + mode
     db = sqlite3.connect(address, uri=True, isolation_level=None, check_same_thread=False)
     db.execute("select count(*) from sqlite_master").fetchone()
@@ -103,7 +126,7 @@ class Server:
         self.is_leaving = False
         self.writes = False
         self.reads_only = True
-        self.schema_version = None
+        self.has_read = False
         # One object for good: Python before 3.11 frees a second one that is equal, and crashes
         self.authorizer = self.authorize
 
@@ -141,27 +164,40 @@ class Server:
                 except sqlite3.Error:
                     pass
             sleep(0.1)
+        # The answer is stuck on its way, and so is the thread that would close
+        self.close()
         os._exit(1)
+
+    # Without it an open transaction leaves its journal, and nobody can read before a writer comes
+    def close(self):
+        try:
+            self.db.close()
+        except (AttributeError, sqlite3.Error):
+            pass
 
     def serve(self, path, may_write):
         self.reads_only = not may_write
         self.db = connect(path, "rw" if may_write else "ro")
         self.db.text_factory = Text
         self.db.set_authorizer(self.authorizer)
-        tell("opened")
-        while not self.is_leaving:
-            job = self.jobs.get()
-            if job is None:
-                break
-            if "ping" in job:
-                tell("pong")
-            else:
-                self.run(job)
-        self.db.close()
+        try:
+            tell("opened")
+            while not self.is_leaving:
+                job = self.jobs.get()
+                if job is None:
+                    break
+                if "ping" in job:
+                    tell("pong")
+                else:
+                    self.run(job)
+        finally:
+            self.close()
 
     def authorize(self, action, first, second, *_):
         if action in WRITES:
             self.writes = True
+        if action == READ:
+            self.has_read = True
         if not self.reads_only:
             return sqlite3.SQLITE_OK
         is_setting = action == PRAGMA and second is not None
@@ -173,40 +209,56 @@ class Server:
             return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
 
-    # Tables and views, when they are others than last time. Python tells neither the declared
-    # types nor the place of an error, and the program finds both with them
-    def new_schema(self):
-        version = self.db.execute("pragma schema_version").fetchone()[0]
-        if version == self.schema_version:
-            return None
-        found = self.db.execute(
-            "select sql from sqlite_master where type in ('table', 'view') and sql is not null"
-        )
-        tables, size = [], 0
-        for (sql,) in islice(found, MAX_TABLES):
-            size += len(sql)
-            if size > MAX_SCHEMA:
-                tables = []
-                break
-            tables.append(sql.decode("utf-8", "replace"))
-        found.close()
-        self.schema_version = version
+    # The columns of the tables and views that the statement may name. Python tells neither the
+    # declared types nor the place of an error, and the program finds both with them
+    def tables_in(self, sql):
+        words = set(re.findall(r"\w+", sql.lower()))
+        tables, count = [], 0
+        for place in ("temp", "main"):
+            master = "sqlite_temp_master" if place == "temp" else "sqlite_master"
+            names = self.db.execute(
+                "select name from %s where type in ('table', 'view')" % master
+            ).fetchall()
+            for name in (name.decode("utf-8", "replace") for (name,) in names):
+                if not words.issuperset(re.findall(r"\w+", name.lower())):
+                    continue
+                try:
+                    found = self.db.execute(
+                        "select name, type from pragma_table_xinfo(?, ?) where hidden <> 1",
+                        (name, place),
+                    ).fetchall()
+                except sqlite3.Error:
+                    continue
+                count += len(found)
+                if len(tables) == MAX_TABLES or count > MAX_COLUMNS:
+                    return tables
+                columns = [[(part or b"").decode("utf-8", "replace") for part in row] for row in found]
+                tables.append([place == "temp", name, columns])
         return tables
+
+    # What only helps to show a result must not spoil it
+    def try_tables_in(self, sql):
+        try:
+            return self.tables_in(sql)
+        except sqlite3.Error:
+            return []
 
     def run(self, job):
         # Set again, or a statement that Python has kept would not be asked about
         self.db.set_authorizer(self.authorizer)
-        self.writes = False
+        self.writes = self.has_read = False
         with self.lock:
             self.run_id = job["run"]
         cursor = self.db.cursor()
-        affected = failure = schema = None
+        affected = failure = None
         try:
             cursor.execute(job["sql"])
             writes = self.writes
             if cursor.description:
                 names = [column[0] for column in cursor.description]
-                columns = {"names": names, "writes": writes, "schema": self.new_schema()}
+                # One that reads nothing may wait here for the lock of another program
+                tables = self.try_tables_in(job["sql"]) if self.has_read else []
+                columns = {"names": names, "writes": writes, "tables": tables}
                 tell({"columns": columns})
                 self.send_rows(cursor, job["cell"], job["room"])
             elif writes:
@@ -216,15 +268,13 @@ class Server:
         except Exception as error:
             failure = error
         cursor.close()
-        if failure:
-            try:
-                schema = self.new_schema()
-            except sqlite3.Error:
-                pass
+        tables = []
+        if type(failure) is sqlite3.OperationalError and "locked" not in str(failure):
+            tables = self.try_tables_in(job["sql"])
         with self.lock:
             self.run_id = None
         if failure:
-            tell_failure(failure, schema)
+            tell_failure(failure, tables)
         else:
             tell({"end": {"affected": affected}})
 

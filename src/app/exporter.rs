@@ -593,7 +593,6 @@ fn work(
     }
 }
 
-// The server chooses the name of a table
 // Where a new file is offered to go
 pub fn save_folder(cx: &App) -> Task<Option<PathBuf>> {
     let chosen = cx.global::<Preferences>().settings();
@@ -609,6 +608,7 @@ pub fn save_folder(cx: &App) -> Task<Option<PathBuf>> {
     })
 }
 
+// The server chooses the name of a table
 fn file_stem(name: &str) -> String {
     let name: String = line(name)
         .chars()

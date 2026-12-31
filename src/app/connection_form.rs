@@ -176,8 +176,10 @@ pub struct ConnectionForm {
     check: Check,
     // The last test has found no python3 on the server
     is_copy_only: bool,
+    // The SSH host, user and jump host that the secret in the form is for, and no others get it
+    secret_place: [SharedString; 3],
     // The way to the server of a file, kept while the form is open: nobody signs in twice
-    file_link: Option<(Ssh, Option<String>, Link)>,
+    file_link: Option<(Ssh, Option<Password>, Link)>,
     files: Option<Entity<RemoteFiles>>,
     _listing: Option<Task<()>>,
     scroll: ScrollHandle,
@@ -230,6 +232,21 @@ impl ConnectionForm {
             })
             .detach();
         }
+        for input in [&inputs.ssh_host, &inputs.ssh_user, &inputs.ssh_jump] {
+            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) && this.secret_place != this.ssh_place(cx) {
+                    this.secret_place = this.ssh_place(cx);
+                    set(&this.inputs.ssh_secret, "", window, cx);
+                }
+            })
+            .detach();
+        }
+        cx.subscribe(&inputs.ssh_secret, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.secret_place = this.ssh_place(cx);
+            }
+        })
+        .detach();
         for input in inputs.of_target() {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -310,6 +327,7 @@ impl ConnectionForm {
             inputs,
             check: Check::None,
             is_copy_only: false,
+            secret_place: Default::default(),
             file_link: None,
             files: None,
             _listing: None,
@@ -353,6 +371,7 @@ impl ConnectionForm {
         if self.sign_in != SignInKind::Agent {
             let secret = secret.map_or("", |secret| secret.expose_secret());
             set(&self.inputs.ssh_secret, secret, window, cx);
+            self.secret_place = self.ssh_place(cx);
         }
     }
 
@@ -485,6 +504,10 @@ impl ConnectionForm {
 
     // A test of the old values must not answer for the new ones
     fn reset_check(&mut self) {
+        // A copy goes on with what it has started with
+        if matches!(self.check, Check::Copying(_)) {
+            return;
+        }
         self.check = Check::None;
         self.is_copy_only = false;
         self._task = None;
@@ -596,12 +619,12 @@ impl ConnectionForm {
 
     fn file_link(&mut self, ssh: &Ssh, cx: &App) -> Link {
         let secret = self.ssh_secret(cx);
-        let typed = secret
-            .as_ref()
-            .map(|secret| secret.expose_secret().to_string());
-        if let Some((before, before_typed, link)) = &self.file_link
+        fn text(secret: &Option<Password>) -> Option<&str> {
+            secret.as_ref().map(|secret| secret.expose_secret())
+        }
+        if let Some((before, before_secret, link)) = &self.file_link
             && before == ssh
-            && *before_typed == typed
+            && text(before_secret) == text(&secret)
         {
             link.retry();
             return link.clone();
@@ -613,8 +636,8 @@ impl ConnectionForm {
         } else {
             about.to_string()
         };
-        let link = Link::new(ssh.clone(), about, secret, Some(self.asks.clone()));
-        self.file_link = Some((ssh.clone(), typed, link.clone()));
+        let link = Link::new(ssh.clone(), about, secret.clone(), Some(self.asks.clone()));
+        self.file_link = Some((ssh.clone(), secret, link.clone()));
 
         link
     }
@@ -623,6 +646,12 @@ impl ConnectionForm {
         let password = self.inputs.password.read(cx).value();
         (!password.is_empty() && self.engine != Engine::Sqlite)
             .then(|| Password::from(password.to_string()))
+    }
+
+    fn ssh_place(&self, cx: &App) -> [SharedString; 3] {
+        let inputs = &self.inputs;
+
+        [&inputs.ssh_host, &inputs.ssh_user, &inputs.ssh_jump].map(|input| input.read(cx).value())
     }
 
     fn ssh_secret(&self, cx: &App) -> Option<Password> {
@@ -708,7 +737,7 @@ impl ConnectionForm {
                     }
                     Err(error) if steps.is_empty() => return this.fail(error.message, cx),
                     Err(error) => {
-                        this.is_copy_only = error.is_without_python();
+                        this.is_copy_only = error.is_copy_only();
                         steps.push(StepLine::failed(&error.message));
                         Check::Steps(steps)
                     }
@@ -800,6 +829,8 @@ impl ConnectionForm {
         let runtime = cx.global::<Runtime>().clone();
         let folder = save_folder(cx);
         let name = format!("{} copy", connection.name);
+        self.check = Check::Copying(CopyProgress::default());
+        cx.notify();
         self._task = Some(cx.spawn(async move |this, cx| {
             let folder = folder.await.unwrap_or_default();
             let file = copy_name(&path);
@@ -811,7 +842,14 @@ impl ConnectionForm {
                         .ok();
                     return;
                 }
-                Ok(Ok(None)) | Err(_) => return,
+                Ok(Ok(None)) | Err(_) => {
+                    this.update(cx, |this, cx| {
+                        this.check = Check::None;
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
             };
 
             let progress = tokio::sync::watch::Sender::new(CopyProgress::default());
@@ -1285,7 +1323,8 @@ impl Render for ConnectionForm {
             Check::Failed(message) => (message.clone(), palette.error),
             Check::Copying(progress) => (copied(*progress), palette.muted),
         };
-        let is_running = matches!(self.check, Check::Running | Check::Copying(_));
+        let is_copying = matches!(self.check, Check::Copying(_));
+        let is_running = is_copying || matches!(self.check, Check::Running);
         let fields = if self.page == Page::Ssh {
             self.ssh_fields(cx)
         } else {
@@ -1370,7 +1409,7 @@ impl Render for ConnectionForm {
                         normal(Button::new("save"))
                             .primary()
                             .label("Save and connect")
-                            .disabled(self.is_copy_only)
+                            .disabled(self.is_copy_only || is_copying)
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),
             );

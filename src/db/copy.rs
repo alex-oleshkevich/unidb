@@ -1,6 +1,8 @@
 use std::io;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crc::{CRC_32_CKSUM, Crc, Digest};
@@ -23,6 +25,7 @@ const SUM: &str = r#"exec /bin/sh -c 'p=$(cat; echo x); p=${p%x}; case $p in "~/
 const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 const TRIES: usize = 3;
 const TRY_AGAIN: Duration = Duration::from_secs(1);
+const STEPS: i32 = 10_000;
 const CHUNK: usize = 64 * 1024;
 const MAX_GREETING_LINES: usize = 1_000;
 const MAX_LINE_BYTES: u64 = 4_096;
@@ -61,7 +64,7 @@ pub async fn copy_remote(
         .map_err(not_written)?;
     let file = dir.path().join("copy");
     let is_checked = match backup(tunnel, path, &file, progress).await {
-        Err(error) if error.is_without_python() => {
+        Err(error) if error.is_copy_only() => {
             read_twice(tunnel, path, &file, progress).await?;
             false
         }
@@ -69,18 +72,32 @@ pub async fn copy_remote(
     };
 
     let to = to.to_path_buf();
+    let caller = Caller::default();
+    let is_gone = Arc::clone(&caller.0);
     spawn_blocking(move || {
-        finish(&file, is_checked)?;
+        finish(&file, is_checked, &is_gone)?;
         std::fs::File::open(&file)
             .and_then(|file| file.sync_all())
-            .and_then(|()| std::fs::rename(&file, &to))
             .map_err(not_written)?;
+        if !is_gone.load(Ordering::SeqCst) {
+            std::fs::rename(&file, &to).map_err(not_written)?;
+        }
         drop(dir);
 
         Ok(())
     })
     .await
     .unwrap_or_else(|_| Err(DbError::new("the copy stopped")))
+}
+
+// Work on a thread of its own goes on when its future is dropped, so it has to be told
+#[derive(Default)]
+struct Caller(Arc<AtomicBool>);
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 fn beside(path: &Path, end: &str) -> PathBuf {
@@ -122,7 +139,7 @@ async fn backup(
     copy.flush().await.map_err(not_written)
 }
 
-// Without python3 nobody there can lock the file. But when a second reading finds what the first
+// Nobody there can lock the file without python3, or without files that lock out its owner. But when a second reading finds what the first
 // one did, both files stood still in between, and SQLite reads what stood still like after a crash
 async fn read_twice(
     tunnel: &Tunnel,
@@ -148,8 +165,8 @@ async fn read_twice(
     }
 
     Err(DbError::new(format!(
-        "No whole copy: something writes to the file all the time, and without python3 on {} \
-         nothing can hold it still. Try again when it is quiet.",
+        "No whole copy: something writes to the file on {} all the time, and nothing can hold it \
+         still. Try again when it is quiet.",
         tunnel.host()
     )))
 }
@@ -295,11 +312,15 @@ async fn sums(tunnel: &Tunnel, path: &Path) -> Result<[Option<Sum>; 2], DbError>
 }
 
 // One file, with what was beside it, that needs no more than the right to read
-fn finish(file: &Path, is_checked: bool) -> Result<(), DbError> {
+fn finish(file: &Path, is_checked: bool, is_gone: &Arc<AtomicBool>) -> Result<(), DbError> {
     let failed = |error: rusqlite::Error| DbError::new(format!("the copy is not whole: {error}"));
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = rusqlite::Connection::open_with_flags(file, flags).map_err(failed)?;
-    conn.execute_batch("pragma trusted_schema = off")
+    let is_gone = Arc::clone(is_gone);
+    conn.progress_handler(STEPS, Some(move || is_gone.load(Ordering::SeqCst)))
+        .map_err(failed)?;
+    // The conditions of the file are not run: it is of the server
+    conn.execute_batch("pragma trusted_schema = off; pragma ignore_check_constraints = on")
         .map_err(failed)?;
     if !is_checked {
         let found: String = conn

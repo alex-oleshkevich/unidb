@@ -2,7 +2,6 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, Error};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,6 +14,7 @@ use tokio::task::block_in_place;
 use tokio::time::timeout;
 
 use super::run::{Cell, Column, Row, Sink};
+use super::sqlite::authorize;
 use super::{Access, DbError, MAX_RESULT_LONG_BYTES, MAX_VALUE_BYTES, only_reads};
 use crate::ssh::{Tunnel, plain};
 
@@ -37,8 +37,10 @@ const MAX_COLUMNS: usize = 32_767;
 const MAX_FILES: usize = 1_000;
 const MAX_FOLDER_BYTES: usize = 4_096;
 const MAX_FILE_NAME_CHARS: usize = 255;
-// An honest schema needs far fewer steps to be read
-const MAX_SCHEMA_STEPS: i32 = 100_000;
+// Far more than SQLite makes of an expression without a name
+const MAX_NAME_CHARS: usize = 1_000;
+const MAX_TABLES: usize = 100;
+const MAX_TABLE_COLUMNS: usize = 10_000;
 // The program there ends after two minutes without a word, and with it every lock on the file
 const BEAT: Duration = Duration::from_secs(30);
 const END_WAIT: Duration = Duration::from_secs(2);
@@ -52,7 +54,7 @@ enum Reply {
     Columns {
         names: Vec<String>,
         writes: bool,
-        schema: Option<Vec<String>>,
+        tables: Vec<Table>,
     },
     End {
         affected: Option<u64>,
@@ -61,7 +63,7 @@ enum Reply {
         message: String,
         code: Option<String>,
         #[serde(default)]
-        schema: Option<Vec<String>>,
+        tables: Vec<Table>,
     },
     Size(u64),
     Files {
@@ -71,6 +73,10 @@ enum Reply {
         is_cut: bool,
     },
 }
+
+// Whether it is a temporary one, its name, and its columns with their declared types
+#[derive(Deserialize)]
+struct Table(bool, String, Vec<(String, String)>);
 
 pub struct RemoteFile {
     pub name: String,
@@ -132,7 +138,7 @@ impl Helper {
         if let Ok(Ok(status)) = status
             && status.code() == Some(127)
         {
-            return lacks_python(format!("No python3 on {}", self.host));
+            return copy_only(NO_PYTHON, format!("No python3 on {}", self.host));
         }
 
         ended_with(&said_text(&self.said), &self.host)
@@ -188,16 +194,17 @@ impl Helper {
     }
 
     fn failed(&self, message: String, code: Option<String>) -> DbError {
-        if code.as_deref() == Some(NO_PYTHON) {
-            return lacks_python(format!("{}: {}", self.host, plain(&message)));
-        }
-
-        DbError {
-            // As for a local file: this one is no database
-            connection_lost: code.as_deref() == Some("26"),
-            message: plain(&message),
-            code,
-            ..DbError::default()
+        let message = plain(&message);
+        match code.as_deref() {
+            Some(NO_PYTHON) => copy_only(NO_PYTHON, format!("{}: {message}", self.host)),
+            Some(OTHER_OWNER) => copy_only(OTHER_OWNER, message),
+            _ => DbError {
+                // As for a local file: this one is no database
+                connection_lost: code.as_deref() == Some("26"),
+                message,
+                code: code.filter(|code| is_sqlite_code(code)),
+                ..DbError::default()
+            },
         }
     }
 
@@ -241,22 +248,29 @@ impl Helper {
     }
 }
 
-// A code of its own, so that a server without it is not taken for one that is offline
+// Codes of their own, so that such a server is not taken for one that is offline
 const NO_PYTHON: &str = "python3";
+const OTHER_OWNER: &str = "owner";
 
-fn lacks_python(message: String) -> DbError {
+fn copy_only(code: &str, message: String) -> DbError {
     DbError {
-        code: Some(NO_PYTHON.to_string()),
+        code: Some(code.to_string()),
         hint: Some("Edit the connection to download a copy.".to_string()),
         ..DbError::lost(message)
     }
 }
 
 impl DbError {
-    // Only a copy of the file can be had from there
-    pub fn is_without_python(&self) -> bool {
-        self.code.as_deref() == Some(NO_PYTHON)
+    // The file can not be opened there, but a copy of it can be had
+    pub fn is_copy_only(&self) -> bool {
+        matches!(self.code.as_deref(), Some(NO_PYTHON | OTHER_OWNER))
     }
+}
+
+// The screens know the codes of other databases, and those are not for a server to pick
+fn is_sqlite_code(code: &str) -> bool {
+    code.parse::<u16>()
+        .is_ok_and(|code| (1..=26).contains(&(code % 256)) && code != 1045)
 }
 
 fn ended_with(said: &str, host: &str) -> DbError {
@@ -357,47 +371,67 @@ fn said_text(said: &Mutex<Vec<u8>>) -> String {
     plain(String::from_utf8_lossy(&said).trim())
 }
 
-// The tables of the file without their rows. The declared types and the place of an error come
-// from it, for Python tells neither. The text is of the server: it can only make tables and views
+// Empty tables with the columns of those that a statement names. The declared types and the place
+// of an error come from preparing it here, for Python tells neither. Nothing here is ever run, and
+// no SQL of the server gets in
 struct Mirror(Option<Connection>);
 
 impl Mirror {
-    fn new(schema: &[String]) -> Self {
-        Self(Self::build(schema).ok())
+    fn new(tables: &[Table]) -> Self {
+        Self(Self::build(tables).ok())
     }
 
-    fn build(schema: &[String]) -> Result<Connection, Error> {
-        let mut conn = Connection::open_in_memory()?;
-        conn.progress_handler(MAX_SCHEMA_STEPS, Some(|| true))?;
-        conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            // A stored table never comes from a query
-            AuthAction::Select
-            | AuthAction::Attach { .. }
-            | AuthAction::CreateVtable { .. }
-            | AuthAction::Function { .. }
-            | AuthAction::Unknown { .. } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }))?;
-        for sql in schema {
-            let start = sql.get(..13).unwrap_or_default().to_ascii_lowercase();
-            if start == "create table " || start.starts_with("create view ") {
-                // A table of a module that is not here has no types
-                let _ = conn.execute(sql, []);
+    fn build(tables: &[Table]) -> Result<Connection, Error> {
+        let conn = Connection::open_in_memory()?;
+        let mut count = 0;
+        for Table(is_temporary, name, columns) in tables.iter().take(MAX_TABLES) {
+            count += columns.len();
+            if count > MAX_TABLE_COLUMNS {
+                break;
             }
+            let columns: Vec<_> = columns
+                .iter()
+                .map(|(name, type_name)| format!("{} {}", quoted(name), declared(type_name)))
+                .collect();
+            let temporary = if *is_temporary { "temp" } else { "" };
+            let sql = format!(
+                "create {temporary} table {} ({})",
+                quoted(name),
+                columns.join(", ")
+            );
+            // Without one of them the others still have their types
+            let _ = conn.execute(&sql, []);
         }
-        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        // Some settings hold for the whole program from the moment they are prepared
+        conn.authorizer(Some(authorize))?;
 
         Ok(conn)
     }
 
-    fn types(&self, sql: &str) -> Vec<String> {
-        let Some(statement) = self.0.as_ref().and_then(|conn| conn.prepare(sql).ok()) else {
-            return Vec::new();
-        };
+    fn columns(&self, sql: &str, names: Vec<String>) -> Vec<Column> {
+        let statement = self.0.as_ref().and_then(|conn| conn.prepare(sql).ok());
+        let known = statement.as_ref().map(|statement| statement.columns());
+        let known = known.filter(|known| known.len() == names.len());
 
-        statement
-            .columns()
-            .map(|column| column.decl_type().unwrap_or_default().to_lowercase())
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let known = known.as_ref().map(|known| &known[index]);
+                Column {
+                    name: known
+                        .map(|known| known.name())
+                        .filter(|known| is_cut_at_bracket(&name, known))
+                        .unwrap_or(&name)
+                        .chars()
+                        .take(MAX_NAME_CHARS)
+                        .collect(),
+                    type_name: known
+                        .and_then(|known| known.decl_type())
+                        .unwrap_or_default()
+                        .to_lowercase(),
+                }
+            })
             .collect()
     }
 
@@ -411,10 +445,29 @@ impl Mirror {
     }
 }
 
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+// Whatever does not look like a type is left out
+fn declared(type_name: &str) -> &str {
+    let is_plain = type_name
+        .chars()
+        .all(|next| next.is_alphanumeric() || " _(),".contains(next));
+
+    if is_plain { type_name } else { "" }
+}
+
+// Python before 3.7 takes a "[" for the start of a note
+fn is_cut_at_bracket(cut: &str, whole: &str) -> bool {
+    whole
+        .strip_prefix(cut)
+        .is_some_and(|rest| rest.trim_start().starts_with('['))
+}
+
 // A SQLite file on a server
 pub struct Remote {
     helper: Helper,
-    mirror: Mirror,
     next_run: u64,
 }
 
@@ -436,7 +489,6 @@ impl Remote {
         match helper.only_reply().await? {
             Reply::Opened => Ok(Self {
                 helper,
-                mirror: Mirror(None),
                 next_run: 0,
             }),
             _ => Err(helper.garbled()),
@@ -495,21 +547,12 @@ impl Remote {
                     Reply::Columns {
                         names,
                         writes: is_write,
-                        schema,
+                        tables,
                     } if width.is_none() && (1..=MAX_COLUMNS).contains(&names.len()) => {
                         width = Some(names.len());
                         writes = is_write && !only_reads(sql);
-                        self.renew_mirror(schema);
-                        let types = block_in_place(|| self.mirror.types(sql));
-                        let mut types = Some(types)
-                            .filter(|types| types.len() == names.len())
-                            .unwrap_or_default()
-                            .into_iter();
-                        let columns = names.into_iter().map(|name| Column {
-                            name,
-                            type_name: types.next().unwrap_or_default(),
-                        });
-                        sink.columns(columns.collect()).await;
+                        let columns = block_in_place(|| Mirror::new(&tables).columns(sql, names));
+                        sink.columns(columns).await;
                     }
                     Reply::End { affected } => return Ok(affected),
                     // It was told to stop
@@ -517,10 +560,10 @@ impl Remote {
                     Reply::Failed {
                         message,
                         code,
-                        schema,
+                        tables,
                     } => {
-                        self.renew_mirror(schema);
-                        let position = block_in_place(|| self.mirror.position(sql, &message));
+                        let position =
+                            block_in_place(|| Mirror::new(&tables).position(sql, &message));
                         return Err(DbError {
                             position,
                             ..self.helper.failed(message, code)
@@ -530,12 +573,6 @@ impl Remote {
                 },
                 _ => return Err(self.helper.garbled()),
             }
-        }
-    }
-
-    fn renew_mirror(&mut self, schema: Option<Vec<String>>) {
-        if let Some(schema) = schema {
-            self.mirror = block_in_place(|| Mirror::new(&schema));
         }
     }
 }
@@ -600,6 +637,9 @@ impl Backup {
             b'C' => {
                 let chunk = self.helper.block(MAX_CHUNK_BYTES).await?;
                 self.read += chunk.len() as u64;
+                if self.read > self.size {
+                    return Err(self.helper.garbled());
+                }
                 Ok(Some(chunk))
             }
             b'J' => match self.helper.reply().await? {

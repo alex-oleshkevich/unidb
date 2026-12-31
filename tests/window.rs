@@ -3321,6 +3321,16 @@ fn a_file_on_a_server_opens_or_is_copied(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(connections().len(), 1);
 
+    // A password is for the host it was typed for
+    opening.with(cx, |window, cx| window.click(("page", 1_usize), cx));
+    opening.with(cx, |window, cx| window.click(("sign-in", 2_usize), cx));
+    opening.type_into("SSH password", "test", cx);
+    assert_eq!(opening.value("SSH password", cx), "test");
+    opening.type_into("SSH user", "deploy", cx);
+    assert_eq!(opening.value("SSH password", cx), "");
+    opening.with(cx, |window, cx| window.click(("sign-in", 0_usize), cx));
+    opening.with(cx, |window, cx| window.click(("page", 0_usize), cx));
+
     let to = opening.data.path().join("shop copy.db");
     opening.with(cx, |window, cx| window.click("copy-file", cx));
     cx.run_until_parked();

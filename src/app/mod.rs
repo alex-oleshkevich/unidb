@@ -264,7 +264,8 @@ fn connection_at(address: &str) -> Result<(Connection, Option<Password>)> {
                 .collect()
         }
     };
-    for path in paths {
+    // The home folder of a server is not known here
+    for path in paths.into_iter().filter(|path| !path.starts_with("~")) {
         *path = std::path::absolute(&*path)?;
     }
     let name = match &target {

@@ -412,7 +412,7 @@ fn lists_the_hosts_of_a_config() {
 // GIVEN an address of localhost with --ssh bastion
 // WHEN it is opened
 // THEN it goes through "bastion", as production
-// AND a file or a hostile host with --ssh is refused
+// AND a hostile host with --ssh is refused
 #[test]
 fn an_address_opens_through_ssh() {
     let opened = Opened::quick("postgres://ann@localhost/shop", Some("ann@bastion:2222")).unwrap();
@@ -424,6 +424,5 @@ fn an_address_opens_through_ssh() {
         ("bastion:2222", Some("ann"))
     );
     assert_eq!(connection.kind, ConnectionKind::Production);
-    assert!(Opened::quick("sqlite:///a.db", Some("bastion")).is_err());
     assert!(Opened::quick("postgres://ann@localhost/shop", Some("-J")).is_err());
 }

@@ -127,7 +127,7 @@ fn cell(value: ValueRef<'_>, sink: &mut Sink) -> Cell {
     }
 }
 
-fn authorize(context: AuthContext<'_>) -> Authorization {
+pub(super) fn authorize(context: AuthContext<'_>) -> Authorization {
     match context.action {
         // An ATTACH whose file name is an expression arrives as Unknown
         AuthAction::Attach { .. } | AuthAction::Unknown { .. } => Authorization::Deny,
