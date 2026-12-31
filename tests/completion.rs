@@ -11,6 +11,7 @@ fn table(schema: &str, name: &str, columns: &[&str]) -> Table {
         kind: ObjectKind::Table,
         estimated_rows: None,
         has_rowid: true,
+        has_hidden_columns: false,
         columns: columns
             .iter()
             .map(|column| TableColumn {
@@ -19,6 +20,7 @@ fn table(schema: &str, name: &str, columns: &[&str]) -> Table {
                 nullable: false,
                 key_place: (*column == "id").then_some(1),
                 is_invisible: false,
+                has_order: true,
                 values: Vec::new(),
             })
             .collect(),
