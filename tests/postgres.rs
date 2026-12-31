@@ -153,6 +153,44 @@ async fn cancels_inside_a_transaction() {
     );
 }
 
+// Closing the tab of a write that the server has not finished undoes the write.
+// GIVEN an insert that returns 40 MB of rows and waits at a limit of 10
+// WHEN its run and its session are dropped
+// THEN the server ends that session, and the table is empty
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn closing_undoes_an_unfinished_write() {
+    let watching = open(&server(ADDRESS), Access::Write).await;
+    all(&watching, "drop table if exists closed_write").await;
+    all(&watching, "create table closed_write (a int)").await;
+    let session = open(&server(ADDRESS), Access::Write).await;
+    let mut run = session.run(
+        "insert into closed_write select generate_series(1, 200000) returning repeat('x', 200)",
+        10,
+    );
+    assert_eq!(to_limit(&mut run).await, 10);
+
+    drop(run);
+    drop(session);
+
+    let writers = "select count(*) from pg_stat_activity
+        where query like 'insert into closed_write%' and pid <> pg_backend_pid()";
+    let gone = async {
+        while all(&watching, writers).await.texts() != [["0"]] {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gone)
+        .await
+        .unwrap();
+    assert_eq!(
+        all(&watching, "select count(*) from closed_write")
+            .await
+            .texts(),
+        [["0"]]
+    );
+}
+
 // Stopping the display of written rows does not undo the write.
 // GIVEN an insert that returns 1000 rows and a limit of 10
 // WHEN the run is left at the limit without asking for more

@@ -29,20 +29,23 @@ async fn end(run: &mut Run) -> End {
 // The program ends while SQLite is busy, even when nothing drops the queries.
 // GIVEN a query that sent a row and searches for a second one without end
 // AND one that waits at its row limit, and one whose rows nobody reads
-// AND a write of 100 rows that returns them and waits at a limit of 10
+// AND a write of 11 rows that returns them and waits at a limit of 10
+// AND the same write to another file, in a tab that was closed just before
 // WHEN the program shuts down
 // THEN it is done before the two seconds it gives to a stuck query
 // AND the first two ended as cancelled, and nothing was written
 #[test]
 fn quitting_does_not_wait_for_a_query() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("shop.db");
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("create table orders (id integer)")
-        .unwrap();
+    let [path, closed_path] = ["shop.db", "closed.db"].map(|name| dir.path().join(name));
+    let files = [&path, &closed_path].map(|path| rusqlite::Connection::open(path).unwrap());
+    for file in &files {
+        file.execute_batch("create table orders (id integer)")
+            .unwrap();
+    }
     let endless = "with recursive n(i) as (select 1 union all select i + 1 from n) select i from n";
     let app = runtime();
-    let (mut busy, mut held, _unread, _write, _sessions) = app.block_on(async {
+    let (mut busy, mut held, _unread, _write, _sessions, closed) = app.block_on(async {
         let open = |access| Session::open(Target::Sqlite(path.clone()), None, access);
         let sessions = [
             open(Access::ReadOnly).await.unwrap(),
@@ -56,13 +59,20 @@ fn quitting_does_not_wait_for_a_query() {
         to_limit(&mut held).await;
         let mut unread = sessions[2].run(endless, usize::MAX);
         assert!(matches!(unread.next().await, Some(Event::Columns(_))));
-        let sql = format!("insert into orders {endless} limit 100 returning id");
-        let mut write = sessions[3].run(sql, 10);
+        let sql = format!("insert into orders {endless} limit 11 returning id");
+        let mut write = sessions[3].run(&sql, 10);
         to_limit(&mut write).await;
+        let target = Target::Sqlite(closed_path.clone());
+        let session = Session::open(target, None, Access::Write).await.unwrap();
+        let mut closed = session.run(&sql, 10);
+        to_limit(&mut closed).await;
+        // Time for the rows that nobody reads to fill their queue
+        tokio::time::sleep(Duration::from_millis(200)).await;
 
-        (busy, held, unread, write, sessions)
+        (busy, held, unread, write, sessions, (closed, session))
     });
 
+    drop(closed);
     let (done, wait_done) = mpsc::channel();
     thread::spawn(move || {
         shut_down(app);
@@ -72,8 +82,10 @@ fn quitting_does_not_wait_for_a_query() {
     assert!(wait_done.recv_timeout(Duration::from_millis(1_500)).is_ok());
     let ends = runtime().block_on(async { [end(&mut busy).await, end(&mut held).await] });
     assert_eq!(ends, [End::Cancelled, End::Cancelled]);
-    let count: i64 = conn
-        .query_row("select count(*) from orders", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(count, 0);
+    for file in &files {
+        let count: i64 = file
+            .query_row("select count(*) from orders", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 }

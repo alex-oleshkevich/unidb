@@ -62,14 +62,15 @@ fn ssl_opts(server: &Server) -> Result<Option<SslOpts>, DbError> {
 }
 
 impl Canceller {
-    pub async fn cancel(&self) {
+    pub async fn cancel(&self) -> bool {
         let request = async {
             let mut conn = Conn::new(self.opts.clone()).await?;
             conn.query_drop(format!("KILL QUERY {}", self.thread_id))
                 .await?;
-            conn.disconnect().await
+            let _ = conn.disconnect().await;
+            Ok::<_, Error>(())
         };
-        let _ = timeout(CANCEL_TIMEOUT, request).await;
+        matches!(timeout(CANCEL_TIMEOUT, request).await, Ok(Ok(())))
     }
 }
 
@@ -173,8 +174,11 @@ impl MySql {
                         .zip(&kinds)
                         .map(|(value, kind)| cell(value, *kind, sink.cell_bytes))
                         .collect();
-                    if !sink.row(cells).await
+                    let wanted = sink.row(cells).await;
+                    let is_cancelled = *sink.cancel_sent.borrow();
+                    if !wanted
                         && droppable
+                        && !is_cancelled
                         && let Some(canceller) = canceller.take()
                     {
                         canceller.cancel().await;

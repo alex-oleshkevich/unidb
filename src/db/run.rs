@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
-use super::{DbError, MAX_MESSAGE_CHARS, QUITTING, raised};
+use super::{DbError, Leaving, MAX_MESSAGE_CHARS, raised};
 
 pub(super) const HOLD: Duration = Duration::from_secs(30);
 const BATCH_ROWS: usize = 200;
@@ -177,6 +177,7 @@ impl Run {
 pub(super) struct Sink {
     pub cell_bytes: usize,
     pub cancel_sent: watch::Sender<bool>,
+    pub leaving: Leaving,
     events: mpsc::Sender<Event>,
     more: mpsc::Receiver<()>,
     limit: usize,
@@ -191,6 +192,7 @@ pub(super) fn channel(
     limit: usize,
     hold: Duration,
     cell_bytes: usize,
+    leaving: Leaving,
 ) -> (Run, Sink, watch::Receiver<bool>) {
     let (events, receive_events) = mpsc::channel(BATCHES_IN_FLIGHT);
     let (more, wait_more) = mpsc::channel(1);
@@ -205,6 +207,7 @@ pub(super) fn channel(
     let sink = Sink {
         cell_bytes,
         cancel_sent: watch::Sender::new(false),
+        leaving,
         events,
         more: wait_more,
         limit: limit.max(1),
@@ -228,12 +231,18 @@ impl Sink {
         self.stopped
     }
 
+    // Cancelled, and nobody is left to read the rest
+    pub fn is_left(&self) -> bool {
+        self.leaving.is_set() && *self.cancel_sent.borrow()
+    }
+
     pub async fn columns(&mut self, columns: Vec<Column>) {
         self.send(Event::Columns(columns)).await;
     }
 
     // False once no more rows are wanted
     pub async fn row(&mut self, row: Row) -> bool {
+        self.stopped |= self.is_left();
         if self.stopped {
             return false;
         }
@@ -278,7 +287,7 @@ impl Sink {
         tokio::select! {
             biased;
             _ = self.events.send(Event::Finished(end)) => {}
-            _ = quit(&self.cancel_sent) => {}
+            () = left(&self.leaving, &self.cancel_sent) => {}
         }
     }
 
@@ -294,7 +303,7 @@ impl Sink {
         let is_sent = tokio::select! {
             biased;
             sent = self.events.send(event) => sent.is_ok(),
-            _ = quit(&self.cancel_sent) => false,
+            () = left(&self.leaving, &self.cancel_sent) => false,
         };
         if !is_sent {
             raised(&self.cancel_sent).await;
@@ -303,8 +312,8 @@ impl Sink {
     }
 }
 
-// Nobody reads the events any more, and a full channel would hold the program up
-async fn quit(cancel_sent: &watch::Sender<bool>) {
-    raised(&QUITTING).await;
+// Nobody reads the events any more, and a full channel would hold the statement up
+async fn left(leaving: &Leaving, cancel_sent: &watch::Sender<bool>) {
+    leaving.wait().await;
     raised(cancel_sent).await;
 }

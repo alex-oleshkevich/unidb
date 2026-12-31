@@ -1,9 +1,11 @@
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use futures_util::{StreamExt as _, stream};
 use secrecy::ExposeSecret as _;
-use tokio::time::timeout;
+use tokio::task::AbortHandle;
+use tokio::time::{sleep, timeout};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::{ErrorPosition, Severity, SqlState};
 use tokio_postgres::types::Type;
@@ -13,8 +15,12 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use super::run::{Cell, Column, Kind, Messages, Sink};
 use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads, tls};
 
+// The server takes a cancel without an answer, so this is the time to act on it
+const CANCEL_LANDS: Duration = Duration::from_millis(100);
+
 pub struct Postgres {
     client: Client,
+    connection: AbortHandle,
     tls: MakeRustlsConnect,
     access: Access,
     notices: Arc<Mutex<Messages>>,
@@ -26,9 +32,9 @@ pub struct Canceller {
 }
 
 impl Canceller {
-    pub async fn cancel(&self) {
+    pub async fn cancel(&self) -> bool {
         let request = self.token.cancel_query(self.tls.clone());
-        let _ = timeout(CANCEL_TIMEOUT, request).await;
+        matches!(timeout(CANCEL_TIMEOUT, request).await, Ok(Ok(())))
     }
 }
 
@@ -71,7 +77,7 @@ impl Postgres {
             .map_err(|error| db_error(&error, ""))?;
         let notices = Arc::new(Mutex::new(Messages::default()));
         let heard = notices.clone();
-        tokio::spawn(async move {
+        let connection = tokio::spawn(async move {
             let mut messages = stream::poll_fn(move |cx| connection.poll_message(cx));
             while let Some(Ok(message)) = messages.next().await {
                 if let AsyncMessage::Notice(notice) = message {
@@ -85,10 +91,12 @@ impl Postgres {
                     lock(&heard).push(&parts);
                 }
             }
-        });
+        })
+        .abort_handle();
 
         Ok(Self {
             client,
+            connection,
             tls,
             access,
             notices,
@@ -180,7 +188,14 @@ impl Postgres {
                         .collect();
                     let was_stopped = sink.stopped();
                     let wanted = sink.row(cells).await;
-                    if !wanted && !was_stopped && droppable {
+                    if sink.is_left() {
+                        // Read to its end, a cancelled write that returns rows still commits
+                        sleep(CANCEL_LANDS).await;
+                        self.connection.abort();
+                        return Err(DbError::lost("the connection is closed"));
+                    }
+                    let is_cancelled = *sink.cancel_sent.borrow();
+                    if !wanted && !was_stopped && droppable && !is_cancelled {
                         self.canceller().cancel().await;
                     }
                 }

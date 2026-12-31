@@ -6,11 +6,10 @@ mod target;
 mod tls;
 
 use std::sync::{LazyLock, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::AbortHandle;
 
 pub use run::{Cell, Column, Control, End, Event, Row, Run};
 pub use target::{
@@ -58,6 +57,25 @@ pub fn shut_down(runtime: Runtime) {
 
     // Dropping it would wait for a statement that did not stop in time
     runtime.shutdown_background();
+}
+
+// The session was closed or the program ends: nobody reads what a statement still gives
+#[derive(Clone)]
+struct Leaving(watch::Receiver<()>);
+
+impl Leaving {
+    fn is_set(&self) -> bool {
+        self.0.has_changed().is_err() || *QUITTING.borrow()
+    }
+
+    async fn wait(&self) {
+        let mut session = self.0.clone();
+        tokio::select! {
+            // Nothing is ever sent, so this is the end of the session
+            _ = session.changed() => {}
+            () = raised(&QUITTING) => {}
+        }
+    }
 }
 
 async fn raised(flag: &watch::Sender<bool>) {
@@ -160,11 +178,15 @@ impl Db {
 }
 
 impl Canceller {
-    async fn cancel(&self) {
+    // False when the server did not take it
+    async fn cancel(&self) -> bool {
         match self {
             Self::Postgres(canceller) => canceller.cancel().await,
             Self::MySql(canceller) => canceller.cancel().await,
-            Self::Sqlite(canceller) => canceller.cancel(),
+            Self::Sqlite(canceller) => {
+                canceller.cancel();
+                true
+            }
         }
     }
 }
@@ -177,7 +199,8 @@ struct Job {
 
 pub struct Session {
     jobs: mpsc::UnboundedSender<Job>,
-    owner: AbortHandle,
+    // Dropped with the session, which stops what it runs
+    open: watch::Sender<()>,
 }
 
 impl Session {
@@ -200,9 +223,18 @@ impl Session {
 
         let (opened, wait_opened) = oneshot::channel();
         let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
-        let owner = tokio::spawn(async move {
+        let session = Self {
+            jobs,
+            open: watch::Sender::new(()),
+        };
+        let leaving = Leaving(session.open.subscribe());
+        tokio::spawn(async move {
             let open = Db::open(&target, password.as_ref(), access, schema.as_deref());
-            let mut db = match tokio::time::timeout(CONNECT_TIMEOUT, open).await {
+            let opening = tokio::select! {
+                () = leaving.wait() => return,
+                opening = tokio::time::timeout(CONNECT_TIMEOUT, open) => opening,
+            };
+            let mut db = match opening {
                 Ok(Ok(db)) => db,
                 Ok(Err(error)) => {
                     let _ = opened.send(Err(error.capped()));
@@ -216,13 +248,19 @@ impl Session {
             let _ = opened.send(Ok(()));
 
             while let Some(job) = queue.recv().await {
-                perform(&mut db, job).await;
+                // Not at once: without the cancel the driver reads on, and a write commits
+                let too_long = async {
+                    leaving.wait().await;
+                    tokio::time::sleep(CANCEL_TIMEOUT).await;
+                };
+                tokio::select! {
+                    () = perform(&mut db, job) => {}
+                    () = too_long => return,
+                }
             }
-        })
-        .abort_handle();
+        });
 
-        // Dropping the guard aborts the owner when the caller gives up on connecting
-        let session = Self { jobs, owner };
+        // Dropped here when the caller gives up on connecting, which ends the task
         wait_opened
             .await
             .unwrap_or_else(|_| Err(DbError::lost("the connection task stopped")))?;
@@ -245,7 +283,8 @@ impl Session {
     }
 
     fn start(&self, sql: String, limit: usize, hold: Duration, cell_bytes: usize) -> Run {
-        let (run, sink, cancelled) = run::channel(limit, hold, cell_bytes);
+        let (run, sink, cancelled) =
+            run::channel(limit, hold, cell_bytes, Leaving(self.open.subscribe()));
         let job = Job {
             sql,
             sink,
@@ -258,12 +297,6 @@ impl Session {
     }
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.owner.abort();
-    }
-}
-
 async fn perform(db: &mut Db, job: Job) {
     let Job {
         sql,
@@ -271,7 +304,8 @@ async fn perform(db: &mut Db, job: Job) {
         mut cancelled,
     } = job;
     let _busy = Busy::new();
-    if *cancelled.borrow() || cancelled.has_changed().is_err() || *QUITTING.borrow() {
+    let leaving = sink.leaving.clone();
+    if *cancelled.borrow() || cancelled.has_changed().is_err() || leaving.is_set() {
         sink.finish(End::Cancelled).await;
         return;
     }
@@ -283,28 +317,32 @@ async fn perform(db: &mut Db, job: Job) {
     let busy = Busy::new();
     let watcher = tokio::spawn(async move {
         let _busy = busy;
-        let is_session_gone = tokio::select! {
+        tokio::select! {
             biased;
-            finished = &mut finished => {
-                if finished.is_ok() {
-                    return;
-                }
-                true
-            }
+            _ = &mut finished => return,
             // An error means the run's owner is gone, which stops the query too
-            _ = signal.wait_for(|cancelled| *cancelled) => false,
-            _ = raised(&QUITTING) => false,
-        };
+            _ = signal.wait_for(|cancelled| *cancelled) => {}
+            () = leaving.wait() => {}
+        }
+
+        let started = Instant::now();
         loop {
-            canceller.cancel().await;
-            cancel_sent.send_replace(true);
-            if is_session_gone || !*QUITTING.borrow() {
-                return;
+            // A server that takes no cancel must not hold the statement for good
+            if canceller.cancel().await || started.elapsed() >= CANCEL_TIMEOUT {
+                cancel_sent.send_replace(true);
+                if !leaving.is_set() {
+                    tokio::select! {
+                        biased;
+                        _ = &mut finished => return,
+                        () = leaving.wait() => continue,
+                    }
+                }
             }
-            // The first one is lost when the statement had not started yet
+            // One that came before the statement had started is lost
             tokio::select! {
+                biased;
                 _ = &mut finished => return,
-                _ = tokio::time::sleep(CANCEL_AGAIN) => {}
+                () = tokio::time::sleep(CANCEL_AGAIN) => {}
             }
         }
     });
@@ -312,7 +350,7 @@ async fn perform(db: &mut Db, job: Job) {
     let result = db.run(&sql, &mut sink).await;
 
     let was_cancelled =
-        *cancelled.borrow_and_update() || cancelled.has_changed().is_err() || *QUITTING.borrow();
+        *cancelled.borrow_and_update() || cancelled.has_changed().is_err() || sink.leaving.is_set();
     let _ = done.send(());
     // A cancel still on its way would hit the next statement
     let _ = watcher.await;
