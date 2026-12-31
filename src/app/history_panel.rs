@@ -86,6 +86,8 @@ impl HistoryPanel {
             }
         })
         .detach();
+        let old = history.clone();
+        cx.background_spawn(async move { old.tidy().ok() }).detach();
 
         Self {
             history,

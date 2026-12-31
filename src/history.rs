@@ -19,10 +19,13 @@ const MAX_TOTAL_BYTES: i64 = 50 * 1024 * 1024;
 const MAX_RECENT: i64 = 1_000;
 const MAX_WAITING: usize = 1_000;
 const MAX_NAME_CHARS: usize = 200;
+const COMMENT_DEPTH: usize = 3;
 const HEAD_CHARS: i64 = 300;
 const DAY: i64 = 24 * 60 * 60 * 1_000;
 // How long another window or program may hold the file
 const PATIENCE: Duration = Duration::from_secs(5);
+
+static CREATING: Mutex<()> = Mutex::new(());
 
 const TABLE: &str = "create table if not exists commands (
     command_id integer primary key autoincrement,
@@ -36,7 +39,8 @@ const TABLE: &str = "create table if not exists commands (
     sql text
 )";
 
-const SECRETS: [&str; 7] = [
+const SECRETS: [&str; 8] = [
+    "crypt",
     "password",
     "passwd",
     "pwd",
@@ -45,6 +49,7 @@ const SECRETS: [&str; 7] = [
     "identified",
     "authentication_string",
 ];
+const WRITES: [&str; 5] = ["insert", "update", "delete", "merge", "replace"];
 const READS: [&str; 6] = ["select", "table", "values", "show", "describe", "desc"];
 
 // Kept on this computer and never read from a project file
@@ -103,7 +108,8 @@ pub struct Command {
     pub sql: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+// No Debug here either: it holds SQL
+#[derive(Clone, PartialEq, Eq)]
 pub struct Past {
     pub command_id: i64,
     pub connection_name: String,
@@ -115,7 +121,7 @@ pub struct Past {
     pub head: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Text {
     pub connection_id: String,
     pub sql: String,
@@ -160,7 +166,7 @@ impl History {
             for command in &commands {
                 self.insert(db, settings, command)?;
             }
-            prune(db, settings)
+            Ok(())
         });
         if stored.is_err() {
             // They wait for the next write
@@ -181,19 +187,15 @@ impl History {
     ) -> rusqlite::Result<()> {
         let keeps_text = !command.is_production || settings.keeps_production_sql;
         let sql = Some(&command.sql).filter(|sql| keeps_text && sql.len() <= MAX_SQL_BYTES);
-        let name: String = command
-            .connection_name
-            .chars()
-            .take(MAX_NAME_CHARS)
-            .collect();
+        let capped = |name: &str| name.chars().take(MAX_NAME_CHARS).collect::<String>();
         db.execute(
             "insert into commands (project_id, connection_id, connection_name, is_production,
                  at, millis, outcome, sql)
              values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 self.project_id,
-                command.connection_id,
-                name,
+                capped(&command.connection_id),
+                capped(&command.connection_name),
                 command.is_production,
                 command.at,
                 i64::try_from(command.millis).unwrap_or(i64::MAX),
@@ -269,27 +271,44 @@ impl History {
             )
         })?;
 
-        Ok(())
+        // Here a failure is told: the texts must be gone
+        self.open()?
+            .execute_batch("vacuum")
+            .context("the history is cleared, but its file is not cleaned")
+    }
+
+    // Old commands go when the program starts, even if nobody looks at them
+    pub fn tidy(&self) -> Result<()> {
+        self.with(|_, _| Ok(()))
     }
 
     fn with<T>(
         &self,
         work: impl FnOnce(&Transaction, Settings) -> rusqlite::Result<T>,
     ) -> Result<T> {
-        let settings = self.local.read()?.history;
         let mut db = self.open().context("cannot open the history")?;
+        let transaction = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("cannot use the history")?;
+        // Under the lock: another window may have just turned the texts of production off
+        let settings = self.local.read()?.history;
         let run = || {
-            let db = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            db.execute(TABLE, [])?;
-            prune(&db, settings)?;
-            let result = work(&db, settings)?;
-            db.commit()?;
-            Ok(result)
+            transaction.execute(TABLE, [])?;
+            let before = prune(&transaction, settings)?;
+            let result = work(&transaction, settings)?;
+            let after = prune(&transaction, settings)?;
+            Ok((result, before + after))
         };
+        let done: rusqlite::Result<(T, usize)> = run();
+        let (result, removed) = done.context("cannot use the history")?;
+        transaction.commit().context("cannot use the history")?;
 
-        run().map_err(|error: rusqlite::Error| {
-            anyhow::Error::new(error).context("cannot use the history")
-        })
+        // SQLite moves rows between pages and leaves copies behind; the change itself is already made
+        if removed > 0 {
+            db.execute_batch("vacuum").ok();
+        }
+
+        Ok(result)
     }
 
     fn open(&self) -> Result<rusqlite::Connection> {
@@ -302,12 +321,15 @@ impl History {
         fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
 
         let path = dir.join(FILE);
-        // Never opened when it exists: closing it here would drop the locks SQLite holds on it
+        // Closing a file drops the locks SQLite holds on it in this process, so nobody opens it yet
+        let creating = lock(&CREATING);
         let created = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path);
+            .open(&path)
+            .map(drop);
+        drop(creating);
         match created {
             Err(error) if error.kind() != ErrorKind::AlreadyExists => {
                 return Err(error).with_context(|| format!("cannot create {}", path.display()));
@@ -318,8 +340,8 @@ impl History {
 
         let db = rusqlite::Connection::open(&path)?;
         db.busy_timeout(PATIENCE)?;
-        // What is deleted is overwritten and leaves the file
-        db.execute_batch("pragma secure_delete = on; pragma auto_vacuum = full")?;
+        // Texts go nowhere but to this file, and what is deleted is overwritten
+        db.execute_batch("pragma secure_delete = on; pragma temp_store = memory")?;
 
         Ok(db)
     }
@@ -350,99 +372,140 @@ fn past(row: &rusqlite::Row) -> rusqlite::Result<Past> {
     })
 }
 
-// Of every project, so that a removed one does not keep its commands
-fn prune(db: &Transaction, settings: Settings) -> rusqlite::Result<()> {
-    db.execute(
+// Of every project, so that a removed one does not keep its commands. Returns how many changed
+fn prune(db: &Transaction, settings: Settings) -> rusqlite::Result<usize> {
+    let now = now();
+    // Stored while the clock was ahead
+    db.execute("update commands set at = ?1 where at > ?1", [now])?;
+
+    let mut removed = db.execute(
         "delete from commands where at < ?1",
-        [now() - i64::from(settings.keep_days) * DAY],
+        [now - i64::from(settings.keep_days) * DAY],
     )?;
     if !settings.keeps_production_sql {
-        db.execute(
+        removed += db.execute(
             "update commands set sql = null where is_production and sql is not null",
             [],
         )?;
     }
-    db.execute(
-        "delete from commands where command_id in (
-             select command_id from (
-                 select command_id,
-                     row_number() over latest as place,
-                     sum(coalesce(octet_length(sql), 0)) over latest as bytes
-                 from commands
-                 window latest as (order by command_id desc)
-             )
-             where place > ?1 or bytes > ?2
-         )",
-        [MAX_COMMANDS, MAX_TOTAL_BYTES],
-    )?;
 
-    Ok(())
+    // A tenth more goes than has to, so that a full history is not rewritten at every command
+    let (count, bytes): (i64, i64) = db.query_row(
+        "select count(*), coalesce(sum(octet_length(sql)), 0) from commands",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if count > MAX_COMMANDS || bytes > MAX_TOTAL_BYTES {
+        removed += db.execute(
+            "delete from commands where command_id in (
+                 select command_id from (
+                     select command_id,
+                         row_number() over latest as place,
+                         sum(coalesce(octet_length(sql), 0)) over latest as bytes
+                     from commands
+                     window latest as (order by command_id desc)
+                 )
+                 where place > ?1 or bytes > ?2
+             )",
+            [MAX_COMMANDS / 10 * 9, MAX_TOTAL_BYTES / 10 * 9],
+        )?;
+    }
+
+    Ok(removed)
 }
 
 // Errs on the side of true: a command that is missed costs less than a password on the disk
 pub fn sets_password(sql: &str, engine: Engine) -> bool {
-    let mut scan = Scan::new(sql, engine);
-    if has_password(sql, &mut scan, engine) {
-        return true;
-    }
-
-    // A command that is commented out is stored along with the next one
-    scan.comments.iter().any(|(range, _)| {
-        let comment = sql[range.clone()].trim_matches(['-', '#', '/', '*', '!', ' ']);
-        has_password(comment, &mut Scan::new(comment, engine), engine)
-    })
+    has_password(sql, engine, COMMENT_DEPTH)
 }
 
-fn has_password(sql: &str, scan: &mut Scan, engine: Engine) -> bool {
-    let mut first = None;
+fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
+    let mut scan = Scan::new(sql, engine);
+    let mut words: Vec<&str> = Vec::new();
+    let mut writes = false;
     let mut has_secret = false;
     let mut has_string = false;
-    let mut has_number = false;
-    // Only symbols stand between a secret word and this place, as in "password = ("
+    // Up to the first plain word: in "password = crypt(" a function name comes after a symbol
     let mut follows_secret = false;
+    let mut follows_symbol = false;
 
     while let Some(token) = scan.next() {
         let text = &sql[scan.start..scan.offset];
+        let after_symbol = std::mem::replace(&mut follows_symbol, false);
         let is_value = match token {
             Token::Word(word) => {
-                first.get_or_insert(word);
-                follows_secret = names_secret(word);
-                has_secret |= follows_secret;
+                if words.len() < 2 {
+                    words.push(word);
+                }
+                writes |= is_one_of(word, &WRITES);
+                // The bundled SQLite has no encryption, but the command can be typed
+                let is_key = engine == Engine::Sqlite
+                    && is_one_of(words[0], &["pragma", "attach"])
+                    && is_one_of(word, &["key", "rekey", "hexkey", "hexrekey"]);
+                let is_secret = is_key || is_secret_name(word);
+                has_secret |= is_secret;
+                follows_secret = is_secret || (follows_secret && after_symbol);
                 continue;
             }
-            Token::Symbol(_) => continue,
+            Token::Symbol(_) => {
+                follows_symbol = true;
+                continue;
+            }
             Token::End => {
                 follows_secret = false;
                 continue;
             }
             // SQLite reads "text" as a string when there is no such column
             Token::Name => engine == Engine::Sqlite && text.starts_with('"'),
-            Token::Literal => true,
+            Token::Literal => text != "''",
         };
 
         if (is_value && follows_secret) || holds_secret(text) {
             return true;
         }
-        follows_secret = names_secret(text);
-        has_secret |= follows_secret;
-        let is_number = text.starts_with(|first: char| first.is_ascii_digit());
-        has_string |= is_value && !is_number;
-        has_number |= is_number;
+        let is_secret = match token {
+            Token::Name => is_secret_name(text),
+            _ => names_secret(text),
+        };
+        has_secret |= is_secret;
+        follows_secret = is_secret || (follows_secret && after_symbol);
+        has_string |= is_value && !text.starts_with(|first: char| first.is_ascii_digit());
     }
 
-    let starts_with = |words: &[&str]| {
-        first.is_some_and(|first| words.iter().any(|word| first.eq_ignore_ascii_case(word)))
-    };
-    // Elsewhere a number is a length or a limit, as in "password varchar(255)"
-    let has_value = has_string || (has_number && starts_with(&["insert", "replace"]));
+    let first_is = |all: &[&str]| words.first().is_some_and(|word| is_one_of(word, all));
+    let second_is = |all: &[&str]| words.get(1).is_some_and(|word| is_one_of(word, all));
+    let only_reads = first_is(&READS) || (first_is(&["with", "explain"]) && !writes);
+    // Here a password without quotes is a typo, and it is still a password
+    let is_account =
+        first_is(&["set"]) || (first_is(&["create", "alter"]) && second_is(&["user", "role"]));
+    if has_secret && (is_account || (has_string && !only_reads)) {
+        return true;
+    }
 
-    !starts_with(&READS) && has_secret && has_value
+    // A command that is commented out is stored along with the next one
+    depth > 0
+        && scan.comments.iter().any(|(range, _)| {
+            let comment = sql[range.clone()].trim_matches(['-', '#', '/', '*', '!', ' ', '\n']);
+            has_password(comment, engine, depth - 1)
+        })
+}
+
+fn is_one_of(word: &str, all: &[&str]) -> bool {
+    all.iter().any(|other| word.eq_ignore_ascii_case(other))
 }
 
 fn names_secret(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
 
     SECRETS.iter().any(|secret| text.contains(secret))
+}
+
+// "user_pass" is a secret and "passenger" is not
+fn is_secret_name(name: &str) -> bool {
+    names_secret(name)
+        || name
+            .split(|next: char| !next.is_alphanumeric())
+            .any(|part| is_one_of(part, &["pass", "pw"]))
 }
 
 // A string that holds a secret itself: 'password=x', '{"password": "x"}', 'postgres://ann:x@host'

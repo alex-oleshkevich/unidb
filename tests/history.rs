@@ -80,7 +80,7 @@ fn production_keeps_no_text() {
         (past.at, past.millis, past.outcome, past.head),
         (sent.at, 18, Outcome::Failed, None)
     );
-    assert_eq!(history.text(past.command_id).unwrap(), None);
+    assert!(history.text(past.command_id).unwrap().is_none());
     assert!(!is_on_disk(dir.path(), "refunds"));
 
     let keep = |keeps| {
@@ -155,6 +155,26 @@ fn a_command_with_a_password_is_not_stored() {
             Engine::Postgres,
             "update users set password = crypt('hunter2', gen_salt('bf'))",
         ),
+        (Engine::Postgres, "alter role ann password \"hunter2\""),
+        (Engine::Postgres, "alter role ann password hunter2"),
+        (
+            Engine::Postgres,
+            "select id from users where password = crypt('hunter2', password)",
+        ),
+        (
+            Engine::Postgres,
+            "select auth.set_password(u.id, 'hunter2') from users u",
+        ),
+        (Engine::Postgres, "select crypt('hunter2', gen_salt('bf'))"),
+        (
+            Engine::Postgres,
+            "/*\n-- alter role ann password 'hunter2'\n*/ select 1",
+        ),
+        (
+            Engine::MySql,
+            "update wp_users set user_pass = md5('hunter2') where id = 1",
+        ),
+        (Engine::MySql, "set password = hunter2"),
         (Engine::MySql, "create user ann identified by 'hunter2'"),
         (
             Engine::MySql,
@@ -171,6 +191,8 @@ fn a_command_with_a_password_is_not_stored() {
             Engine::Sqlite,
             "insert into users (password) values (123456)",
         ),
+        (Engine::Sqlite, "pragma key = 'hunter2'"),
+        (Engine::Sqlite, "attach 'shop.db' as shop key 'hunter2'"),
         (Engine::Sqlite, "update users set password = \"hunter2\""),
         (Engine::Sqlite, "update users set [password] = 'hunter2'"),
     ];
@@ -199,6 +221,10 @@ fn a_password_column_alone_is_no_password() {
         "select column_name from information_schema.columns where column_name = 'password'",
         "create table users (id int, password varchar(255) not null)",
         "alter table users drop column password",
+        "with u as (select password from users where name = 'ann') select * from u",
+        "explain select password from users where name = 'ann'",
+        "select id from users where password <> ''",
+        "select * from passengers where name = 'ann'",
         "-- who has no password yet\nselect * from users where password is null",
         "update orders set status = 'paid' where id = 7",
     ] {
@@ -352,7 +378,7 @@ fn an_old_row_opens_nothing_else() {
     history.clear().unwrap();
     store(&history, command("delete from orders"));
 
-    assert_eq!(history.text(old.command_id).unwrap(), None);
+    assert!(history.text(old.command_id).unwrap().is_none());
 }
 
 // A command that could not be written waits for the next time.
@@ -373,4 +399,55 @@ fn a_failed_write_keeps_the_command() {
     history.flush().unwrap();
 
     assert_eq!(heads(&history), [Some("select 1".to_string())]);
+}
+
+// A text that is taken away leaves nothing in the file, wherever SQLite had moved it.
+// GIVEN 300 production commands of mixed sizes, kept because the user asked for it
+// WHEN the user turns that off
+// THEN the list has no text, and the file has none of them
+#[test]
+fn removed_texts_leave_no_trace() {
+    let (dir, local) = scratch();
+    let keep = |keeps| {
+        local
+            .update(|state| state.history.keeps_production_sql = keeps)
+            .unwrap();
+    };
+    keep(true);
+    let history = History::new(local.clone(), "shop");
+    for number in 0..300 {
+        let sql = format!("select 'trace', '{}'", "x".repeat(number * 37 % 5_000));
+        let is_production = number % 3 != 0;
+        history.push(Command {
+            is_production,
+            ..command(&sql.replace("trace", if is_production { "trace" } else { "plain" }))
+        });
+        history.flush().unwrap();
+    }
+    assert!(is_on_disk(dir.path(), "trace"));
+
+    keep(false);
+
+    assert_eq!(heads(&history).iter().flatten().count(), 100);
+    assert!(!is_on_disk(dir.path(), "trace"));
+}
+
+// A command stored while the clock was ahead does not stay forever.
+// GIVEN a command dated ten years from now
+// WHEN the list is read
+// THEN it carries the time of now
+#[test]
+fn a_wrong_clock_keeps_nothing_longer() {
+    let (_dir, local) = scratch();
+    let history = History::new(local, "shop");
+    let at = now() + 3_650 * DAY;
+    store(
+        &history,
+        Command {
+            at,
+            ..command("select 1")
+        },
+    );
+
+    assert!(history.list("").unwrap()[0].at <= now());
 }

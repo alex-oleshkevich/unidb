@@ -176,6 +176,16 @@ impl QueryTab {
         })
         .detach();
         cx.on_release(|this, cx| this.record_running(cx)).detach();
+        // The system can end the program without closing its windows first
+        cx.on_app_quit(|this, cx| {
+            this.record_running(cx);
+            let history = this.history.read(cx).history().clone();
+            let work = cx.background_spawn(async move { history.flush() });
+            async move {
+                work.await.ok();
+            }
+        })
+        .detach();
 
         Self {
             title: title.into(),
