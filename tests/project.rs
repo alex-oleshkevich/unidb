@@ -463,3 +463,20 @@ fn describes_an_account() {
     server.database = Some("shop prod".to_string());
     assert_eq!(described(&connection.keyring_account()), None);
 }
+
+// Ctrl+S pressed twice is no change by another program.
+// GIVEN a query file that an earlier save has just written
+// WHEN the same text is saved again by a tab that still knows the text before it
+// THEN nothing is asked, and the file has the text
+#[test]
+fn the_same_text_is_saved_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sql");
+    fs::write(&path, "before").unwrap();
+
+    for _ in 0..2 {
+        assert!(save_query(&path, "mine", "before", None).unwrap().is_none());
+    }
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+}

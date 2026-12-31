@@ -485,7 +485,8 @@ pub fn save_query(
         now = OnDisk::read(path, MAX_QUERY_MEGABYTES);
         match &now {
             OnDisk::Gone => true,
-            OnDisk::Text(text) if text == before => true,
+            // Or what an earlier save of the same text has just put there
+            OnDisk::Text(now) if now == before || now == text => true,
             now => agreed == Some(now),
         }
     })?;
