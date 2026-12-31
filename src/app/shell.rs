@@ -179,6 +179,7 @@ pub struct Shell {
     value_panel: Entity<ValuePanel>,
     focus: FocusHandle,
     tree_focus: FocusHandle,
+    value_focus: FocusHandle,
     frame_stats: Option<Rc<RefCell<FrameStats>>>,
 }
 
@@ -283,6 +284,7 @@ impl Shell {
             },
             focus,
             tree_focus: cx.focus_handle(),
+            value_focus: cx.focus_handle(),
             frame_stats: std::env::var_os("UNIDB_FRAME_STATS").map(|_| Rc::default()),
         };
         if this.entries.len() == 1 {
@@ -1033,6 +1035,13 @@ impl Shell {
             return;
         }
 
+        if !self.workbench.read(cx).panels().left.open {
+            self.toggle_tree(window, cx);
+            if let Some(filter) = &self.filter {
+                filter.update(cx, |filter, cx| filter.focus(window, cx));
+                return;
+            }
+        }
         if self.filter.take().is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
             input.update(cx, |input, cx| input.focus(window, cx));
@@ -1043,6 +1052,8 @@ impl Shell {
             })
             .detach();
             self.filter = Some(input);
+        } else if self.tree_focus.contains_focused(window, cx) {
+            self.tree.update(cx, |tree, cx| tree.focus(window, cx));
         }
         self.build_tree(cx);
         cx.notify();
@@ -1224,8 +1235,7 @@ impl Shell {
     }
 
     fn toggle_value(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.workbench
-            .update(cx, |state, cx| state.toggle(Side::Right, window, cx));
+        self.toggle_side(Side::Right, window, cx);
         self.fit_tree(window, cx);
         cx.notify();
     }
@@ -1235,23 +1245,27 @@ impl Shell {
         if let Some(tight) = &mut self.tight {
             tight.tree_comes_back = false;
         }
-        self.switch_tree(window, cx);
+        self.toggle_side(Side::Left, window, cx);
     }
 
-    fn switch_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = match side {
+            Side::Right => &self.value_focus,
+            Side::Left | Side::Bottom => &self.tree_focus,
+        };
         // Behind a dialog, it is where the focus goes when the dialog closes
         let focused = match &self.overlay {
             Some(_) => self.focus_before.clone(),
             None => window.focused(cx),
         };
-        let has_focus = focused.is_some_and(|focused| self.tree_focus.contains(&focused, window));
+        let has_focus = focused.is_some_and(|focused| panel.contains(&focused, window));
         self.workbench
-            .update(cx, |state, cx| state.toggle(Side::Left, window, cx));
+            .update(cx, |state, cx| state.toggle(side, window, cx));
         if !has_focus {
             return;
         }
 
-        // Keys do not reach the window from a hidden row
+        // Keys do not reach the window from a hidden place
         self.focus_behind(window, cx, |this, window, cx| {
             match this.tabs.get(this.active) {
                 Some(tab) => tab.focus(window, cx),
@@ -1272,10 +1286,10 @@ impl Shell {
                 tree_comes_back: panels.left.open,
             });
             if panels.left.open {
-                self.switch_tree(window, cx);
+                self.toggle_side(Side::Left, window, cx);
             }
         } else if self.tight.take().is_some_and(|tight| tight.tree_comes_back) {
-            self.switch_tree(window, cx);
+            self.toggle_side(Side::Left, window, cx);
         }
     }
 
@@ -2514,15 +2528,20 @@ impl Render for Shell {
                     .update(cx, |panel, cx| panel.show_value(window, cx));
             }))
             .child(title)
-            .child(div().flex_1().min_h_0().child(workbench(
-                &self.workbench,
-                tree,
-                center,
-                div(),
-                self.value_panel.clone(),
-                bottom_max,
-                cx,
-            )))
+            .child(
+                div().flex_1().min_h_0().child(workbench(
+                    &self.workbench,
+                    tree,
+                    center,
+                    div(),
+                    div()
+                        .track_focus(&self.value_focus)
+                        .size_full()
+                        .child(self.value_panel.clone()),
+                    bottom_max,
+                    cx,
+                )),
+            )
             .child(status)
             .children(overlay.map(|(view, is_dialog)| {
                 h_flex()

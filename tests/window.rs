@@ -19,7 +19,7 @@ use tokio::runtime::Runtime;
 use unidb::app::{self, Opened, OpenedProject};
 use unidb::db::Password;
 use unidb::local::Local;
-use unidb::project::Project;
+use unidb::project::{ConnectionKind, Project};
 use unidb::secrets::{Keyring, SecretError};
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -709,7 +709,7 @@ fn the_palette_opens_the_query_it_shows(cx: &mut TestAppContext) {
 }
 
 // A database opened by its address has no form to allow writes in, so a query asks.
-// GIVEN a SQLite file opened by its path, with its table "items" in a tab
+// GIVEN a production SQLite file opened by its path, with its table "items" in a tab
 // WHEN "Read-only" in the status bar is clicked
 // THEN a query tab asks whether to allow writes
 #[gpui_kit::test]
@@ -722,6 +722,7 @@ fn a_table_of_an_address_leads_to_allowing_writes(cx: &mut TestAppContext) {
         .execute_batch("create table items (id integer)")
         .unwrap();
     let mut opened = Opened::quick(path.to_str().unwrap()).unwrap();
+    opened.connections[0].kind = ConnectionKind::Production;
     opened.scratchpad = data.path().join("scratchpad.sql");
     let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
 
@@ -743,4 +744,23 @@ fn a_table_of_an_address_leads_to_allowing_writes(cx: &mut TestAppContext) {
     opening.with(cx, |window, cx| window.click("status-read-only", cx));
 
     assert!(opening.sees("Allow", cx));
+}
+
+// The filter of a hidden tree brings the tree with it.
+// GIVEN an 800 px wide window whose tree is hidden by the value panel
+// WHEN Ctrl+Shift+F is pressed, and then Ctrl+B
+// THEN the tree is shown, and then hidden
+#[gpui_kit::test]
+fn the_filter_shows_the_tree(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let has_tree =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("filter").is_some());
+    cx.simulate_window_resize(opening.window, size(px(800.), px(600.)));
+    opening.press("secondary-alt-b", cx);
+    assert!(!has_tree(cx));
+
+    opening.press("secondary-shift-f", cx);
+    assert!(has_tree(cx));
+    opening.press("secondary-b", cx);
+    assert!(!has_tree(cx));
 }
