@@ -276,7 +276,7 @@ async fn cancels_through_the_tunnel() {
         let seen = tokio::time::timeout(PATIENCE, finish(&mut run))
             .await
             .unwrap();
-        assert!(matches!(seen.end, Some(End::Cancelled { .. })), "{seen:?}");
+        assert!(matches!(seen.end, Some(End::Cancelled)), "{seen:?}");
         assert_eq!(all(&session, "select 1").await.texts(), [["1"]]);
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
@@ -322,13 +322,9 @@ fn saving_binds_both_passwords_to_the_destination() {
     assert!(!format!("{login:?}").contains("secret"));
 
     let keyring = Memory::default();
-    let reason = SecretError::NoDestination("no such host".into());
-    let told = save(
-        &keyring,
-        tempfile::tempdir().unwrap().path(),
-        Err(reason.clone()),
-    );
-    assert_eq!(told, Some(reason));
+    let reason = || SecretError::NoDestination("no such host".into());
+    let told = save(&keyring, tempfile::tempdir().unwrap().path(), Err(reason()));
+    assert_eq!(told, Some(reason()));
     assert!(keyring.0.lock().unwrap().is_empty());
 }
 
