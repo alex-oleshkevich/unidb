@@ -5,7 +5,8 @@ use gpui_kit::component::{Theme, ThemeMode, oklch};
 use gpui_kit::{App, Global, Hsla, SharedString, Window, WindowAppearance, px, transparent_black};
 use rever_ui::{Palette, apply_theme};
 
-use crate::settings::{Setting, Settings};
+use super::preferences::{self, Preferences};
+use crate::settings::{Layer, Setting, Settings, Value};
 
 const UI_FONTS: [&str; 5] = [
     "Inter",
@@ -64,11 +65,6 @@ impl Colors {
     }
 }
 
-// How the program looks is one for all windows
-pub struct User(pub Settings);
-
-impl Global for User {}
-
 pub fn follow(window: &mut Window, cx: &mut App) {
     apply(mode_of(window.appearance(), cx), cx);
     window
@@ -78,20 +74,30 @@ pub fn follow(window: &mut Window, cx: &mut App) {
 
 pub fn toggle(cx: &mut App) {
     let next = if Theme::global(cx).mode.is_dark() {
-        ThemeMode::Light
+        "light"
     } else {
-        ThemeMode::Dark
+        "dark"
     };
-    apply(next, cx);
+    preferences::set(Setting::Theme, Some(Value::Text(next.to_string())), cx);
+}
+
+pub fn apply_chosen(cx: &mut App) {
+    apply(mode_of(cx.window_appearance(), cx), cx);
+    cx.refresh_windows();
+}
+
+// How the program looks is the user's choice alone, one for all windows
+fn chosen(cx: &App) -> Settings {
+    Settings {
+        user: cx.global::<Preferences>().user.clone(),
+        project: Layer::default(),
+    }
 }
 
 fn mode_of(appearance: WindowAppearance, cx: &App) -> ThemeMode {
-    let chosen = cx
-        .try_global::<User>()
-        .map(|user| user.0.text(Setting::Theme));
-    match chosen.as_deref() {
-        Some("light") => return ThemeMode::Light,
-        Some("dark") => return ThemeMode::Dark,
+    match chosen(cx).text(Setting::Theme).as_str() {
+        "light" => return ThemeMode::Light,
+        "dark" => return ThemeMode::Dark,
         _ => {}
     }
 
@@ -115,10 +121,7 @@ fn apply(mode: ThemeMode, cx: &mut App) {
             .find(|name| installed.iter().any(|font| font == *name))
             .map(|name| SharedString::from(name.to_string()))
     };
-    let settings = cx
-        .try_global::<User>()
-        .map(|user| user.0.clone())
-        .unwrap_or_default();
+    let settings = chosen(cx);
     let chosen = |setting| first(&[settings.text(setting).as_str()]);
     let ui_font = chosen(Setting::UiFont).or_else(|| first(&UI_FONTS));
     let code_font = chosen(Setting::CodeFont).or_else(|| first(&CODE_FONTS));

@@ -7,11 +7,13 @@ mod finder;
 mod fragment;
 mod frame_stats;
 mod grid;
+mod preferences;
 mod project_menu;
 mod prompt;
 mod query_tab;
 mod reader;
 mod result;
+mod settings_window;
 mod shell;
 mod suggest;
 mod tab;
@@ -37,6 +39,7 @@ use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
 use crate::secrets::{Keyring, Login, SecretError, SystemKeyring};
 use crate::settings::{Layer, Setting, Settings};
 pub use draft::Draft;
+use preferences::Preferences;
 use windows::Windows;
 pub use windows::open;
 
@@ -81,6 +84,7 @@ gpui_kit::actions!(
         ShowValue,
         NextPane,
         ToggleTheme,
+        OpenSettings,
         Quit
     ]
 );
@@ -305,6 +309,10 @@ pub fn run(mut opened: Opened) -> Result<()> {
         Err(error) if error.is::<AlreadyOpen>() => None,
         Err(error) => return Err(error),
     };
+    // A database opened by its address has no project to read them with
+    let user = Local::system()
+        .and_then(|local| local.read().map(|state| (local, state.settings)))
+        .ok();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -314,6 +322,9 @@ pub fn run(mut opened: Opened) -> Result<()> {
                 keyring: Arc::new(SystemKeyring),
             };
             init(runtime, cx);
+            if let Some((local, user)) = user {
+                preferences::start(local, user, cx);
+            }
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -333,6 +344,7 @@ pub fn run(mut opened: Opened) -> Result<()> {
 pub fn init(runtime: Runtime, cx: &mut App) {
     gpui_kit::init(cx);
     rever_ui::init(METRICS, cx);
+    cx.set_global(Preferences::default());
     cx.set_global(runtime);
     cx.bind_keys(key_bindings());
     cx.set_global(Windows::default());
@@ -388,6 +400,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(main_key!("b"), ToggleTree, None),
         KeyBinding::new(main_key!("alt-b"), ToggleValue, None),
         KeyBinding::new("f6", NextPane, None),
+        KeyBinding::new(main_key!(","), OpenSettings, None),
+        KeyBinding::new("escape", CloseWindow, Some("Settings")),
+        KeyBinding::new(main_key!("w"), CloseWindow, Some("Settings")),
         KeyBinding::new(main_key!("q"), Quit, None),
     ]
 }

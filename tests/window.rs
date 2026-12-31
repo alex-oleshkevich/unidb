@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::Theme;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ClipboardItem, ElementId, InputEvent as _, Modifiers,
@@ -1114,4 +1115,33 @@ fn two_presses_open_one_scratchpad(cx: &mut TestAppContext) {
 
     assert!(has_tab(1, cx));
     assert!(!has_tab(2, cx));
+}
+
+// The settings are open from the window, apply at once, and are there after a restart.
+// GIVEN a window with a project
+// WHEN Ctrl+comma opens the settings, and Dark is clicked on the page Appearance
+// THEN the theme is dark, local.json says so, and the program ends with its last project window
+#[gpui_kit::test]
+fn a_setting_applies_and_stays(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    opening.press("secondary-,", cx);
+    let settings = cx.windows()[1];
+    let click = |id: ElementId, cx: &mut TestAppContext| {
+        settings
+            .update(cx, |_, window, cx| window.click(id, cx))
+            .unwrap();
+        cx.run_until_parked();
+    };
+
+    click("Appearance".into(), cx);
+    click(("theme", 2usize).into(), cx);
+
+    assert!(cx.update(|cx| Theme::global(cx).mode.is_dark()));
+    let user = Local::at(opening.data.path()).read().unwrap().settings;
+    assert_eq!(user.get(Setting::Theme), Some(Value::Text("dark".into())));
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
 }

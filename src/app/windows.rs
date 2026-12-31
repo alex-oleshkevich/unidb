@@ -8,7 +8,7 @@ use gpui_kit::{
 use rever_ui::Palette;
 
 use super::shell::Shell;
-use super::{APP_ID, Opened, theme};
+use super::{APP_ID, Opened, preferences, settings_window, theme};
 use crate::local::{AlreadyOpen, Claim};
 
 struct Open {
@@ -28,8 +28,8 @@ pub fn open(opened: Opened, claim: Claim, cx: &mut App) {
         return;
     }
 
-    if opened.project.is_some() {
-        cx.set_global(theme::User(opened.settings()));
+    if let Some(project) = &opened.project {
+        preferences::start(project.local.clone(), project.state.settings.clone(), cx);
     }
     let options = rever_ui::window_options(APP_ID, &opened.name, cx);
     gpui_kit::open_window(options, cx, move |window, cx| {
@@ -70,6 +70,9 @@ pub fn forget(cx: &mut App, window_id: WindowId) {
     cx.global_mut::<Windows>()
         .0
         .retain(|open| open.window.window_id() != window_id);
+    if cx.global::<Windows>().0.is_empty() {
+        settings_window::close(cx);
+    }
 }
 
 pub fn open_project(root: PathBuf, cx: &mut App, failed: impl FnOnce(String, &mut App) + 'static) {

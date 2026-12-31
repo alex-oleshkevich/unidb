@@ -32,9 +32,11 @@ use super::controls::{heading, menu_item, normal, small, text_input};
 use super::dialogs::{Changed, DialogEvent, SaveAs, SignIn};
 use super::finder::{Finder, FinderEvent, Found, Pick};
 use super::frame_stats::FrameStats;
+use super::preferences::Preferences;
 use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popover};
 use super::query_tab::{QueryTab, Source, file_title};
 use super::reader::SharedReader;
+use super::settings_window::{self, OpenProject};
 use super::suggest::SharedCatalog;
 use super::tab::{OpenTab, table_icon};
 use super::table_tab::TableTab;
@@ -43,9 +45,9 @@ use super::value_panel::ValuePanel;
 use super::window_controls::window_controls;
 use super::{
     CloseTab, CloseWindow, FilterTree, GoToObject, NewConnection, NewProject, NewQuery, NextPane,
-    OpenFinder, OpenFolder, OpenRow, OpenScratchpad, Opened, Quit, RunAll, RunStatement, Runtime,
-    SaveQuery, ShowValue, StopStatement, ToggleTheme, ToggleTree, ToggleValue, save_to_project,
-    windows,
+    OpenFinder, OpenFolder, OpenRow, OpenScratchpad, OpenSettings, Opened, Quit, RunAll,
+    RunStatement, Runtime, SaveQuery, ShowValue, StopStatement, ToggleTheme, ToggleTree,
+    ToggleValue, save_to_project, windows,
 };
 use crate::browse::Page;
 use crate::catalog::{Catalog, Table};
@@ -204,7 +206,20 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(opened: Opened, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let settings = cx.new(|_| opened.settings());
+        let settings = cx.new(|cx| Settings {
+            user: cx.global::<Preferences>().user.clone(),
+            project: opened.settings().project,
+        });
+        cx.observe_global::<Preferences>(|this, cx| {
+            let user = cx.global::<Preferences>().user.clone();
+            this.settings.update(cx, |settings, cx| {
+                if settings.user != user {
+                    settings.user = user;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         let (layout_file, layout, problem) = match opened.layout {
             Some((file, Ok(layout))) => (Some(file), layout, None),
             // The file may hold text the user never saved, so nothing is written over it
@@ -1811,7 +1826,7 @@ impl Shell {
         if with_commands {
             all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
         }
-        let commands: [(&str, Box<dyn gpui_kit::Action>); 17] = [
+        let commands: [(&str, Box<dyn gpui_kit::Action>); 18] = [
             ("Query: Run", Box::new(RunStatement)),
             ("Query: Run all", Box::new(RunAll)),
             ("Query: Stop", Box::new(StopStatement)),
@@ -1826,6 +1841,7 @@ impl Shell {
             ("View: Value", Box::new(ToggleValue)),
             ("View: Next pane", Box::new(NextPane)),
             ("View: Switch theme", Box::new(ToggleTheme)),
+            ("Settings…", Box::new(OpenSettings)),
             ("Window: Close", Box::new(CloseWindow)),
             ("Quit", Box::new(Quit)),
             ("Tables: Filter", Box::new(FilterTree)),
@@ -2387,6 +2403,15 @@ impl Shell {
         )
     }
 
+    fn open_settings(&self, cx: &mut Context<Self>) {
+        let project = self.home.as_ref().map(|home| OpenProject {
+            name: self.name.clone(),
+            project: home.project.clone(),
+            settings: self.settings.clone(),
+        });
+        settings_window::open(project, cx);
+    }
+
     fn title(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let current = self.home.as_ref().map(|home| &home.root);
         let home_dir = std::env::home_dir();
@@ -2428,6 +2453,11 @@ impl Shell {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_finder(true, window, cx);
                         })),
+                )
+                .child(
+                    icon_button("settings", Lucide::Settings, false, cx)
+                        .tooltip_with_action("Settings", &OpenSettings, None)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                 )
                 .child(window_controls(window, cx)),
         )
@@ -2776,6 +2806,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
                 this.open_form(None, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
             .on_action(cx.listener(|this, _: &NewProject, _, cx| this.new_project(cx)))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| {
                 this.open_folder(window, cx);
