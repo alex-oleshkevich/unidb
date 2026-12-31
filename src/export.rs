@@ -17,7 +17,8 @@ use crate::db::{Cell, Column, End, Engine, Event, Row, Session};
 use crate::text::{grouped, line};
 use crate::value::{is_number, literal};
 
-pub const MAX_COPY_MEGABYTES: usize = 64;
+// The text stays in this process, and every paste takes twice its size once more
+pub const MAX_COPY_MEGABYTES: usize = 32;
 const MAX_SHEET_ROWS: usize = 1_048_576;
 // A sheet shows no more digits of a number than these
 const SHEET_DIGITS: usize = 15;
