@@ -58,8 +58,8 @@ change that hash.
 
 ## Pull requests and releases
 
-- Work on a `t3/<name>` branch off `master`. CI (`.github/workflows/ci.yml`) checks Linux and
-  macOS on every pull request.
+- Work on a `t3/<name>` branch off `master`. CI (`.github/workflows/ci.yml`) checks Linux on
+  every pull request; macOS is built and tested on a release tag only.
 - A release is the `version` in `Cargo.toml` and `Cargo.lock`, tagged
   `v<version>` on `master`: the same workflow builds both archives and publishes the GitHub
   release. A `-` in the tag marks a prerelease.

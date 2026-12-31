@@ -1,3 +1,6 @@
+// The peak of the memory is read from /proc
+#![cfg(target_os = "linux")]
+
 use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader};
 
@@ -13,7 +16,6 @@ const MAX_MEGABYTES: usize = 300;
 // WHEN they are exported to CSV and to XLSX at the same time
 // THEN the CSV holds every row
 // AND the program never took 300 MB
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_million_rows_stay_out_of_memory() {
     let dir = tempfile::tempdir().unwrap();
