@@ -751,6 +751,16 @@ impl Shell {
             window,
             |this, dialog, event: &DialogEvent<Option<Password>>, window, cx| {
                 this.close_overlay(window, cx);
+                if let DialogEvent::Closed = event {
+                    let connection_id = dialog.read(cx).connection.connection_id.clone();
+                    for tab in &this.tabs {
+                        if let OpenTab::Table(tab) = tab
+                            && tab.read(cx).connection.connection_id == connection_id
+                        {
+                            tab.update(cx, |tab, _| tab.refused());
+                        }
+                    }
+                }
                 if let DialogEvent::Done(password) = event {
                     // The password goes only to what the dialog showed
                     let approved = &dialog.read(cx).connection;

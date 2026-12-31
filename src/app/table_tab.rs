@@ -53,7 +53,7 @@ const STOP_AFTER: Duration = Duration::from_millis(300);
 
 enum Load {
     Idle,
-    // Back from the last run: only the user sends its query
+    // Back from the last run, or not approved yet: only the user sends its query
     Restored {
         // Pressed before the connection was approved
         is_asked: bool,
@@ -255,6 +255,12 @@ impl TableTab {
     pub fn open(&mut self) {
         if matches!(self.load, Load::Restored { .. }) {
             self.load = Load::Idle;
+        }
+    }
+
+    pub fn refused(&mut self) {
+        if let Load::Restored { is_asked } = &mut self.load {
+            *is_asked = false;
         }
     }
 
@@ -618,9 +624,9 @@ impl TableTab {
 
     fn load(&mut self, mut page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.needs_approval {
-            if let Load::Restored { is_asked } = &mut self.load {
-                *is_asked = true;
-            }
+            self.first = page;
+            self.load = Load::Restored { is_asked: true };
+            cx.notify();
             let shell = self.shell.clone();
             let connection_id = self.connection.connection_id.clone();
             window.defer(cx, move |window, cx| {
