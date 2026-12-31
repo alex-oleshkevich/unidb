@@ -10,7 +10,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
     Copy, Cut, Editor, EditorState, IndentInline, InputEvent, InputState, Paste, Position,
-    RopeExt as _, SelectAll,
+    RopeExt as _, SelectAll, TabSize,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem, ShowContextMenu};
 use gpui_kit::component::popover::Popover;
@@ -40,15 +40,15 @@ use super::suggest::{SharedCatalog, SqlCompletion, accept};
 use super::tree::engine_badge;
 use super::{CopyCell, RunAll, RunCurrent, RunStatement, Runtime, SaveQuery};
 use crate::completion::{matched, table_fix};
-use crate::db::{Access, DbError, End, Engine, Event, Session};
+use crate::db::{Access, DbError, End, Engine, Event, Limits, Session};
 use crate::files::{self, OnDisk};
 use crate::layout::{Place, SavedQuery};
 use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, NewestFile, save_query};
 use crate::secrets::Login;
+use crate::settings::{Setting, Settings};
 use crate::split::{statement_at, statements};
 use crate::text;
 
-const PAGE: usize = 1_000;
 const ALL_ROWS: usize = 100_000;
 const MAX_RESULTS: usize = 50;
 const TEXT_ROWS: usize = 10_000;
@@ -84,6 +84,7 @@ pub struct QueryTab {
     base_access: Access,
     login: Login,
     catalog: SharedCatalog,
+    settings: Entity<Settings>,
     schema: Rc<RefCell<Option<String>>>,
     shell: WeakEntity<Shell>,
     editor: Entity<EditorState>,
@@ -127,11 +128,14 @@ impl QueryTab {
         cx: &mut Context<Self>,
     ) -> Self {
         let schema = Rc::<RefCell<Option<String>>>::default();
-        let provider = SqlCompletion::new(entry.shared.clone(), schema.clone());
+        let settings = entry.settings.clone();
+        let provider = SqlCompletion::new(entry.shared.clone(), schema.clone(), settings.clone());
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("sql")
                 .indent_guides(false)
+                .soft_wrap(settings.read(cx).is_on(Setting::WrapLines))
+                .tab_size(tab_size(settings.read(cx)))
                 .default_value(text.to_string());
             let lsp = state.lsp_mut();
             lsp.completion_provider = Some(Rc::new(provider));
@@ -140,6 +144,16 @@ impl QueryTab {
             }));
             state
         });
+        cx.observe_in(&settings, window, |this, settings, window, cx| {
+            let settings = settings.read(cx);
+            let wraps = settings.is_on(Setting::WrapLines);
+            let tab = tab_size(settings);
+            this.editor.update(cx, |editor, cx| {
+                editor.set_soft_wrap(wraps, window, cx);
+                editor.set_tab_size(tab, cx);
+            });
+        })
+        .detach();
         cx.observe(&editor, |this, editor, cx| {
             let caret = editor.read(cx).cursor_position();
             if caret != this.caret {
@@ -178,6 +192,7 @@ impl QueryTab {
             base_access: entry.access,
             login: entry.login.clone(),
             catalog: entry.shared.clone(),
+            settings,
             schema,
             shell,
             text: editor.read(cx).value().into(),
@@ -535,7 +550,11 @@ impl QueryTab {
         self.needs_approval = entry.is_changed();
         self.catalog = entry.shared.clone();
         self.schema.replace(None);
-        let provider = SqlCompletion::new(self.catalog.clone(), self.schema.clone());
+        let provider = SqlCompletion::new(
+            self.catalog.clone(),
+            self.schema.clone(),
+            self.settings.clone(),
+        );
         self.editor.update(cx, |editor, _| {
             editor.lsp_mut().completion_provider = Some(Rc::new(provider));
         });
@@ -776,7 +795,11 @@ impl QueryTab {
         let editor = self.editor.read(cx);
         let selected = editor.selected_range();
         if selected.is_empty() {
-            self.run_current(window, cx);
+            if self.settings.read(cx).text(Setting::Run) == "file" {
+                self.run_all(window, cx);
+            } else {
+                self.run_current(window, cx);
+            }
             return;
         }
 
@@ -867,6 +890,12 @@ impl QueryTab {
             }
         }));
 
+        let settings = self.settings.read(cx);
+        let mut limits = Limits::of(settings.number(Setting::RowLimit) as usize);
+        limits.timeout = settings.seconds(Setting::StatementTimeout);
+        if let Some(hold) = settings.seconds(Setting::PausedResult) {
+            limits.hold = hold;
+        }
         let runtime = cx.global::<Runtime>().clone();
         let session = self.session.clone();
         let connection = self.connection.clone();
@@ -895,9 +924,9 @@ impl QueryTab {
 
             for (index, Statement { sql, .. }) in queue.into_iter().enumerate() {
                 let mut run = if index + 1 < count {
-                    session.run_closed(sql, PAGE)
+                    session.run_within(sql, limits.closed())
                 } else {
-                    session.run(sql, PAGE)
+                    session.run_within(sql, limits)
                 };
                 let started = this.update_in(cx, |this, window, cx| {
                     let was_stopped = matches!(
@@ -1933,5 +1962,12 @@ pub fn engine_label(engine: Engine) -> &'static str {
         Engine::Postgres => "PG",
         Engine::MySql => "MY",
         Engine::Sqlite => "SQ",
+    }
+}
+
+fn tab_size(settings: &Settings) -> TabSize {
+    TabSize {
+        tab_size: settings.number(Setting::TabSize) as usize,
+        hard_tabs: false,
     }
 }

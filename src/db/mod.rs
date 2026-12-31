@@ -247,19 +247,15 @@ async fn perform(db: &mut Db, job: Job) {
     let mut signal = cancelled.clone();
     let (done, finished) = oneshot::channel::<()>();
     let watcher = tokio::spawn(async move {
-        tokio::select! {
+        let timed_out = tokio::select! {
             biased;
             _ = finished => return false,
             // An error means the run's owner is gone, which stops the query too
-            _ = signal.wait_for(|cancelled| *cancelled) => {
-                canceller.cancel().await;
-                false
-            }
-            () = run::passed(deadline) => {
-                canceller.cancel().await;
-                true
-            }
-        }
+            _ = signal.wait_for(|cancelled| *cancelled) => false,
+            () = run::passed(deadline) => true,
+        };
+        canceller.cancel().await;
+        timed_out
     });
 
     let result = db.run(&sql, &mut sink).await;

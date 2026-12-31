@@ -227,7 +227,7 @@ fn guesses_no_place_beside_a_subquery() {
         let page = Page {
             filter: filter.into(),
             order: order.into(),
-            number: 0,
+            ..Page::default()
         };
         let error = DbError {
             message: format!("Unknown column 'state' in '{clause}'"),
@@ -329,7 +329,7 @@ async fn check(session: &Session, engine: Engine) {
             Page {
                 filter: "id > 0".into(),
                 order: "id, filter_orders.stats desc".into(),
-                number: 0,
+                ..Page::default()
             },
             "stats",
             Field::Order,

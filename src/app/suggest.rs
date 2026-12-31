@@ -15,6 +15,7 @@ use crate::catalog::{Catalog, Table};
 use crate::completion::{Completions, ItemKind, complete};
 use crate::db::Engine;
 use crate::filter::complete_field;
+use crate::settings::{Setting, Settings};
 
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 
@@ -23,15 +24,21 @@ pub type SharedCatalog = Rc<RefCell<Option<(Engine, Arc<Catalog>)>>>;
 pub struct SqlCompletion {
     shared: SharedCatalog,
     schema: Rc<RefCell<Option<String>>>,
+    settings: Entity<Settings>,
     // The shared catalog as this tab's schema sees it
     adapted: RefCell<Option<(Arc<Catalog>, Arc<Catalog>)>>,
 }
 
 impl SqlCompletion {
-    pub fn new(shared: SharedCatalog, schema: Rc<RefCell<Option<String>>>) -> Self {
+    pub fn new(
+        shared: SharedCatalog,
+        schema: Rc<RefCell<Option<String>>>,
+        settings: Entity<Settings>,
+    ) -> Self {
         Self {
             shared,
             schema,
+            settings,
             adapted: RefCell::new(None),
         }
     }
@@ -84,11 +91,12 @@ impl CompletionProvider for SqlCompletion {
         Task::ready(Ok(CompletionResponse::Array(items)))
     }
 
-    fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        new_text == "."
-            || new_text
-                .chars()
-                .all(|next| next.is_alphanumeric() || next == '_')
+    fn is_completion_trigger(&self, _: usize, new_text: &str, cx: &mut App) -> bool {
+        let is_word = new_text
+            .chars()
+            .all(|next| next.is_alphanumeric() || next == '_');
+
+        (new_text == "." || is_word) && self.settings.read(cx).is_on(Setting::CompleteWhileTyping)
     }
 }
 
@@ -98,6 +106,7 @@ pub struct FieldCompletion {
     pub table: Table,
     pub catalog: Arc<Catalog>,
     pub was_deleted: Cell<bool>,
+    pub settings: Entity<Settings>,
 }
 
 impl CompletionProvider for FieldCompletion {
@@ -131,10 +140,10 @@ impl CompletionProvider for FieldCompletion {
         Task::ready(Ok(CompletionResponse::Array(items)))
     }
 
-    fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
+    fn is_completion_trigger(&self, _: usize, new_text: &str, cx: &mut App) -> bool {
         self.was_deleted.set(new_text.is_empty());
 
-        true
+        self.settings.read(cx).is_on(Setting::CompleteWhileTyping)
     }
 }
 

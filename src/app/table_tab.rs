@@ -33,14 +33,15 @@ use super::result::{duration, grouped};
 use super::shell::{Entry, Shell};
 use super::suggest::{FieldCompletion, SharedCatalog, accept};
 use super::{CopyCell, NextPage, PreviousPage, ReloadRows, Runtime};
-use crate::browse::{Field, PAGE_ROWS, Page, PageSql, identity, next_order, sorted};
+use crate::browse::{Field, Page, PageSql, identity, next_order, sorted};
 use crate::catalog::{Catalog, ObjectKind, Table};
 use crate::completion::matched;
-use crate::db::{Access, Cell as Value, Column, DbError, End, Event, Row, Run, Session};
+use crate::db::{Access, Cell as Value, Column, DbError, End, Event, Limits, Row, Run, Session};
 use crate::filter::{Mistake, mistake, pasted};
 use crate::layout::SavedTable;
 use crate::project::Connection;
 use crate::secrets::Login;
+use crate::settings::{Setting, Settings};
 use crate::value::{Link, Relations, links, relations, value_sql};
 
 const MESSAGE_CHARS: usize = 2_000;
@@ -82,6 +83,7 @@ pub struct TableTab {
     needs_approval: bool,
     catalog: SharedCatalog,
     reader: SharedReader,
+    settings: Entity<Settings>,
     shell: WeakEntity<Shell>,
     pub grid: Entity<TableState<Grid>>,
     // The foreign keys of this table in the catalog they come from
@@ -136,6 +138,7 @@ impl TableTab {
             needs_approval: entry.is_changed(),
             catalog: entry.shared.clone(),
             reader: entry.reader.clone(),
+            settings: entry.settings.clone(),
             shell,
             grid,
             links: None,
@@ -198,7 +201,7 @@ impl TableTab {
         let first = Page {
             filter: saved.filter,
             order: saved.order,
-            number: 0,
+            ..Page::default()
         };
         let mut this = Self::new(table, first, entry, shell, window, cx);
         this.load = Load::Restored;
@@ -307,7 +310,7 @@ impl TableTab {
         let Some(shown) = &self.shown else {
             return Vec::new();
         };
-        let first = shown.page.number * PAGE_ROWS;
+        let first = shown.page.first_row();
         let range = if shown.rows == 0 {
             "0 rows".to_string()
         } else {
@@ -421,6 +424,7 @@ impl TableTab {
                 table: self.table.clone(),
                 catalog: catalog.clone(),
                 was_deleted: Cell::new(false),
+                settings: self.settings.clone(),
             };
             self.field(field).update(cx, |field, _| {
                 field.lsp_mut().completion_provider = Some(Rc::new(provider));
@@ -470,6 +474,7 @@ impl TableTab {
             filter: self.filter.read(cx).value().to_string(),
             order: self.order.read(cx).value().to_string(),
             number,
+            rows: self.sent_page().rows,
         }
     }
 
@@ -540,12 +545,12 @@ impl TableTab {
         let page = Page {
             filter: self.sent_page().filter.clone(),
             order,
-            number: 0,
+            ..Page::default()
         };
         self.load(page, window, cx);
     }
 
-    fn load(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    fn load(&mut self, mut page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.needs_approval {
             let shell = self.shell.clone();
             let connection_id = self.connection.connection_id.clone();
@@ -558,6 +563,16 @@ impl TableTab {
             });
             return;
         }
+
+        // The same rows stay on the screen when the size of a page has changed
+        let settings = self.settings.read(cx);
+        let rows = settings.number(Setting::PageRows) as usize;
+        page.number = page.first_row() / rows;
+        page.rows = rows;
+        let limits = Limits {
+            timeout: settings.seconds(Setting::StatementTimeout),
+            ..Limits::of(page.rows + 1).closed()
+        };
 
         // Its rows must not replace what this request shows, not even an error
         self._load = None;
@@ -623,7 +638,7 @@ impl TableTab {
         let login = self.login.clone();
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
             let text = sql.text.clone();
-            let run = |session: &Session| session.run_closed(text, PAGE_ROWS + 1);
+            let run = |session: &Session| session.run_within(text, limits);
             let result = read(reader, runtime, connection, login, run).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok((columns, rows)) => {
@@ -654,8 +669,8 @@ impl TableTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let has_next = rows.len() > PAGE_ROWS;
-        rows.truncate(PAGE_ROWS);
+        let has_next = rows.len() > page.rows;
+        rows.truncate(page.rows);
         let hidden = identity(&self.table, self.connection.target.engine()).len();
         let own = columns.len().saturating_sub(hidden);
         columns.truncate(own);
@@ -678,7 +693,7 @@ impl TableTab {
             let delegate = grid.delegate_mut();
             delegate.headers = headers;
             delegate.sorted = sorted;
-            delegate.first_row = page.number * PAGE_ROWS;
+            delegate.first_row = page.first_row();
             delegate.set_columns(columns);
             delegate.push(rows);
             delegate.is_done = true;

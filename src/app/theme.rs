@@ -5,6 +5,8 @@ use gpui_kit::component::{Theme, ThemeMode, oklch};
 use gpui_kit::{App, Global, Hsla, SharedString, Window, WindowAppearance, px, transparent_black};
 use rever_ui::{Palette, apply_theme};
 
+use crate::settings::{Setting, Settings};
+
 const UI_FONTS: [&str; 5] = [
     "Inter",
     "Adwaita Sans",
@@ -62,10 +64,15 @@ impl Colors {
     }
 }
 
+// How the program looks is one for all windows
+pub struct User(pub Settings);
+
+impl Global for User {}
+
 pub fn follow(window: &mut Window, cx: &mut App) {
-    apply(mode_of(window.appearance()), cx);
+    apply(mode_of(window.appearance(), cx), cx);
     window
-        .observe_window_appearance(|window, cx| apply(mode_of(window.appearance()), cx))
+        .observe_window_appearance(|window, cx| apply(mode_of(window.appearance(), cx), cx))
         .detach();
 }
 
@@ -78,7 +85,16 @@ pub fn toggle(cx: &mut App) {
     apply(next, cx);
 }
 
-fn mode_of(appearance: WindowAppearance) -> ThemeMode {
+fn mode_of(appearance: WindowAppearance, cx: &App) -> ThemeMode {
+    let chosen = cx
+        .try_global::<User>()
+        .map(|user| user.0.text(Setting::Theme));
+    match chosen.as_deref() {
+        Some("light") => return ThemeMode::Light,
+        Some("dark") => return ThemeMode::Dark,
+        _ => {}
+    }
+
     match appearance {
         WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
         WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
@@ -99,10 +115,22 @@ fn apply(mode: ThemeMode, cx: &mut App) {
             .find(|name| installed.iter().any(|font| font == *name))
             .map(|name| SharedString::from(name.to_string()))
     };
-    let ui_font = first(&UI_FONTS);
-    let code_font = first(&CODE_FONTS);
+    let settings = cx
+        .try_global::<User>()
+        .map(|user| user.0.clone())
+        .unwrap_or_default();
+    let chosen = |setting| first(&[settings.text(setting).as_str()]);
+    let ui_font = chosen(Setting::UiFont).or_else(|| first(&UI_FONTS));
+    let code_font = chosen(Setting::CodeFont).or_else(|| first(&CODE_FONTS));
+    let size = |setting| px(settings.number(setting) as f32);
 
-    apply_theme(mode, palette, px(14.), px(13.), cx);
+    apply_theme(
+        mode,
+        palette,
+        size(Setting::UiSize),
+        size(Setting::CodeSize),
+        cx,
+    );
 
     // Theme::change inside apply_theme reloads every colour, so these go in a second update
     Theme::update(cx, |theme| {

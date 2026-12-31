@@ -36,7 +36,7 @@ fn page(filter: &str, order: &str) -> Page {
     Page {
         filter: filter.into(),
         order: order.into(),
-        number: 0,
+        ..Page::default()
     }
 }
 

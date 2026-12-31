@@ -28,6 +28,9 @@ pub fn open(opened: Opened, claim: Claim, cx: &mut App) {
         return;
     }
 
+    if opened.project.is_some() {
+        cx.set_global(theme::User(opened.settings()));
+    }
     let options = rever_ui::window_options(APP_ID, &opened.name, cx);
     gpui_kit::open_window(options, cx, move |window, cx| {
         theme::follow(window, cx);

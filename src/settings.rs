@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -366,6 +367,13 @@ impl Settings {
             Value::Number(number) => number,
             Value::Switch(_) | Value::Text(_) => 0,
         }
+    }
+
+    // None for 0
+    pub fn seconds(&self, setting: Setting) -> Option<Duration> {
+        let seconds = self.number(setting);
+
+        (seconds > 0).then(|| Duration::from_secs(seconds.into()))
     }
 
     pub fn text(&self, setting: Setting) -> String {

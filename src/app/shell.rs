@@ -56,6 +56,7 @@ use crate::layout::{Layout, LayoutFile, SavedPanel, SavedTab};
 use crate::local::{Approval, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, Project};
 use crate::secrets::Login;
+use crate::settings::Settings;
 use crate::value::Related;
 
 const MESSAGE_CHARS: usize = 500;
@@ -86,6 +87,7 @@ pub struct Entry {
     pub schema: Schema,
     pub shared: SharedCatalog,
     pub reader: SharedReader,
+    pub settings: Entity<Settings>,
     approval: Option<Approval>,
 }
 
@@ -95,8 +97,10 @@ impl Entry {
         password: Option<Password>,
         approval: Option<Approval>,
         access: Access,
+        settings: Entity<Settings>,
     ) -> Self {
         Self {
+            settings,
             login: Login::of(&connection, password),
             connection,
             access,
@@ -159,6 +163,7 @@ struct Tight {
 
 pub struct Shell {
     name: SharedString,
+    pub settings: Entity<Settings>,
     entries: Vec<Entry>,
     queries: Vec<PathBuf>,
     home: Option<Home>,
@@ -199,6 +204,7 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(opened: Opened, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = cx.new(|_| opened.settings());
         let (layout_file, layout, problem) = match opened.layout {
             Some((file, Ok(layout))) => (Some(file), layout, None),
             // The file may hold text the user never saved, so nothing is written over it
@@ -286,12 +292,19 @@ impl Shell {
                         (Some(Approval::new(&connection, access)), access)
                     }
                 };
-                Entry::new(connection, opened.password.clone(), approval, access)
+                Entry::new(
+                    connection,
+                    opened.password.clone(),
+                    approval,
+                    access,
+                    settings.clone(),
+                )
             })
             .collect();
 
         let mut this = Self {
             name: opened.name.into(),
+            settings,
             entries,
             queries: opened.queries,
             home,
@@ -1109,7 +1122,13 @@ impl Shell {
                     }
                 };
 
-                let entry = Entry::new(connection, password.clone(), None, access);
+                let entry = Entry::new(
+                    connection,
+                    password.clone(),
+                    None,
+                    access,
+                    this.settings.clone(),
+                );
                 let connection_id = &entry.connection.connection_id;
                 let existing = this
                     .entries
