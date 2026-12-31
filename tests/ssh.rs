@@ -271,6 +271,34 @@ async fn accounts_follow_the_destination() {
     assert_eq!(seen.len(), count, "{seen:?}");
 }
 
+// A typed database password stays with the server it was typed for.
+// GIVEN a login with a typed password that was used behind one host
+// WHEN the config sends the same name to another host, and then the user types another password
+// THEN the first one is not given there, and the other one is
+#[test]
+fn a_typed_database_password_does_not_follow_the_config() {
+    let connection = through(Some(bastion(SignIn::Agent)));
+    let end = |host: &str| Destination {
+        user: "deploy".into(),
+        host: host.into(),
+        port: 22,
+        jump: None,
+    };
+    let (first, second) = (end("10.0.0.1"), end("10.0.0.2"));
+    let given = |login: &Login, to: &Destination| {
+        let password = login.password(&Memory::default(), Some(to)).unwrap();
+        password.map(|password| password.expose_secret().to_string())
+    };
+    let login = Login::through(&connection, Some("typed".into()), None, None);
+
+    assert_eq!(given(&login, &first).as_deref(), Some("typed"));
+    assert_eq!(given(&login.clone(), &second), None);
+    assert_eq!(given(&login, &first).as_deref(), Some("typed"));
+
+    let login = login.with_password("other".into());
+    assert_eq!(given(&login, &second).as_deref(), Some("other"));
+}
+
 // A project file does not start ssh by itself: a config can run a command for a host.
 // GIVEN a config that leaves a mark when ssh reads it, and a connection through SSH
 // WHEN its passwords are looked for before and after the user agreed to the host

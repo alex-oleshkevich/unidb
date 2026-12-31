@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -37,7 +37,8 @@ pub trait Keyring: Send + Sync {
 
 #[derive(Clone, Debug)]
 enum Source {
-    Given(Password),
+    // With the end of the tunnel it was first used at: the user's config can move it
+    Given(Password, Arc<OnceLock<Destination>>),
     // The one the login was made with: the kind is a part of the account, and changing the kind
     // does not change who signs in
     Stored(Box<Connection>),
@@ -64,7 +65,7 @@ impl Login {
         Self {
             source: password.map_or_else(
                 || Source::Stored(Box::new(connection.clone())),
-                Source::Given,
+                |password| Source::Given(password, Arc::default()),
             ),
             link: connection
                 .ssh
@@ -76,14 +77,14 @@ impl Login {
     // The way stays: only the server has refused
     pub fn with_password(&self, password: Password) -> Self {
         Self {
-            source: Source::Given(password),
+            source: Source::Given(password, Arc::default()),
             link: self.link.clone(),
         }
     }
 
     pub fn given(&self) -> Option<&Password> {
         match &self.source {
-            Source::Given(password) => Some(password),
+            Source::Given(password, _) => Some(password),
             Source::Stored(_) => None,
         }
     }
@@ -94,7 +95,11 @@ impl Login {
         destination: Option<&Destination>,
     ) -> Result<Option<Password>, SecretError> {
         match &self.source {
-            Source::Given(password) => Ok(Some(password.clone())),
+            Source::Given(password, used_at) => {
+                let is_there =
+                    destination.is_none_or(|to| used_at.get_or_init(|| to.clone()) == to);
+                Ok(is_there.then(|| password.clone()))
+            }
             Source::Stored(connection) => keyring.get(&connection.keyring_account(destination)),
         }
     }
