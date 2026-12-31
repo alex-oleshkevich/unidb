@@ -102,6 +102,7 @@ fn open_queries(file: &str, queries: &[(&str, &str)], cx: &mut TestAppContext) -
             known,
             local,
         }),
+        layout: None,
     };
 
     show(opened, root, data, runtime, cx)

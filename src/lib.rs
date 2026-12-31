@@ -5,6 +5,7 @@ pub mod completion;
 pub mod db;
 mod files;
 pub mod filter;
+pub mod layout;
 pub mod local;
 pub mod project;
 pub mod secrets;

@@ -31,6 +31,7 @@ use gpui_kit::{App, Global, KeyBinding, px, size};
 use rever_ui::Metrics;
 
 use crate::db::{Access, Password, Target, Tls};
+use crate::layout::{Layout, LayoutFile};
 use crate::local::{AlreadyOpen, Approval, Claim, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
 use crate::secrets::{Keyring, Login, SecretError, SystemKeyring};
@@ -99,6 +100,8 @@ pub struct Opened {
     pub scratchpad: PathBuf,
     // None for a database opened by its address
     pub project: Option<OpenedProject>,
+    // None when nothing is to be restored, or kept for the next time
+    pub layout: Option<(LayoutFile, Result<Layout>)>,
 }
 
 pub struct OpenedProject {
@@ -130,7 +133,22 @@ impl Opened {
                 known,
                 local,
             }),
+            layout: None,
         })
+    }
+
+    // The tabs are read under the claim: the window that had it may have just written them
+    pub fn claim(&mut self) -> Result<Claim> {
+        let claim = Claim::new(&self.scratchpad)?;
+        if let Some(opened) = &self.project
+            && opened.state.settings.restore_tabs
+        {
+            let file = opened.local.layout(&opened.known.project_id);
+            let layout = file.read(&self.scratchpad);
+            self.layout = Some((file, layout));
+        }
+
+        Ok(claim)
     }
 
     // This folder if it is a project, else the project opened last, else a new one
@@ -163,6 +181,7 @@ impl Opened {
             queries: Vec::new(),
             password,
             project: None,
+            layout: None,
         })
     }
 
@@ -255,13 +274,13 @@ fn store_login(
     }
 }
 
-pub fn run(opened: Opened) -> Result<()> {
+pub fn run(mut opened: Opened) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()?;
     let handle = runtime.handle().clone();
-    let claim = match Claim::new(&opened.scratchpad) {
+    let claim = match opened.claim() {
         Ok(claim) => Some(claim),
         Err(error) if error.is::<AlreadyOpen>() => None,
         Err(error) => return Err(error),

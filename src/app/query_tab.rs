@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
@@ -41,6 +42,7 @@ use super::{CopyCell, RunAll, RunCurrent, RunStatement, Runtime, SaveQuery};
 use crate::completion::{matched, table_fix};
 use crate::db::{Access, DbError, End, Engine, Event, Session};
 use crate::files::OnDisk;
+use crate::layout::{Place, SavedQuery};
 use crate::project::{
     Connection, ConnectionKind, MAX_QUERY_MEGABYTES, replace_capped, replace_file,
 };
@@ -87,6 +89,7 @@ pub struct QueryTab {
     schema: Rc<RefCell<Option<String>>>,
     shell: WeakEntity<Shell>,
     editor: Entity<EditorState>,
+    text: Arc<str>,
     saved: SharedString,
     is_dirty: bool,
     needs_approval: bool,
@@ -177,6 +180,7 @@ impl QueryTab {
             catalog: entry.shared.clone(),
             schema,
             shell,
+            text: editor.read(cx).value().into(),
             saved: editor.read(cx).value(),
             editor,
             is_dirty: false,
@@ -197,6 +201,52 @@ impl QueryTab {
             _fix: None,
             _clock: None,
             _autosave: None,
+        }
+    }
+
+    pub fn restored(
+        saved: SavedQuery,
+        scratchpad: &Path,
+        entry: &Entry,
+        shell: WeakEntity<Shell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (title, source) = match saved.place {
+            Place::Untitled(title) => (title.into(), Source::Untitled),
+            Place::File(path) => (file_title(&path), Source::File(path)),
+            Place::Scratchpad => (
+                "Scratchpad".into(),
+                Source::Scratchpad(scratchpad.to_path_buf()),
+            ),
+        };
+        let mut this = Self::new(title, source, &saved.text, entry, shell, window, cx);
+        if let Some(saved) = saved.saved {
+            this.saved = saved.into();
+            this.is_dirty = *this.saved != *this.text;
+        }
+        let caret = Position::new(saved.line, saved.column);
+        this.editor.update(cx, |editor, cx| {
+            editor.set_cursor_position(caret, window, cx);
+        });
+
+        this
+    }
+
+    pub fn as_saved(&self) -> SavedQuery {
+        let (place, text) = match &self.source {
+            Source::Untitled => (Place::Untitled(self.title.to_string()), self.text.clone()),
+            Source::File(path) => (Place::File(path.clone()), self.text.clone()),
+            // It has a file of its own
+            Source::Scratchpad(_) => (Place::Scratchpad, Arc::default()),
+        };
+        SavedQuery {
+            connection_id: self.connection.connection_id.clone(),
+            place,
+            text,
+            saved: self.is_dirty().then(|| self.saved.clone().into()),
+            line: self.caret.line,
+            column: self.caret.character,
         }
     }
 
@@ -222,11 +272,11 @@ impl QueryTab {
                 cx.notify();
             }
         }
-        let is_dirty = self.editor.read(cx).value() != self.saved;
-        if is_dirty != self.is_dirty {
-            self.is_dirty = is_dirty;
-            cx.notify();
-        }
+        let text = self.editor.read(cx).value();
+        let is_dirty = text != self.saved;
+        self.is_dirty = is_dirty;
+        self.text = text.into();
+        cx.notify();
         if is_dirty && matches!(self.source, Source::Scratchpad(_)) {
             self._autosave = Some(cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(AUTOSAVE).await;

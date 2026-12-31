@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::actions::Confirm;
@@ -22,8 +23,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, px,
 };
 use rever_ui::{
-    Palette, Panel, Panels, Side, WorkbenchState, empty_state, icon_button, panel_head, picker,
-    status_bar, text_button, title_bar, workbench,
+    Palette, Panel, Panels, PanelsChanged, Side, WorkbenchState, empty_state, icon_button,
+    panel_head, picker, status_bar, text_button, title_bar, workbench,
 };
 
 use super::connection_form::{ConnectionForm, FormEvent};
@@ -46,10 +47,12 @@ use super::{
     SaveQuery, ShowValue, StopStatement, ToggleTheme, ToggleTree, ToggleValue, save_to_project,
     windows,
 };
+use crate::browse::Page;
 use crate::catalog::{Catalog, Table};
 use crate::completion::quoted;
 use crate::db::{Access, DbError, Password, Target};
 use crate::files;
+use crate::layout::{Layout, LayoutFile, SavedPanel, SavedTab};
 use crate::local::{Approval, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, Project};
 use crate::secrets::Login;
@@ -58,6 +61,7 @@ use crate::value::Related;
 const MESSAGE_CHARS: usize = 500;
 const PATH_CHARS: usize = 28;
 const ROW_HEIGHT: f32 = 26.;
+const SAVE_LAYOUT: Duration = Duration::from_secs(1);
 const QUERIES_MAX_HEIGHT: f32 = 220.;
 // Narrower than this the tree gives its place to the right panel
 const BESIDE_PANEL_WIDTH: f32 = 940.;
@@ -176,6 +180,13 @@ pub struct Shell {
     untitled: usize,
     workbench: Entity<WorkbenchState>,
     tight: Option<Tight>,
+    // None when the tabs of this window are not kept
+    layout_file: Option<LayoutFile>,
+    layout: Option<Layout>,
+    layout_number: u64,
+    waits_to_save: bool,
+    // Tabs of a project that has no connection to show them in
+    unplaced: Vec<SavedTab>,
     value_panel: Entity<ValuePanel>,
     focus: FocusHandle,
     tree_focus: FocusHandle,
@@ -184,20 +195,33 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(opened: Opened, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let panel = |open, size| Panel {
-            open,
-            size: px(size),
+        let (layout_file, layout, problem) = match opened.layout {
+            Some((file, Ok(layout))) => (Some(file), layout, None),
+            // The file may hold text the user never saved, so nothing is written over it
+            Some((_, Err(error))) => (None, Layout::default(), Some(format!("{error:#}"))),
+            None => (None, Layout::default(), None),
+        };
+        let panel = |saved: SavedPanel| Panel {
+            open: saved.is_open,
+            size: px(saved.size),
         };
         let workbench = cx.new(|cx| {
             WorkbenchState::new(
                 Panels {
-                    left: panel(true, 252.),
-                    bottom: panel(false, 200.),
-                    right: panel(false, 372.),
+                    left: panel(layout.tree),
+                    bottom: Panel {
+                        open: false,
+                        size: px(200.),
+                    },
+                    right: panel(layout.value),
                 },
                 cx,
             )
         });
+        cx.subscribe(&workbench, |this, _, _: &PanelsChanged, cx| {
+            this.save_layout_later(cx);
+        })
+        .detach();
 
         let tree = cx.new(|cx| TreeState::new(cx));
         cx.subscribe_in(&tree, window, Self::on_tree_event).detach();
@@ -277,6 +301,11 @@ impl Shell {
             untitled: 0,
             workbench,
             tight: None,
+            layout_file,
+            layout: None,
+            layout_number: 0,
+            waits_to_save: false,
+            unplaced: Vec::new(),
             value_panel: {
                 let shell = cx.entity();
                 cx.new(|cx| ValuePanel::new(&shell, window, cx))
@@ -285,11 +314,16 @@ impl Shell {
             tree_focus: cx.focus_handle(),
             frame_stats: std::env::var_os("UNIDB_FRAME_STATS").map(|_| Rc::default()),
         };
+        if let Some(problem) = problem {
+            this.show(problem, cx);
+        }
+        this.restore_tabs(layout, window, cx);
+        this.fit_tree(window, cx);
         if this.entries.len() == 1 {
             this.connect(0, window, cx);
             if this.home.is_none() {
                 this.open_scratchpad(window, cx);
-            } else if !this.entries[0].is_changed() {
+            } else if this.tabs.is_empty() && !this.entries[0].is_changed() {
                 this.new_query(0, window, cx);
             }
         }
@@ -297,6 +331,129 @@ impl Shell {
         this.build_queries(cx);
 
         this
+    }
+
+    fn restore_tabs(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
+        self.untitled = layout.untitled;
+        if self.entries.is_empty() {
+            self.unplaced = layout.tabs;
+            return;
+        }
+
+        for (place, saved) in layout.tabs.into_iter().enumerate() {
+            let index = self.index_of(saved.connection_id());
+            let shell = cx.weak_entity();
+            let tab = match saved {
+                SavedTab::Query(saved) => {
+                    // The text outlives its connection
+                    let entry = &self.entries[index.unwrap_or(0)];
+                    let scratchpad = &self.scratchpad;
+                    OpenTab::Query(
+                        cx.new(|cx| {
+                            QueryTab::restored(saved, scratchpad, entry, shell, window, cx)
+                        }),
+                    )
+                }
+                SavedTab::Table(saved) => {
+                    let Some(index) = index else {
+                        continue;
+                    };
+                    let entry = &self.entries[index];
+                    OpenTab::Table(cx.new(|cx| TableTab::restored(saved, entry, shell, window, cx)))
+                }
+            };
+            if place <= layout.active {
+                self.active = self.tabs.len();
+            }
+            self.push_tab(tab, cx);
+        }
+        // A table that takes the focus reads its rows
+        match self.tabs.get(self.active) {
+            Some(tab @ OpenTab::Query(_)) => tab.focus(window, cx),
+            Some(OpenTab::Table(_)) | None => self.focus.focus(window, cx),
+        }
+    }
+
+    fn push_tab(&mut self, tab: OpenTab, cx: &mut Context<Self>) {
+        match &tab {
+            OpenTab::Query(tab) => cx.observe(tab, |this, _, cx| this.tab_changed(cx)),
+            OpenTab::Table(tab) => cx.observe(tab, |this, _, cx| this.tab_changed(cx)),
+        }
+        .detach();
+        self.tabs.push(tab);
+    }
+
+    fn tab_changed(&mut self, cx: &mut Context<Self>) {
+        self.save_layout_later(cx);
+        cx.notify();
+    }
+
+    fn save_layout_later(&mut self, cx: &mut Context<Self>) {
+        if self.layout_file.is_none() || self.waits_to_save {
+            return;
+        }
+
+        self.waits_to_save = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_LAYOUT).await;
+            let work = this.update(cx, |this, cx| {
+                this.waits_to_save = false;
+                let file = this.layout_file.clone()?;
+                let layout = this.current_layout(cx);
+                if this.layout.as_ref() == Some(&layout) {
+                    return None;
+                }
+                this.layout = Some(layout.clone());
+                this.layout_number += 1;
+                let number = this.layout_number;
+                Some(cx.background_spawn(async move { file.write(number, &layout) }))
+            });
+            let Ok(Some(work)) = work else {
+                return;
+            };
+            if let Err(error) = work.await {
+                this.update(cx, |this, cx| {
+                    this.layout = None;
+                    this.show(format!("{error:#}"), cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    // True when the next start brings every tab back
+    fn save_layout(&mut self, cx: &App) -> bool {
+        let Some(file) = self.layout_file.clone() else {
+            return false;
+        };
+
+        self.layout_number += 1;
+        file.write(self.layout_number, &self.current_layout(cx))
+            .is_ok()
+    }
+
+    fn current_layout(&self, cx: &App) -> Layout {
+        let panels = self.workbench.read(cx).panels();
+        let is_hidden = self
+            .tight
+            .as_ref()
+            .is_some_and(|tight| tight.tree_comes_back);
+        let tabs = self.tabs.iter().map(|tab| tab.saved(cx));
+
+        Layout {
+            tabs: tabs.chain(self.unplaced.iter().cloned()).collect(),
+            active: self.active,
+            untitled: self.untitled,
+            tree: SavedPanel {
+                is_open: panels.left.open || is_hidden,
+                size: panels.left.size.into(),
+            },
+            value: SavedPanel {
+                is_open: panels.right.open,
+                size: panels.right.size.into(),
+            },
+        }
     }
 
     fn connect(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1166,7 +1323,7 @@ impl Shell {
             return;
         }
 
-        self.add_table(index, table, String::new(), window, cx);
+        self.add_table(index, table, Page::default(), window, cx);
     }
 
     // The user's own filter in an open tab stays: another row opens another tab
@@ -1203,7 +1360,13 @@ impl Shell {
         });
         match open {
             Some(open) => self.activate(open, window, cx),
-            None => self.add_table(index, table, related.filter.clone(), window, cx),
+            None => {
+                let first = Page {
+                    filter: related.filter.clone(),
+                    ..Page::default()
+                };
+                self.add_table(index, table, first, window, cx);
+            }
         }
     }
 
@@ -1211,15 +1374,14 @@ impl Shell {
         &mut self,
         index: usize,
         table: Table,
-        filter: String,
+        first: Page,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let entry = &self.entries[index];
         let shell = cx.weak_entity();
-        let tab = cx.new(|cx| TableTab::new(table, filter, entry, shell, window, cx));
-        cx.observe(&tab, |_, _, cx| cx.notify()).detach();
-        self.tabs.push(OpenTab::Table(tab));
+        let tab = cx.new(|cx| TableTab::new(table, first, entry, shell, window, cx));
+        self.push_tab(OpenTab::Table(tab), cx);
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
@@ -1452,11 +1614,12 @@ impl Shell {
     }
 
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let is_kept = self.save_layout(cx);
         let unsaved: Vec<String> = self
             .tabs
             .iter()
             .filter_map(|tab| {
-                let is_unsaved = tab.flush(cx).is_err() || tab.is_dirty(cx);
+                let is_unsaved = tab.flush(cx).is_err() || (tab.is_dirty(cx) && !is_kept);
                 is_unsaved.then(|| tab.title(cx).to_string())
             })
             .collect();
@@ -1667,13 +1830,16 @@ impl Shell {
         let entry = &self.entries[index];
         let shell = cx.weak_entity();
         let tab = cx.new(|cx| QueryTab::new(title, source, text, entry, shell, window, cx));
-        cx.observe(&tab, |_, _, cx| cx.notify()).detach();
-        self.tabs.push(OpenTab::Query(tab));
+        self.push_tab(OpenTab::Query(tab), cx);
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = index;
+        self.save_layout_later(cx);
+        if let Some(OpenTab::Table(tab)) = self.tabs.get(index) {
+            tab.update(cx, |tab, _| tab.open());
+        }
         self.focus_behind(window, cx, |this, window, cx| match this.tabs.get(index) {
             Some(tab) => tab.focus(window, cx),
             None => this.focus.focus(window, cx),
@@ -1795,6 +1961,7 @@ impl Shell {
             .iter()
             .position(|tab| tab.entity_id() == active_id)
             .unwrap_or(0);
+        self.save_layout_later(cx);
         cx.notify();
     }
 

@@ -8,6 +8,7 @@ use super::shell::Entry;
 use super::table_tab::TableTab;
 use crate::catalog::ObjectKind;
 use crate::db::Access;
+use crate::layout::SavedTab;
 use crate::project::Connection;
 
 #[derive(Clone, PartialEq)]
@@ -85,6 +86,13 @@ impl OpenTab {
 
     pub fn is_dirty(&self, cx: &App) -> bool {
         self.query().is_some_and(|tab| tab.read(cx).is_dirty())
+    }
+
+    pub fn saved(&self, cx: &App) -> SavedTab {
+        match self {
+            Self::Query(tab) => SavedTab::Query(tab.read(cx).as_saved()),
+            Self::Table(tab) => SavedTab::Table(tab.read(cx).saved()),
+        }
     }
 
     pub fn flush(&self, cx: &mut App) -> anyhow::Result<()> {
