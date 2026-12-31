@@ -188,22 +188,14 @@ fn text_literal(text: &str, engine: Engine) -> String {
         }
         // Programs before 3.50 have no unistr
         Engine::Sqlite if text.contains(['\r', '\0']) => {
-            let mut marked = text.replace('\'', "''");
-            let mut calls = String::new();
-            let mut marks = String::new();
-            for (code, sign, letter) in [(13, '\r', 'r'), (0, '\0', '0')] {
-                if !text.contains(sign) {
-                    continue;
-                }
-                let mut mark = format!("\\{letter}");
-                while text.contains(&mark) {
-                    mark.push(letter);
-                }
-                marked = marked.replace(sign, &mark);
-                calls.push_str("replace(");
-                marks.push_str(&format!(", '{mark}', char({code}))"));
-            }
-            format!("{calls}'{marked}'{marks}")
+            let escaped = text
+                .replace('\\', "\\b")
+                .replace('\r', "\\r")
+                .replace('\0', "\\0")
+                .replace('\'', "''");
+            format!(
+                r"replace(replace(replace('{escaped}', '\r', char(13)), '\0', char(0)), '\b', '\')"
+            )
         }
         _ => format!("'{}'", text.replace('\'', "''")),
     }

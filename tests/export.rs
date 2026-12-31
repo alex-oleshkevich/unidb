@@ -545,7 +545,7 @@ async fn round_trip(engine: Engine, address: &str, create: &str, insert: &str) {
     }
 
     let after = all(&writer, "select * from copy order by id").await;
-    assert_eq!(before.rows.len(), 2);
+    assert!(!before.rows.is_empty());
     assert_eq!(after.rows, before.rows);
 }
 

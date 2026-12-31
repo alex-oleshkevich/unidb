@@ -193,6 +193,7 @@ fn lists_what_a_row_points_to_and_what_points_here() {
 // GIVEN numbers and texts of three servers, a text with a backslash and one with a zero byte
 // WHEN the filter of the related row is written
 // THEN a text never turns into a number, nor a number into a text the server reads otherwise
+// AND the literal of any text stays less than three times as long
 #[test]
 fn writes_literals_that_need_no_guess() {
     let filter = |engine, cell: Cell| {
@@ -222,8 +223,14 @@ fn writes_literals_that_need_no_guess() {
     assert_eq!(filter(Engine::Sqlite, number("inf")), "b = 9e999");
     assert_eq!(
         filter(Engine::Sqlite, text("a\0b")),
-        "b = replace('a\\0b', '\\0', char(0))"
+        r"b = replace(replace(replace('a\0b', '\r', char(13)), '\0', char(0)), '\b', '\')"
     );
+
+    let hostile = format!("\\{}{}", "r".repeat(8_000), "\r".repeat(8_000));
+    for engine in [Engine::Postgres, Engine::MySql, Engine::Sqlite] {
+        let literal = filter(engine, text(&hostile));
+        assert!(literal.len() < 3 * hostile.len(), "{engine:?}");
+    }
 }
 
 // The key that is pointed to decides what counts as equal.
