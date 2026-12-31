@@ -400,8 +400,8 @@ fn an_old_row_opens_nothing_else() {
 
 // A command that could not be written waits for the next time.
 // GIVEN settings that can not be read
-// WHEN a command is written, and written again once the settings are back
-// THEN the first time fails, and then the command is in the list
+// WHEN a command is written and the history cleared, and written again once the settings are back
+// THEN both fail at first, and then the command is in the list
 #[test]
 fn a_failed_write_keeps_the_command() {
     let (_dir, local) = scratch();
@@ -412,6 +412,7 @@ fn a_failed_write_keeps_the_command() {
     history.push(command("select 1"));
 
     assert!(history.flush().is_err());
+    assert!(history.clear().is_err());
     fs::remove_file(&settings).unwrap();
     history.flush().unwrap();
 

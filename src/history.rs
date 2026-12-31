@@ -277,9 +277,8 @@ impl History {
     }
 
     pub fn clear(&self) -> Result<()> {
-        // Commands still on their way go too
         let _writer = lock(&self.writer);
-        lock(&self.queue).clear();
+        let cleared_at = now();
 
         self.with(|db, _| {
             db.execute(
@@ -288,10 +287,13 @@ impl History {
             )?;
             db.execute(
                 "insert or replace into clears (project_id, at) values (?1, ?2)",
-                params![self.project_id, now()],
+                params![self.project_id, cleared_at],
             )?;
             mark_removed(db)
         })?;
+
+        // Commands still on their way go too
+        lock(&self.queue).retain(|(came_at, _)| *came_at > cleared_at);
 
         // Here a failure is told: the texts must be gone
         clean(&self.open()?).context("the history is cleared, but its file is not cleaned")
