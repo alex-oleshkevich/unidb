@@ -1121,17 +1121,6 @@ fn open_sales(cx: &mut TestAppContext) -> (Opening, rusqlite::Connection, Histor
     (opening, table, history)
 }
 
-impl Opening {
-    // The query runs on real threads
-    fn wait_for(&self, cx: &mut TestAppContext, is_there: impl Fn(&mut Window) -> bool) {
-        let started = Instant::now();
-        while !self.with(cx, |window, _| is_there(window)) {
-            assert!(started.elapsed() < PATIENCE, "it never came");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
 // A past command comes back as text, and only the user runs it.
 // GIVEN an insert and a failed command that were run
 // WHEN the user opens the history and clicks the insert
@@ -1146,7 +1135,7 @@ fn a_past_command_opens_without_running(cx: &mut TestAppContext) {
     opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
 
     opening.with(cx, |window, cx| window.click("toggle-history", cx));
-    opening.wait_for(cx, |window| {
+    opening.wait_for("command", cx, |window| {
         window.try_find_by_label(insert).is_some() && window.try_find_by_label(failed).is_some()
     });
     let outcomes: Vec<Outcome> = history
@@ -1158,7 +1147,9 @@ fn a_past_command_opens_without_running(cx: &mut TestAppContext) {
     assert_eq!(outcomes, [Outcome::Failed, Outcome::Done]);
 
     opening.type_into("Search history", "missing", cx);
-    opening.wait_for(cx, |window| window.try_find_by_label(insert).is_none());
+    opening.wait_for("command", cx, |window| {
+        window.try_find_by_label(insert).is_none()
+    });
     opening.with(cx, |window, _| {
         assert!(window.try_find_by_label(failed).is_some());
     });
@@ -1166,13 +1157,17 @@ fn a_past_command_opens_without_running(cx: &mut TestAppContext) {
     for _ in 0.."missing".len() {
         opening.with(cx, |window, cx| window.press("backspace", cx));
     }
-    opening.wait_for(cx, |window| window.try_find_by_label(insert).is_some());
+    opening.wait_for("command", cx, |window| {
+        window.try_find_by_label(insert).is_some()
+    });
 
     opening.with(cx, |window, cx| {
         let row = window.find_by_label(insert).bounds().center();
         window.drag(row, row, cx);
     });
-    opening.wait_for(cx, |window| window.try_find_by_label("Query 1").is_some());
+    opening.wait_for("new tab", cx, |window| {
+        window.try_find_by_label("Query 1").is_some()
+    });
     let rows: i64 = table
         .query_row("select count(*) from sales", [], |row| row.get(0))
         .unwrap();
@@ -1190,14 +1185,18 @@ fn the_palette_opens_a_past_command(cx: &mut TestAppContext) {
     let insert = "insert into sales values (7)";
     opening.paste(insert, cx);
     opening.with(cx, |window, cx| window.press("secondary-enter", cx));
-    opening.wait_for(cx, |_| !history.list("").unwrap().is_empty());
+    opening.wait_for("command", cx, |_| !history.list("").unwrap().is_empty());
 
     opening.with(cx, |window, cx| window.press("secondary-k", cx));
     opening.with(cx, |window, cx| window.input("sales values", cx));
-    opening.wait_for(cx, |window| window.try_find_by_label(insert).is_some());
+    opening.wait_for("command", cx, |window| {
+        window.try_find_by_label(insert).is_some()
+    });
     opening.with(cx, |window, cx| window.press("enter", cx));
 
-    opening.wait_for(cx, |window| window.try_find_by_label("Query 1").is_some());
+    opening.wait_for("new tab", cx, |window| {
+        window.try_find_by_label("Query 1").is_some()
+    });
     let rows: i64 = table
         .query_row("select count(*) from sales", [], |row| row.get(0))
         .unwrap();
@@ -1214,7 +1213,9 @@ fn clearing_the_history_asks_once(cx: &mut TestAppContext) {
     opening.paste("select 1", cx);
     opening.with(cx, |window, cx| window.press("secondary-enter", cx));
     opening.with(cx, |window, cx| window.click("toggle-history", cx));
-    opening.wait_for(cx, |window| window.try_find_by_label("select 1").is_some());
+    opening.wait_for("command", cx, |window| {
+        window.try_find_by_label("select 1").is_some()
+    });
 
     opening.with(cx, |window, cx| window.click("clear-history", cx));
     opening.with(cx, |window, _| assert!(window.has_active_prompt()));
@@ -1224,7 +1225,9 @@ fn clearing_the_history_asks_once(cx: &mut TestAppContext) {
 
     opening.with(cx, |window, cx| window.click("clear-history", cx));
     opening.with(cx, |window, cx| window.press("enter", cx));
-    opening.wait_for(cx, |_| history.list("").unwrap().is_empty());
+    opening.wait_for("empty history", cx, |_| {
+        history.list("").unwrap().is_empty()
+    });
 }
 
 // The keyboard works on after the panels are switched.
@@ -1277,11 +1280,11 @@ fn only_the_palette_shows_past_commands(cx: &mut TestAppContext) {
     let (opening, _table, history) = open_sales(cx);
     opening.paste("select 41", cx);
     opening.press("secondary-enter", cx);
-    opening.wait_for(cx, |_| !history.list("").unwrap().is_empty());
+    opening.wait_for("command", cx, |_| !history.list("").unwrap().is_empty());
 
     opening.press("secondary-k", cx);
     opening.with(cx, |window, cx| window.input("select 41", cx));
-    opening.wait_for(cx, |window| {
+    opening.wait_for("command", cx, |window| {
         let palette = window.within("palette");
         !palette.find_all_by_label("select 41").is_empty()
     });
