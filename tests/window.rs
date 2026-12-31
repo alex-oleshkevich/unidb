@@ -535,7 +535,7 @@ fn a_second_address_brings_no_certificates_of_the_first(cx: &mut TestAppContext)
 }
 
 impl Opening {
-    fn wait_for(&self, what: &str, cx: &mut TestAppContext, seen: impl Fn(&Window) -> bool) {
+    fn wait_for(&self, what: &str, cx: &mut TestAppContext, seen: impl Fn(&mut Window) -> bool) {
         let started = Instant::now();
         while !self.with(cx, |window, _| seen(window)) {
             assert!(started.elapsed() < PATIENCE, "no {what}");
