@@ -341,3 +341,20 @@ async fn long_values_have_a_limit() {
     assert!(matches!(seen.rows[59][0], Cell::CutText { .. }));
     assert!(kept < 300 * 1024 * 1024, "{kept}");
 }
+
+// A text that is not UTF-8 is not taken for another one.
+// GIVEN the Latin-1 bytes of "café" stored as a text
+// WHEN they are selected
+// THEN the cell has the four bytes
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_the_bytes_of_a_broken_text() {
+    let (_dir, session) = shop(Access::ReadOnly).await;
+
+    let seen = all(&session, "select cast(x'636166e9' as text)").await;
+
+    let bytes = Cell::Bytes {
+        head: b"caf\xe9".to_vec(),
+        len: 4,
+    };
+    assert_eq!(seen.rows, [vec![bytes]]);
+}

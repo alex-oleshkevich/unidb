@@ -143,8 +143,12 @@ async fn no_format_loses_a_row() {
         assert_eq!(markdown.lines().count(), 4, "Markdown {cell:?}");
         saved(of(Format::Xlsx), &path).await.unwrap();
         let mut book: Xlsx<_> = open_workbook(&path).unwrap();
-        let sheet = book.worksheet_cells_reader("Sheet1").unwrap();
-        assert_eq!(sheet.dimensions().end, (2, 0), "XLSX {cell:?}");
+        let mut sheet = book.worksheet_cells_reader("Sheet1").unwrap();
+        let mut last = None;
+        while let Some(cell) = sheet.next_cell().unwrap() {
+            last = Some(cell.get_position());
+        }
+        assert_eq!(last, Some((2, 0)), "XLSX {cell:?}");
     }
 }
 
@@ -510,27 +514,30 @@ async fn a_stopped_export_leaves_no_file() {
 async fn round_trip(engine: Engine, address: &str, create: &str, insert: &str) {
     let writer = open(address, Access::Write).await;
     let of_copy = create.replace("source", "copy");
-    for sql in [
+    let before = [
         "drop table if exists source",
         "drop table if exists copy",
         create,
         &of_copy,
-        insert,
-    ] {
+    ];
+    for sql in before.into_iter().chain(insert.split(";\n")) {
         let seen = all(&writer, sql).await;
         assert!(seen.is_complete(), "{sql}: {:?}", seen.end);
     }
     let before = all(&writer, "select * from source order by id").await;
     let reader = open(address, Access::ReadOnly).await;
 
-    let export = of_table(
+    let mut export = of_table(
         Format::Sql,
         engine,
         before.columns.clone(),
         reader,
         "select * from source order by id",
     );
+    export.options.counter = (engine == Engine::MySql).then_some(0);
     let script = written(export).await;
+    // The program that reads the file would drop the one and end at the other
+    assert!(!script.contains(['\r', '\0']), "{script:?}");
     for place in statements(&script, engine) {
         let sql = &script[place];
         let seen = all(&writer, sql).await;
@@ -543,9 +550,11 @@ async fn round_trip(engine: Engine, address: &str, create: &str, insert: &str) {
 }
 
 // The SQL of a table puts the same rows back.
-// GIVEN a table of numbers, texts with quotes and backslashes, bytes, dates and NULLs
+// GIVEN a table of numbers, texts with quotes, backslashes and carriage returns, bytes, dates and
+// NULLs, and on MySQL a counted id of 0
 // WHEN it is exported as SQL and the SQL runs on an empty copy of the table
 // THEN both tables hold the same rows
+// AND the SQL has no character that the server's own program changes when it reads a file
 #[tokio::test(flavor = "multi_thread")]
 async fn sql_puts_the_rows_back_in_sqlite() {
     let dir = tempfile::tempdir().unwrap();
@@ -556,7 +565,7 @@ async fn sql_puts_the_rows_back_in_sqlite() {
         Engine::Sqlite,
         &format!("sqlite://{}", path.display()),
         "create table source (id integer, total real, note text, scan blob)",
-        r#"insert into source values (1, 0.1, 'it''s a \ and a "quote"', x'00ff'), (2, null, '', null)"#,
+        r#"insert into source values (1, 0.1, 'it''s a \r and a "quote"' || char(13, 10), x'00ff'), (2, null, '', null)"#,
     )
     .await;
 }
@@ -571,7 +580,7 @@ async fn sql_puts_the_rows_back_in_postgres() {
         "create table source (id int, total numeric(9, 2), ratio float8, note text, scan bytea, \
          at timestamptz, is_paid bool, tags text[], body jsonb)",
         r#"insert into source values
-           (1, 9.50, 'NaN', E'it''s a \\ and\na line', '\x00ff', now(), true, '{a,"b c"}', '{"a": 1}'),
+           (1, 9.50, 'NaN', E'it''s a \\ and\r\na line', '\x00ff', now(), true, '{a,"b c"}', '{"a": 1}'),
            (2, null, 0.1, '', null, null, false, null, null)"#,
     )
     .await;
@@ -584,20 +593,21 @@ async fn sql_puts_the_rows_back_in_mysql() {
     round_trip(
         Engine::MySql,
         &server("UNIDB_TEST_MYSQL"),
-        "create table source (id int, total decimal(9, 2), ratio double, note text, scan blob, \
+        "create table source (id int auto_increment primary key, total decimal(9, 2), ratio double, note text, scan blob, \
          at datetime, body json)",
         r#"insert into source values
-           (1, 9.50, 0.1, 'it''s a \\ and\na line', x'00ff', '2026-12-31 10:00:00', '{"a": 1}'),
-           (2, null, null, '', null, null, null)"#,
+           (1, 9.50, 0.1, 'it''s a \\ and\r\na line', x'00ff', '2026-12-31 10:00:00', '{"a": 1}'),
+           (2, null, null, '', null, null, null);
+update source set id = 0 where id = 2"#,
     )
     .await;
 }
 
 // SQL that names a column the server computes is refused when it is run again.
 // GIVEN a table with a plain column and one computed from it, on each server
-// AND on PostgreSQL an identity column
+// AND on PostgreSQL an identity column, on MySQL a counted one
 // WHEN the catalog is read
-// THEN it tells the three apart
+// THEN it tells them apart
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn knows_who_fills_a_column() {
@@ -609,7 +619,7 @@ async fn knows_who_fills_a_column() {
         let session = open(&server(variable), Access::Write).await;
         let id = match engine {
             Engine::Postgres => "id int generated always as identity",
-            Engine::MySql | Engine::Sqlite => "id int",
+            Engine::MySql | Engine::Sqlite => "id int auto_increment primary key",
         };
         all(&session, "drop table if exists filled").await;
         let created = all(
@@ -630,7 +640,7 @@ async fn knows_who_fills_a_column() {
         let first = if engine == Engine::Postgres {
             Fill::Identity
         } else {
-            Fill::Anyone
+            Fill::Counter
         };
         assert_eq!(fills, [first, Fill::Anyone, Fill::Computed, Fill::Anyone]);
     }

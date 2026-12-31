@@ -16,16 +16,17 @@ use gpui_kit::component::tree::{TreeEvent, TreeState, tree as kit_tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyView, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    PathPromptOptions, PromptButton, PromptLevel, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, px,
+    AnyView, App, AppContext as _, Context, Entity, EntityId, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
+    PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, canvas, div, px,
 };
 use rever_ui::{
     Palette, Panel, Panels, Side, WorkbenchState, empty_state, icon_button, panel_head, picker,
     status_bar, text_button, title_bar, workbench,
 };
 
+use super::clipboard::copy as copy_text;
 use super::column_order::ColumnOrder;
 use super::connection_form::{ConnectionForm, FormEvent};
 use super::controls::{heading, menu_item, normal, small, text_input};
@@ -2149,7 +2150,7 @@ impl Shell {
             let copy = |label: &'static str| {
                 let name = name.clone();
                 menu_item(label).on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                    copy_text(name.clone(), cx);
                 })
             };
 

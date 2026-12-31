@@ -18,10 +18,10 @@ use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, Anchor, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle,
-    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Point, PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, WeakEntity, Window, div, px, relative,
+    Action, Anchor, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point,
+    PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Task, WeakEntity, Window, div, px, relative,
 };
 use rever_ui::{
     Palette, disabled_option_row, icon_button, key_text, menu_entry, option_row, picker,
@@ -29,8 +29,10 @@ use rever_ui::{
 use tokio::task::JoinSet;
 
 use super::cell_menu::{
-    CellMenu, copy_items, copy_marked, focus_rows, follow, open_value, select_clicked,
+    CellMenu, copy_items, copy_marked, focus_rows, follow, menu_position, open_value,
+    select_clicked,
 };
+use super::clipboard::copy as copy_text;
 use super::controls::{menu_item, normal, segments, small, text_input};
 use super::exporter::{Asked, Exporter, NOTHING_MARKED, Scope, Wanted};
 use super::grid::{Grid, GridView};
@@ -631,7 +633,7 @@ impl QueryTab {
             copy_items(open_value(menu), &table, &exporter, row, column, cx)
         });
         let focus = table.focus_handle(cx);
-        let position = window.mouse_position();
+        let position = menu_position(&table, window, cx);
         self.menu = Some(CellMenu::open(
             focus,
             position,
@@ -673,11 +675,23 @@ impl QueryTab {
         });
     }
 
+    fn can_copy(&self, cx: &App) -> bool {
+        if self.view == View::Rows {
+            self.whole_grid(cx).is_some()
+        } else {
+            self.output.read(cx).text().len() > 0
+        }
+    }
+
     // The text of the view, and of the rows as a sheet takes them
     fn copy_result(&mut self, cx: &mut Context<Self>) {
+        if !self.can_copy(cx) {
+            return;
+        }
+
         if self.view != View::Rows {
             let text = self.output.read(cx).value().to_string();
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            copy_text(text, cx);
         } else if let Some(grid) = self.whole_grid(cx) {
             let shown = grid.read(cx).delegate().snapshot(usize::MAX);
             let options = Options::new(Format::Tabs);
@@ -1565,7 +1579,7 @@ impl QueryTab {
             )
         });
         let can_export = self.whole_grid(cx).is_some();
-        let can_copy = self.view != View::Rows || can_export;
+        let can_copy = self.can_copy(cx);
         let copy = icon_button("copy-output", IconName::Copy, false, cx)
             .tooltip("Copy")
             .disabled(!can_copy)

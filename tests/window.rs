@@ -927,7 +927,7 @@ fn the_export_form_belongs_to_one_result(cx: &mut TestAppContext) {
 
 // Hiding a column at the end of the marked cells marks no column the user did not choose.
 // GIVEN two rows marked over the columns id and note, with the column more behind them
-// WHEN note is hidden and the cells are copied
+// WHEN note is hidden from the menu that Shift+F10 opens, and the cells are copied
 // THEN the clipboard has the two ids alone
 #[gpui_kit::test]
 fn a_hidden_column_leaves_the_marked_cells(cx: &mut TestAppContext) {
@@ -940,10 +940,8 @@ fn a_hidden_column_leaves_the_marked_cells(cx: &mut TestAppContext) {
     opening.press("shift-down", cx);
     opening.press("shift-right", cx);
 
-    opening.with(cx, |window, cx| {
-        window.right_click(ElementId::from(("col-header", 2_usize)), cx);
-    });
     // The last item of the menu hides the column
+    opening.press("shift-f10", cx);
     opening.press("up", cx);
     opening.press("enter", cx);
     opening.press("secondary-c", cx);
@@ -958,6 +956,33 @@ fn a_hidden_column_leaves_the_marked_cells(cx: &mut TestAppContext) {
         thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(copied, "1\n2\n");
+}
+
+// A pinned column does not bring others between the ends of the marked cells.
+// GIVEN the columns id, note and more, and one row marked over note and more
+// WHEN more is pinned, which puts id between the two, and the cells are copied
+// THEN only the selected cell is copied
+#[gpui_kit::test]
+fn a_pinned_column_marks_no_other(cx: &mut TestAppContext) {
+    let script = "create table orders (id integer primary key, note text, more text);
+                  insert into orders values (1, 'first', 'a')";
+    let opening = open_table(script, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+    opening.press("right", cx);
+    opening.press("shift-right", cx);
+
+    // The last but one item of the menu pins the column
+    opening.press("shift-f10", cx);
+    opening.press("up", cx);
+    opening.press("up", cx);
+    opening.press("enter", cx);
+    opening.press("secondary-c", cx);
+
+    opening.with(cx, |_, _| {});
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("a"));
 }
 
 // The query "a.sql" with "select 1", open and changed to "select 12"

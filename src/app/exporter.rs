@@ -12,12 +12,13 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, IconName, h_flex, v_flex};
 use gpui_kit::{
-    Anchor, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
-    IntoElement, ParentElement as _, SharedString, Styled as _, Task, Window, div, px,
+    Anchor, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, IntoElement,
+    ParentElement as _, SharedString, Styled as _, Task, Window, div, px,
 };
 use rever_ui::{Palette, icon_button};
 
 use super::Runtime;
+use super::clipboard::Claim;
 use super::controls::{form_row, normal, segments, small, text_input};
 use super::query_tab::{CLOCK, open};
 use super::result::count;
@@ -114,6 +115,7 @@ pub struct Exporter {
     // The columns an insert may not name
     computed: Vec<String>,
     has_identity: bool,
+    counter: Option<String>,
     scopes: &'static [Scope],
     scope: Scope,
     format: Format,
@@ -153,6 +155,7 @@ impl Exporter {
             name,
             computed: Vec::new(),
             has_identity: false,
+            counter: None,
             scopes,
             scope: scopes[0],
             format: Format::Csv,
@@ -177,6 +180,10 @@ impl Exporter {
             .map(|column| column.name.clone())
             .collect();
         self.has_identity = columns.iter().any(|column| column.fill == Fill::Identity);
+        self.counter = columns
+            .iter()
+            .find(|column| column.fill == Fill::Counter)
+            .map(|column| column.name.clone());
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
@@ -197,8 +204,13 @@ impl Exporter {
         cx.notify();
     }
 
+    // The system asks for a path, or the rows are being written
+    fn is_busy(&self) -> bool {
+        self._place.is_some() || self.running.is_some()
+    }
+
     fn ask(&mut self, goal: Goal, cx: &mut Context<Self>) {
-        if self.running.is_some() {
+        if self.is_busy() {
             return;
         }
 
@@ -215,6 +227,7 @@ impl Exporter {
             has_header: self.has_header,
             null_text: self.null_text.read(cx).value().to_string(),
             overrides_identity: false,
+            counter: None,
         }
     }
 
@@ -231,6 +244,10 @@ impl Exporter {
             if order.is_empty() {
                 bail!("The server computes these columns, so no SQL can insert them");
             }
+            options.counter = self.counter.as_ref().and_then(|name| {
+                let is_counter = |place: &usize| columns[*place].name == *name;
+                order.iter().position(is_counter)
+            });
         }
 
         Ok(Job {
@@ -271,12 +288,13 @@ impl Exporter {
             let folder = folder.await.unwrap_or_default();
             let answer = cx.update(|cx| cx.prompt_for_new_path(&folder, Some(&name)));
             let answer = answer.await;
-            this.update(cx, |this, cx| match answer {
-                Ok(Ok(Some(path))) => {
-                    this.run(Place::File(path), job, cx);
+            this.update(cx, |this, cx| {
+                this._place = None;
+                match answer {
+                    Ok(Ok(Some(path))) => this.run(Place::File(path), job, cx),
+                    Ok(Err(error)) => this.fail(&format!("{error:#}"), cx),
+                    Ok(Ok(None)) | Err(_) => cx.notify(),
                 }
-                Ok(Err(error)) => this.fail(&format!("{error:#}"), cx),
-                Ok(Ok(None)) | Err(_) => {}
             })
             .ok();
         }));
@@ -288,6 +306,7 @@ impl Exporter {
             Place::File(_) => "saved",
             Place::Clipboard => "copied",
         };
+        let claim = matches!(place, Place::Clipboard).then(|| Claim::new(cx));
         let work = work(place, job, progress.clone(), cx);
         let task = cx.spawn({
             let progress = progress.clone();
@@ -297,10 +316,14 @@ impl Exporter {
                     this.running = None;
                     match result {
                         Ok(text) => {
-                            if let Some(text) = text {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            let is_there = match claim.zip(text) {
+                                Some((claim, text)) => claim.fulfil(text, cx),
+                                None => true,
+                            };
+                            if is_there {
+                                this.finished(format!("{} {verb}", count(progress.rows())), cx);
                             }
-                            this.finished(format!("{} {verb}", count(progress.rows())), cx);
+                            cx.notify();
                         }
                         Err(error) => this.fail(&format!("{error:#}"), cx),
                     }
@@ -354,13 +377,14 @@ impl Exporter {
             Ok(job) => job,
             Err(error) => return self.fail(&error.to_string(), cx),
         };
+        let claim = Claim::new(cx);
         let work = work(Place::Clipboard, job, progress, cx);
         self.failure = None;
         self._copy = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| match result {
                 Ok(text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.unwrap_or_default()));
+                    claim.fulfil(text.unwrap_or_default(), cx);
                 }
                 Err(error) => this.fail(&format!("{error:#}"), cx),
             })
@@ -423,7 +447,7 @@ impl Exporter {
         let scope = chosen(self.scopes.iter().position(|next| *next == self.scope));
         let is_sheet = self.format == Format::Xlsx;
         let is_csv = self.format == Format::Csv;
-        let is_busy = self.running.is_some();
+        let is_busy = self.is_busy();
 
         v_flex()
             .w(px(406.))

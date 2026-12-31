@@ -1,11 +1,12 @@
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::{
-    App, ClipboardItem, Context, DismissEvent, Entity, FocusHandle, Focusable as _, IntoElement,
+    App, Context, DismissEvent, Entity, FocusHandle, Focusable as _, IntoElement,
     ParentElement as _, Pixels, Point, Subscription, Window, anchored, deferred, px,
 };
 
 use super::ShowValue;
+use super::clipboard::copy as copy_text;
 use super::controls::menu_item;
 use super::exporter::Exporter;
 use super::grid::{Grid, whole};
@@ -119,7 +120,7 @@ pub fn copy_items(
             .disabled(name.is_none())
             .on_click(move |_, _, cx| {
                 let name = name.clone().unwrap_or_default();
-                cx.write_to_clipboard(ClipboardItem::new_string(name));
+                copy_text(name, cx);
             }),
     )
 }
@@ -131,7 +132,7 @@ pub fn copy_marked(table: &Entity<TableState<Grid>>, exporter: &Entity<Exporter>
     if let ([column], [row]) = (&order[..], &rows[..])
         && let Some(text) = whole(&row[*column])
     {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        copy_text(text, cx);
         return;
     }
 
@@ -159,6 +160,24 @@ pub fn select_clicked(table: &Entity<TableState<Grid>>, row: usize, column: usiz
             table.set_selected_cell(row, column, cx);
         }
     });
+}
+
+// Under the selected cell when a key opened the menu
+pub fn menu_position(
+    table: &Entity<TableState<Grid>>,
+    window: &Window,
+    cx: &mut App,
+) -> Point<Pixels> {
+    table.update(cx, |table, _| {
+        let grid = table.delegate_mut();
+        let is_keyed = std::mem::take(&mut grid.is_menu_keyed);
+
+        if is_keyed {
+            grid.selected_corner.get()
+        } else {
+            window.mouse_position()
+        }
+    })
 }
 
 // Everything around the rows follows one cell, so they never stay without it

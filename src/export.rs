@@ -22,6 +22,9 @@ pub const MAX_COPY_MEGABYTES: usize = 32;
 const MAX_SHEET_ROWS: usize = 1_048_576;
 // A sheet shows no more digits of a number than these
 const SHEET_DIGITS: usize = 15;
+const KEEP_ZERO: &[u8] = b"set @unidb_sql_mode = @@sql_mode, \
+sql_mode = concat_ws(',', nullif(@@sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO');\n";
+const KEEP_ZERO_NO_MORE: &[u8] = b"set sql_mode = @unidb_sql_mode;\n";
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +83,8 @@ pub struct Options {
     pub null_text: String,
     // PostgreSQL gives the numbers of an identity column itself unless the SQL insists
     pub overrides_identity: bool,
+    // The written column that MySQL counts by itself when it gets a 0
+    pub counter: Option<usize>,
 }
 
 impl Options {
@@ -89,6 +94,7 @@ impl Options {
             has_header: true,
             null_text: String::new(),
             overrides_identity: false,
+            counter: None,
         }
     }
 }
@@ -296,6 +302,7 @@ struct Writer<W> {
     // "insert into … values (", the same for every row
     insert: String,
     workbook: Workbook,
+    keeps_zero: bool,
     rows: usize,
 }
 
@@ -310,7 +317,9 @@ impl<W: Write + Send> Writer<W> {
     ) -> Result<Self> {
         let names = match options.format {
             Format::Json | Format::JsonLines | Format::Sql => {
-                unique(columns.iter().map(|column| column.name.as_str()))
+                // Two names that differ in case are one column for MySQL and SQLite
+                let is_blind = options.format == Format::Sql && engine != Engine::Postgres;
+                unique(columns.iter().map(|column| column.name.as_str()), is_blind)
             }
             Format::Csv | Format::Xlsx | Format::Markdown | Format::Tabs => {
                 columns.iter().map(|column| column.name.clone()).collect()
@@ -335,6 +344,7 @@ impl<W: Write + Send> Writer<W> {
             names,
             insert,
             workbook: Workbook::new(),
+            keeps_zero: false,
             rows: 0,
         };
         writer.start(columns, folder)?;
@@ -355,6 +365,9 @@ impl<W: Write + Send> Writer<W> {
                 self.workbook.set_tempdir(folder)?;
                 let sheet = self.workbook.add_worksheet_with_constant_memory()?;
                 if self.options.has_header {
+                    if self.names.iter().all(String::is_empty) {
+                        keep_row(sheet, 0)?;
+                    }
                     for (place, name) in self.names.iter().enumerate() {
                         write_text(sheet, 0, place, name)
                             .map_err(|error| sheet_error(error, "The header", name))?;
@@ -412,6 +425,13 @@ impl<W: Write + Send> Writer<W> {
                 self.out.write_all(b"\n")?;
             }
             Format::Sql => {
+                let counted = self.options.counter.map(|place| cells[place]);
+                let is_zero = matches!(counted, Some(Cell::Number(text))
+                    if text.bytes().all(|digit| digit == b'0'));
+                if is_zero && !self.keeps_zero {
+                    self.out.write_all(KEEP_ZERO)?;
+                    self.keeps_zero = true;
+                }
                 self.out.write_all(self.insert.as_bytes())?;
                 for (place, cell) in cells.iter().enumerate() {
                     if place > 0 {
@@ -451,9 +471,8 @@ impl<W: Write + Send> Writer<W> {
         }
 
         let sheet = self.workbook.worksheet_from_index(0)?;
-        // The crate writes no cell for an empty text, and a row without a cell is not in the file
         if cells.iter().all(|cell| plain(cell).is_empty()) {
-            sheet.write_blank(row as u32, 0, &SheetFormat::new())?;
+            keep_row(sheet, row)?;
         }
         for (place, cell) in cells.iter().enumerate() {
             let number = match cell {
@@ -483,6 +502,7 @@ impl<W: Write + Send> Writer<W> {
                 self.out.write_all(after)?;
             }
             Format::Xlsx => self.workbook.save_to_writer(self.out)?,
+            Format::Sql if self.keeps_zero => self.out.write_all(KEEP_ZERO_NO_MORE)?,
             Format::Csv | Format::Tabs | Format::JsonLines | Format::Sql | Format::Markdown => {}
         }
 
@@ -542,6 +562,14 @@ fn field(text: &str, separator: char) -> String {
     } else {
         text.to_string()
     }
+}
+
+// No cell is written for an empty text, nor for a blank without a format, and readers skip a row
+// without cells
+fn keep_row(sheet: &mut Worksheet, row: usize) -> Result<(), XlsxError> {
+    let format = SheetFormat::new().set_num_format("@");
+
+    sheet.write_blank(row as u32, 0, &format).map(|_| ())
 }
 
 // Never a formula, whatever sign the text starts with
@@ -609,14 +637,21 @@ fn write_markdown(out: &mut impl Write, text: &str) -> io::Result<()> {
 }
 
 // Two columns of a query can have one name
-fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+fn unique<'a>(names: impl Iterator<Item = &'a str>, is_blind: bool) -> Vec<String> {
     let mut taken = std::collections::HashSet::new();
+    let key = |name: &str| {
+        if is_blind {
+            name.to_lowercase()
+        } else {
+            name.to_string()
+        }
+    };
 
     names
         .map(|name| {
             let mut free = name.to_string();
             let mut count = 1;
-            while !taken.insert(free.clone()) {
+            while !taken.insert(key(&free)) {
                 count += 1;
                 free = format!("{name} ({count})");
             }

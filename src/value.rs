@@ -175,18 +175,32 @@ pub fn hex_row(bytes: &[u8], row: usize) -> String {
     format!("{start:08x}  {:<23}  {text}", digits.join(" "))
 }
 
+// The mysql and sqlite3 programs drop a carriage return of a file they read, and end at a zero byte
 fn text_literal(text: &str, engine: Engine) -> String {
-    let has_backslash = text.contains('\\');
     match engine {
-        Engine::Postgres if has_backslash => {
-            format!("E'{}'", text.replace('\'', "''").replace('\\', "\\\\"))
+        Engine::Postgres if text.contains(['\\', '\r']) => {
+            let escaped = text.replace('\\', "\\\\").replace('\r', "\\r");
+            format!("E'{}'", escaped.replace('\'', "''"))
         }
         // What a backslash means between quotes depends on the server's sql_mode
-        Engine::MySql if has_backslash => format!("_utf8mb4 x'{}'", hex::encode(text)),
-        // A zero byte would end the statement
+        Engine::MySql if text.contains(['\\', '\r', '\0']) => {
+            format!("_utf8mb4 x'{}'", hex::encode(text))
+        }
         Engine::Sqlite if text.contains('\0') => {
-            let escaped = text.replace('\\', "\\\\").replace('\0', "\\0000");
+            let escaped = text
+                .replace('\\', "\\\\")
+                .replace('\0', "\\0000")
+                .replace('\r', "\\000d");
             format!("unistr('{}')", escaped.replace('\'', "''"))
+        }
+        // Older programs have no unistr
+        Engine::Sqlite if text.contains('\r') => {
+            let mut mark = "\\r".to_string();
+            while text.contains(&mark) {
+                mark.push('r');
+            }
+            let marked = text.replace('\r', &mark).replace('\'', "''");
+            format!("replace('{marked}', '{mark}', char(13))")
         }
         _ => format!("'{}'", text.replace('\'', "''")),
     }

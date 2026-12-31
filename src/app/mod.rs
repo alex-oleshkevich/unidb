@@ -1,4 +1,5 @@
 mod cell_menu;
+mod clipboard;
 mod column_order;
 mod connection_form;
 mod controls;

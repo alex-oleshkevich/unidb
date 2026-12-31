@@ -12,7 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, EntityId, Focusable as _, FontFeatures,
+    AppContext as _, Context, Entity, EntityId, Focusable as _, FontFeatures,
     InteractiveElement as _, IntoElement, ListHorizontalSizingBehavior, ParentElement as _, Pixels,
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     UniformListScrollHandle, Window, div, px, uniform_list,
@@ -20,6 +20,7 @@ use gpui_kit::{
 use rever_ui::{Palette, icon_button};
 
 use super::ToggleValue;
+use super::clipboard::copy as copy_text;
 use super::controls::{normal, segments};
 use super::grid::{Grid, is_whole, short, shown};
 use super::result::grouped;
@@ -377,7 +378,7 @@ impl ValuePanel {
             .into_iter()
             .map(|range| unfolded(&value, range, &self.breaks))
             .collect();
-        cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n")));
+        copy_text(texts.join("\n"), cx);
         cx.stop_propagation();
     }
 
@@ -443,7 +444,7 @@ impl ValuePanel {
                             if this.view == View::Row {
                                 this.copy_row(cx);
                             } else if let Some(text) = this.copied() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                copy_text(text, cx);
                             }
                         })),
                 )

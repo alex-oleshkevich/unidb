@@ -275,7 +275,11 @@ fn cell(value: Value, kind: Kind, sink: &mut Sink) -> Cell {
                 let number = String::from_utf8_lossy(&bytes);
                 Cell::number(&number, sink.cap(number.len()))
             }
-            Kind::Text => text(&String::from_utf8_lossy(&bytes), sink),
+            Kind::Text => match str::from_utf8(&bytes) {
+                Ok(value) => text(value, sink),
+                // Letters put in for the broken ones would pass for the value
+                Err(_) => Cell::bytes(&bytes, sink.cap(bytes.len())),
+            },
         },
         value => text(value.as_sql(true).trim_matches('\''), sink),
     }
@@ -303,7 +307,7 @@ fn is_binary(column_type: ColumnType, charset: u16) -> bool {
     use ColumnType::*;
 
     match column_type {
-        MYSQL_TYPE_BIT | MYSQL_TYPE_GEOMETRY => true,
+        MYSQL_TYPE_BIT | MYSQL_TYPE_GEOMETRY | MYSQL_TYPE_VECTOR => true,
         MYSQL_TYPE_VARCHAR
         | MYSQL_TYPE_VAR_STRING
         | MYSQL_TYPE_STRING
