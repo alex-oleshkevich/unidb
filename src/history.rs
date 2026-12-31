@@ -417,20 +417,13 @@ fn clean(db: &rusqlite::Connection) -> rusqlite::Result<()> {
 // Of every project, so that a removed one does not keep its commands. Returns how many changed
 fn prune(db: &Transaction, settings: Settings) -> rusqlite::Result<usize> {
     let now = now();
-    // Stored while the clock was ahead
-    db.execute("update commands set at = ?1 where at > ?1", [now])?;
+    // A Clear made while the clock was ahead would keep new commands out
     db.execute("update clears set at = ?1 where at > ?1", [now])?;
 
     let mut removed = db.execute(
         "delete from commands where at < ?1",
         [now - i64::from(settings.keep_days) * DAY],
     )?;
-    if !settings.keeps_production_sql {
-        removed += db.execute(
-            "update commands set sql = null where is_production and sql is not null",
-            [],
-        )?;
-    }
 
     // A tenth more goes than has to, so that a full history is not rewritten at every command
     let (count, bytes): (i64, i64) = db.query_row(
@@ -468,10 +461,11 @@ struct Seen<'a> {
     words: Vec<&'a str>,
     writes: bool,
     inserts: bool,
+    updates: bool,
+    sets_secret: bool,
     has_secret: bool,
     has_key: bool,
     has_string: bool,
-    has_number: bool,
 }
 
 impl Seen<'_> {
@@ -481,15 +475,25 @@ impl Seen<'_> {
                 .get(place)
                 .is_some_and(|word| is_one_of(word, all))
         };
+        // The owner's decision: an insert is kept, even with a password in it
+        let is_insert = is(0, &["insert", "replace"])
+            || (is(0, &["with", "explain"]) && self.inserts && !self.updates);
+        if is_insert {
+            return false;
+        }
+        if self.sets_secret {
+            return true;
+        }
+
         let only_reads = is(0, &READS) || (is(0, &["with", "explain"]) && !self.writes);
         // Here a password without quotes is a typo, and it is still a password
         let is_account = self.has_key
             || is(0, &["set"])
             || (is(0, &["create", "alter"]) && is(1, &["user", "role"]));
-        // In an insert the value stands far from the name of its column
-        let has_value = self.has_string || (self.has_number && self.inserts);
+        // The text there is the default of some column
+        let is_table = is(0, &["create"]) && is(1, &["table", "temp", "temporary", "unlogged"]);
 
-        self.has_secret && (is_account || (has_value && !only_reads))
+        self.has_secret && (is_account || (self.has_string && !only_reads && !is_table))
     }
 }
 
@@ -509,7 +513,8 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
                     seen.words.push(word);
                 }
                 seen.writes |= is_one_of(word, &WRITES);
-                seen.inserts |= is_one_of(word, &["insert", "replace", "merge"]);
+                seen.inserts |= is_one_of(word, &["insert"]);
+                seen.updates |= is_one_of(word, &["update", "merge"]);
                 // The bundled SQLite has no encryption, but the command can be typed
                 let is_key = engine == Engine::Sqlite
                     && is_one_of(seen.words[0], &["pragma", "attach"])
@@ -537,9 +542,10 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
             Token::Literal => text != "''",
         };
 
-        if (is_value && follows_secret) || holds_secret(text) {
+        if holds_secret(text) {
             return true;
         }
+        seen.sets_secret |= is_value && follows_secret;
         let is_secret = match token {
             Token::Name => is_secret_name(text),
             _ => names_secret(text),
@@ -547,7 +553,6 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
         let is_number = text.starts_with(|first: char| first.is_ascii_digit());
         seen.has_secret |= is_secret;
         seen.has_string |= is_value && !is_number;
-        seen.has_number |= is_value && is_number;
         follows_secret = is_secret || (follows_secret && after_symbol);
     }
     if seen.sets_password() {

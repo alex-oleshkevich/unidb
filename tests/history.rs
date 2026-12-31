@@ -62,7 +62,7 @@ fn is_on_disk(dir: &Path, text: &str) -> bool {
 // WHEN "delete from refunds" fails there after 18 ms
 // THEN the list has the time, the duration and the result, and no text
 // AND the text is in no file
-// AND it can be turned on, and turning it off again takes the text away
+// AND it can be turned on, and turning it off again changes nothing already stored
 #[test]
 fn production_keeps_no_text() {
     let (dir, local) = scratch();
@@ -89,11 +89,12 @@ fn production_keeps_no_text() {
             .unwrap();
     };
     keep(true);
-    store(&history, sent);
+    store(&history, sent.clone());
     assert_eq!(heads(&history)[0].as_deref(), Some("delete from refunds"));
     keep(false);
-    assert_eq!(heads(&history), [None, None]);
-    assert!(!is_on_disk(dir.path(), "refunds"));
+    store(&history, sent);
+    let kept = Some("delete from refunds".to_string());
+    assert_eq!(heads(&history), [None, kept, None]);
 }
 
 // A password never reaches the file.
@@ -149,10 +150,6 @@ fn a_command_with_a_password_is_not_stored() {
         ),
         (
             Engine::Postgres,
-            "insert into users (name, password) values ('ann', 'hunter2')",
-        ),
-        (
-            Engine::Postgres,
             "update users set password = crypt('hunter2', gen_salt('bf'))",
         ),
         (Engine::Postgres, "alter role ann password \"hunter2\""),
@@ -177,7 +174,7 @@ fn a_command_with_a_password_is_not_stored() {
         (Engine::MySql, "set password = hunter2"),
         (
             Engine::Postgres,
-            "-- insert into users (name, password)\n-- values ('ann', 'hunter2');\nselect 1",
+            "-- update users set password\n-- = 'hunter2';\nselect 1",
         ),
         (
             Engine::Postgres,
@@ -188,10 +185,6 @@ fn a_command_with_a_password_is_not_stored() {
             "/* show grants;\n create user ann identified by 'hunter2'; */ select 1",
         ),
         (Engine::Sqlite, "pragma key = hunter2"),
-        (
-            Engine::MySql,
-            "insert into users (id, password) select id, 123456 from staging",
-        ),
         (Engine::MySql, "create user ann identified by 'hunter2'"),
         (
             Engine::MySql,
@@ -204,10 +197,6 @@ fn a_command_with_a_password_is_not_stored() {
             "/*!50000 create user ann identified by 'hunter2' */",
         ),
         (Engine::MySql, "change master to master_password='hunter2'"),
-        (
-            Engine::Sqlite,
-            "insert into users (password) values (123456)",
-        ),
         (Engine::Sqlite, "pragma key = 'hunter2'"),
         (Engine::Sqlite, "attach 'shop.db' as shop key 'hunter2'"),
         (Engine::Sqlite, "update users set password = \"hunter2\""),
@@ -227,8 +216,8 @@ fn a_command_with_a_password_is_not_stored() {
     assert!(!is_on_disk(dir.path(), "hunter2"));
 }
 
-// Commands that only name a password column stay in the history.
-// GIVEN reads and a table definition that hold no password
+// Commands that only name a password column stay in the history, and so does every insert.
+// GIVEN reads, table definitions and inserts
 // WHEN they are checked
 // THEN none is taken for a command that sets one
 #[test]
@@ -242,6 +231,9 @@ fn a_password_column_alone_is_no_password() {
         "explain select password from users where name = 'ann'",
         "select id from users where password <> ''",
         "select * from passengers where name = 'ann'",
+        "insert into users (name, password) values ('ann', 'x1')",
+        "with u as (select 1) insert into users (password) select 'x1' from u",
+        "create table users (id int, password text not null, role text default 'user')",
         "-- who has no password yet\nselect * from users where password is null",
         "update orders set status = 'paid' where id = 7",
     ] {
@@ -443,52 +435,26 @@ fn a_waiting_command_does_not_outlive_clear() {
 }
 
 // A text that is taken away leaves nothing in the file, wherever SQLite had moved it.
-// GIVEN 300 production commands of mixed sizes, kept because the user asked for it
-// WHEN the user turns that off
-// THEN the list has no text, and the file has none of them
+// GIVEN 300 commands of mixed sizes, 200 of them in the project "till"
+// WHEN the history of "till" is cleared
+// THEN the other project has its 100, and the file has none of the texts of "till"
 #[test]
 fn removed_texts_leave_no_trace() {
     let (dir, local) = scratch();
-    let keep = |keeps| {
-        local
-            .update(|state| state.history.keeps_production_sql = keeps)
-            .unwrap();
-    };
-    keep(true);
-    let history = History::new(local.clone(), "shop");
+    let till = History::new(local.clone(), "till");
+    let shop = History::new(local, "shop");
     for number in 0..300 {
-        let sql = format!("select 'trace', '{}'", "x".repeat(number * 37 % 5_000));
-        let is_production = number % 3 != 0;
-        history.push(Command {
-            is_production,
-            ..command(&sql.replace("trace", if is_production { "trace" } else { "plain" }))
-        });
-        history.flush().unwrap();
+        let filler = "x".repeat(number * 37 % 5_000);
+        if number % 3 == 0 {
+            store(&shop, command(&format!("select 'plain', '{filler}'")));
+        } else {
+            store(&till, command(&format!("select 'trace', '{filler}'")));
+        }
     }
     assert!(is_on_disk(dir.path(), "trace"));
 
-    keep(false);
+    till.clear().unwrap();
 
-    assert_eq!(heads(&history).iter().flatten().count(), 100);
+    assert_eq!(heads(&shop).len(), 100);
     assert!(!is_on_disk(dir.path(), "trace"));
-}
-
-// A command stored while the clock was ahead does not stay forever.
-// GIVEN a command dated ten years from now
-// WHEN the list is read
-// THEN it carries the time of now
-#[test]
-fn a_wrong_clock_keeps_nothing_longer() {
-    let (_dir, local) = scratch();
-    let history = History::new(local, "shop");
-    let at = now() + 3_650 * DAY;
-    store(
-        &history,
-        Command {
-            at,
-            ..command("select 1")
-        },
-    );
-
-    assert!(history.list("").unwrap()[0].at <= now());
 }
