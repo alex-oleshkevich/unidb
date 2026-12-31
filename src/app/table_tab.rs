@@ -434,7 +434,15 @@ impl TableTab {
     }
 
     pub fn fail_first(&mut self, error: &DbError, cx: &mut Context<Self>) {
-        if matches!(self.load, Load::Idle) {
+        let waits = matches!(
+            self.load,
+            Load::Idle
+                | Load::Failed {
+                    reach: Reach::Unsent,
+                    ..
+                }
+        );
+        if waits {
             self.fail(error.message.clone(), Reach::Unsent, cx);
         }
     }
