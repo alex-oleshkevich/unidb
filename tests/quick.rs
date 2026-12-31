@@ -36,6 +36,10 @@ impl Keyring for Memory {
         self.0.lock().unwrap().remove(account);
         Ok(())
     }
+
+    fn accounts(&self) -> Result<Vec<String>, SecretError> {
+        Ok(self.0.lock().unwrap().keys().cloned().collect())
+    }
 }
 
 struct Locked;
@@ -50,6 +54,10 @@ impl Keyring for Locked {
     }
 
     fn delete(&self, _: &str) -> Result<(), SecretError> {
+        Err(SecretError::NoService)
+    }
+
+    fn accounts(&self) -> Result<Vec<String>, SecretError> {
         Err(SecretError::NoService)
     }
 }
