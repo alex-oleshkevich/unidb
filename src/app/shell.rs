@@ -27,6 +27,7 @@ use rever_ui::{
     panel_head, picker, status_bar, text_button, title_bar, workbench,
 };
 
+use super::column_order::ColumnOrder;
 use super::connection_form::{ConnectionForm, FormEvent};
 use super::controls::{heading, menu_item, normal, small, text_input};
 use super::dialogs::{Changed, DialogEvent, SaveAs, SignIn};
@@ -43,9 +44,9 @@ use super::value_panel::ValuePanel;
 use super::window_controls::window_controls;
 use super::{
     CloseTab, CloseWindow, FilterTree, GoToObject, NewConnection, NewProject, NewQuery, NextPane,
-    OpenFinder, OpenFolder, OpenRow, OpenScratchpad, Opened, Quit, RunAll, RunStatement, Runtime,
-    SaveQuery, ShowValue, StopStatement, ToggleTheme, ToggleTree, ToggleValue, save_to_project,
-    windows,
+    OpenFinder, OpenFolder, OpenRow, OpenScratchpad, Opened, OrderColumns, Quit, RunAll,
+    RunStatement, Runtime, SaveQuery, ShowValue, StopStatement, ToggleTheme, ToggleTree,
+    ToggleValue, save_to_project, windows,
 };
 use crate::browse::Page;
 use crate::catalog::{Catalog, Table};
@@ -126,6 +127,7 @@ struct Home {
 enum Overlay {
     Form(Entity<ConnectionForm>),
     SaveAs(Entity<SaveAs>),
+    Columns(Entity<ColumnOrder>),
     Changed(Entity<Changed>),
     SignIn(Entity<SignIn>),
     Finder(Entity<Finder>),
@@ -544,8 +546,12 @@ impl Shell {
                     }
                     tab.update(cx, |tab, cx| match &entry.schema {
                         Schema::Failed(error) => tab.fail_first(error.message.clone(), cx),
-                        _ if place == this.active => tab.load_first(window, cx),
-                        _ => {}
+                        _ => {
+                            tab.catalog_loaded(cx);
+                            if place == this.active {
+                                tab.load_first(window, cx);
+                            }
+                        }
                     });
                 }
                 if this.home.is_none() {
@@ -1792,7 +1798,7 @@ impl Shell {
         if with_commands {
             all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
         }
-        let commands: [(&str, Box<dyn gpui_kit::Action>); 17] = [
+        let commands: [(&str, Box<dyn gpui_kit::Action>); 18] = [
             ("Query: Run", Box::new(RunStatement)),
             ("Query: Run all", Box::new(RunAll)),
             ("Query: Stop", Box::new(StopStatement)),
@@ -1810,6 +1816,7 @@ impl Shell {
             ("Window: Close", Box::new(CloseWindow)),
             ("Quit", Box::new(Quit)),
             ("Tables: Filter", Box::new(FilterTree)),
+            ("Table: Order columns…", Box::new(OrderColumns)),
         ];
         if with_commands {
             all.extend(commands.into_iter().map(|(label, action)| {
@@ -1854,6 +1861,25 @@ impl Shell {
             }
         });
         self.set_overlay(Overlay::Finder(finder), subscription, previous, cx);
+    }
+
+    fn order_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(OpenTab::Table(tab)) = self.tabs.get(self.active).cloned() else {
+            return;
+        };
+        let has_columns = tab.read(cx).grid.read(cx).delegate().has_columns();
+        if self.overlay.is_some() || !has_columns {
+            return;
+        }
+
+        let previous = self.close_menu(window, cx);
+        let dialog = cx.new(|cx| ColumnOrder::new(tab, window, cx));
+        let subscription = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, _: &DialogEvent<()>, window, cx| this.close_overlay(window, cx),
+        );
+        self.set_overlay(Overlay::Columns(dialog), subscription, previous, cx);
     }
 
     // Tab indents in the editor, so the keyboard needs another way out of it
@@ -1931,6 +1957,11 @@ impl Shell {
         self.save_layout_later(cx);
         if let Some(OpenTab::Table(tab)) = self.tabs.get(index) {
             tab.update(cx, |tab, _| tab.open());
+        }
+        // It orders the columns of the tab that was here
+        if matches!(self.overlay, Some((Overlay::Columns(_), _))) {
+            self.overlay = None;
+            self.focus_before = None;
         }
         self.focus_behind(window, cx, Self::focus_tab);
         self.mark_query(cx);
@@ -2728,6 +2759,7 @@ impl Render for Shell {
             self.overlay.as_ref().map(|(overlay, _)| match overlay {
                 Overlay::Form(view) => (view.clone().into(), true),
                 Overlay::SaveAs(view) => (view.clone().into(), true),
+                Overlay::Columns(view) => (view.clone().into(), true),
                 Overlay::Changed(view) => (view.clone().into(), true),
                 Overlay::SignIn(view) => (view.clone().into(), true),
                 Overlay::Finder(view) => (view.clone().into(), false),
@@ -2776,6 +2808,9 @@ impl Render for Shell {
                 if let Some(tab) = this.tabs.get(this.active) {
                     tab.stop(cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &OrderColumns, window, cx| {
+                this.order_columns(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextPane, window, cx| this.next_pane(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleTree, window, cx| {

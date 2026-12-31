@@ -1,4 +1,5 @@
 mod cell_menu;
+mod column_order;
 mod connection_form;
 mod controls;
 mod dialogs;
@@ -73,6 +74,7 @@ gpui_kit::actions!(
         NextPage,
         PreviousPage,
         ReloadRows,
+        OrderColumns,
         OpenRow,
         FilterTree,
         ToggleTree,
