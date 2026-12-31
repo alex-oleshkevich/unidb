@@ -36,6 +36,7 @@ use crate::settings::{
 const WIDTH: f32 = 860.;
 const HEIGHT: f32 = 560.;
 const PAGES_WIDTH: f32 = 148.;
+const LABEL_WIDTH: f32 = 140.;
 const CONTROL_WIDTH: f32 = 220.;
 const MAX_PROJECTS: usize = 100;
 const FIRST_FONT: &str = "Default";
@@ -465,13 +466,15 @@ impl SettingsWindow {
         h_flex()
             .id(("key", keys_place(command)))
             .min_h(px(44.))
+            // A tiling desktop can make the window very narrow
+            .flex_wrap()
             .gap(px(12.))
             .border_b_1()
             .border_color(palette.line)
             .child(
                 v_flex()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(LABEL_WIDTH))
                     .child(command.label)
                     .children(refused.map(|problem| {
                         div()
@@ -689,6 +692,8 @@ impl SettingsWindow {
         h_flex()
             .id(spec.name)
             .min_h(px(44.))
+            // A tiling desktop can make the window very narrow
+            .flex_wrap()
             .py(px(6.))
             .gap(px(12.))
             .border_b_1()
@@ -696,7 +701,7 @@ impl SettingsWindow {
             .child(
                 v_flex()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(LABEL_WIDTH))
                     .child(spec.label)
                     .children(self.note(setting, cx).map(|note| {
                         div()

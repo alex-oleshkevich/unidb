@@ -17,7 +17,7 @@ use gpui_kit::{
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
-use unidb::app::{self, CloseWindow, Opened, OpenedProject};
+use unidb::app::{self, CloseWindow, Opened, OpenedProject, ShowValue};
 use unidb::db::Password;
 use unidb::local::{Claim, Local};
 use unidb::project::{ConnectionKind, Project};
@@ -1209,4 +1209,36 @@ fn forgets_a_password(cx: &mut TestAppContext) {
     settings.click(("forget", 0usize), cx);
 
     assert_eq!(opening.keyring.accounts().unwrap(), Vec::<String>::new());
+}
+
+// The dialog shows the value of the chosen cell though the value panel is closed.
+// GIVEN the setting "Dialog" for long values, and a table whose first cell is JSON
+// WHEN the value is opened, and Escape is pressed
+// THEN the dialog shows it formatted, and is gone
+#[gpui_kit::test]
+fn a_value_opens_in_a_dialog(cx: &mut TestAppContext) {
+    let opening = open(
+        &format!("{SQLITE_FILE}\n[settings]\nlong_values = \"dialog\"\n"),
+        cx,
+    );
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute_batch("create table items (doc text); insert into items values ('{\"a\":[1]}')")
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("items", cx);
+    opening.press("enter", cx);
+
+    // The rows cross from another thread to the window
+    let started = Instant::now();
+    while !opening.sees("Original", cx) {
+        assert!(started.elapsed() < PATIENCE, "the value is not shown");
+        thread::sleep(Duration::from_millis(20));
+        opening.with(cx, |window, cx| {
+            window.dispatch_action(Box::new(ShowValue), cx);
+        });
+    }
+    opening.press("escape", cx);
+
+    assert!(!opening.sees("Original", cx));
 }

@@ -1536,7 +1536,8 @@ impl Shell {
 
     // None while the panel is closed, so that it reads nothing
     pub fn inspected_tab(&self, cx: &App) -> Option<OpenTab> {
-        let is_open = self.workbench.read(cx).panels().right.open;
+        let is_open = self.workbench.read(cx).panels().right.open
+            || matches!(self.overlay, Some((Overlay::Value(_), _)));
         self.tabs.get(self.active).filter(|_| is_open).cloned()
     }
 
