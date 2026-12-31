@@ -589,8 +589,74 @@ fn asks_about_a_changed_file_when_a_tab_closes(cx: &mut TestAppContext) {
     opening.press("enter", cx);
     opening.with(cx, |_, _| {});
     assert_eq!(fs::read_to_string(&path).unwrap(), "select 4");
-    // The tab behind it is empty
-    assert_ne!(copy_all(cx).as_deref(), Some("select 4"));
+    // The keys go to the empty tab behind it
+    opening.with(cx, |window, cx| window.input("left", cx));
+    assert_eq!(copy_all(cx).as_deref(), Some("left"));
+}
+
+// An answer covers only the text the question was about.
+// GIVEN a changed query, a Latin-1 file in its place, and the question about it on the screen
+// WHEN the file becomes another Latin-1 text, and the user picks Overwrite
+// THEN the file is as it was, and the question is there again
+#[gpui_kit::test]
+fn asks_again_when_the_file_changes_under_the_question(cx: &mut TestAppContext) {
+    let (opening, path) = open_changed_query(cx);
+    fs::write(&path, b"select 'caf\xe9'").unwrap();
+    opening.press("secondary-s", cx);
+    assert!(opening.is_asked(cx));
+
+    let newer = b"select 'caf\xe9 au lait'";
+    fs::write(&path, newer).unwrap();
+    opening.press("enter", cx);
+
+    assert!(opening.is_asked(cx));
+    assert_eq!(fs::read(&path).unwrap(), newer);
+}
+
+// Reload shows what the file holds at that moment.
+// GIVEN a changed query, and the question that its file says "select 3" now
+// WHEN the file becomes "select 4", and the user picks Reload
+// THEN the tab shows "select 4"
+#[gpui_kit::test]
+fn reloads_the_newest_text(cx: &mut TestAppContext) {
+    let (opening, path) = open_changed_query(cx);
+    fs::write(&path, "select 3").unwrap();
+    opening.press("secondary-s", cx);
+
+    fs::write(&path, "select 4").unwrap();
+    opening.with(cx, |window, cx| {
+        window.click(ElementId::from(("prompt-answer", 1usize)), cx);
+    });
+    opening.press("secondary-a", cx);
+    opening.press("secondary-c", cx);
+
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("select 4"));
+}
+
+// A closing window takes the scratchpad to the disk first.
+// GIVEN a scratchpad with "select 1" typed just now
+// WHEN the window closes before the scratchpad saves itself
+// THEN its file has "select 1", and nothing is asked
+#[gpui_kit::test]
+fn a_closing_window_writes_the_scratchpad(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    opening.press("secondary-p", cx);
+    opening.with(cx, |window, cx| window.input("Scratchpad", cx));
+    opening.press("enter", cx);
+    opening.with(cx, |window, cx| window.input("select 1", cx));
+
+    opening.press("secondary-shift-w", cx);
+    cx.run_until_parked();
+
+    assert!(cx.windows().is_empty());
+    let scratchpads = fs::read_dir(opening.data.path().join("scratchpads")).unwrap();
+    let texts: Vec<String> = scratchpads
+        .map(|file| file.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|name| name == "sql"))
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect();
+    assert_eq!(texts, ["select 1"]);
 }
 
 // A closed window lets the next one have the project.

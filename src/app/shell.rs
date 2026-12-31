@@ -57,6 +57,7 @@ use crate::value::Related;
 const MESSAGE_CHARS: usize = 500;
 const PATH_CHARS: usize = 28;
 const ROW_HEIGHT: f32 = 26.;
+const MAX_PROJECTS: usize = 50;
 const QUERIES_MAX_HEIGHT: f32 = 220.;
 
 type Act = fn(&mut Shell, Node, &mut Window, &mut Context<Shell>);
@@ -248,7 +249,7 @@ impl Shell {
             queries: opened.queries,
             home,
             scratchpad: opened.scratchpad,
-            projects: state.projects,
+            projects: state.projects.into_iter().take(MAX_PROJECTS).collect(),
             project_menu,
             overlay: None,
             focus_before: None,
@@ -682,6 +683,7 @@ impl Shell {
         let work = cx.background_spawn(async {
             let mut projects = Local::system()?.read()?.projects;
             projects.retain(|known| known.root.is_dir());
+            projects.truncate(MAX_PROJECTS);
             anyhow::Ok(projects)
         });
         cx.spawn(async move |this, cx| {
@@ -1368,7 +1370,7 @@ impl Shell {
                     tab.update(cx, |tab, cx| tab.saved_as(path, text, cx));
                     this.mark_query(cx);
                     this.close_overlay(window, cx);
-                    if closes {
+                    if closes && !tab.read(cx).is_dirty() {
                         let place = this
                             .tabs
                             .iter()
@@ -1388,16 +1390,52 @@ impl Shell {
     }
 
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let tabs = self.tabs.clone();
+        let written = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
+        let Some(written) = written else {
+            return self.ask_unsaved(true, window, cx);
+        };
+
+        cx.spawn_in(window, async move |this, cx| {
+            let is_written = written.await;
+            this.update_in(cx, |this, window, cx| {
+                let closes = if is_written {
+                    this.may_close(window, cx)
+                } else {
+                    this.ask_unsaved(false, window, cx)
+                };
+                if closes {
+                    window.remove_window();
+                }
+            })
+            .ok();
+        })
+        .detach();
+
+        false
+    }
+
+    fn ask_unsaved(
+        &mut self,
+        has_scratchpad: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let unsaved: Vec<String> = self
             .tabs
             .iter()
-            .filter_map(|tab| {
-                let is_unsaved = tab.flush(cx).is_err() || tab.is_dirty(cx);
-                is_unsaved.then(|| tab.title(cx).to_string())
+            .filter(|tab| {
+                let is_scratchpad = matches!(tab.source(cx), Some(Source::Scratchpad(_)));
+                tab.is_dirty(cx) || (is_scratchpad && !has_scratchpad)
             })
+            .map(|tab| tab.title(cx).to_string())
             .collect();
         if unsaved.is_empty() {
             return true;
+        }
+        // Closing the window twice asks once
+        if window.has_active_prompt() {
+            return false;
         }
 
         window.activate_window();
@@ -1649,10 +1687,11 @@ impl Shell {
             return;
         };
         if !tab.is_dirty(cx) {
-            let flushed = tab.flush(cx);
-            match flushed {
-                Ok(()) => self.remove_tab(index, window, cx),
-                Err(error) => self.show(format!("{error:#}"), cx),
+            match tab.query().filter(|_| tab.needs_write(cx)).cloned() {
+                Some(tab) => {
+                    tab.update(cx, |tab, cx| tab.save(true, window, cx));
+                }
+                None => self.remove_tab(index, window, cx),
             }
             return;
         }
@@ -1695,9 +1734,7 @@ impl Shell {
     pub fn remove_saved(&mut self, tab_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.tabs.iter().position(|tab| tab.entity_id() == tab_id);
         if let Some(index) = index {
-            self.focus_behind(window, cx, |this, window, cx| {
-                this.remove_tab(index, window, cx);
-            });
+            self.remove_tab(index, window, cx);
         }
     }
 
@@ -1756,14 +1793,25 @@ impl Shell {
         else {
             return;
         };
+        let writes: Vec<OpenTab> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(place, tab)| !range.contains(place) && tab.needs_write(cx))
+            .map(|(_, tab)| tab.clone())
+            .collect();
         let mut place = 0;
         self.tabs.retain(|tab| {
-            let stays = range.contains(&place) || tab.is_dirty(cx) || tab.flush(cx).is_err();
+            let stays = range.contains(&place) || tab.is_dirty(cx) || writes.contains(tab);
             place += 1;
             stays
         });
         let active = self.tabs.iter().position(|tab| *tab == kept).unwrap_or(0);
         self.activate(active, window, cx);
+        // Each closes once its text is on the disk
+        for tab in writes.iter().filter_map(OpenTab::query) {
+            tab.update(cx, |tab, cx| tab.save(true, window, cx));
+        }
     }
 
     fn tree(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

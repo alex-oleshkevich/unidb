@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{Error, ErrorKind, Read as _, Result};
 use std::path::Path;
+use std::time::SystemTime;
 
 const MEGABYTE: u64 = 1024 * 1024;
 
@@ -25,15 +26,25 @@ pub fn read(path: &Path, max_megabytes: u64) -> Result<Vec<u8>> {
 pub enum OnDisk {
     Gone,
     Text(String),
-    Unreadable(String),
+    // Two texts nobody can read differ by their time and size
+    Unreadable {
+        error: String,
+        stamp: Option<(SystemTime, u64)>,
+    },
 }
 
 impl OnDisk {
     pub fn read(path: &Path, max_megabytes: u64) -> Self {
+        let stamp = fs::metadata(path)
+            .and_then(|found| Ok((found.modified()?, found.len())))
+            .ok();
         match read_text(path, max_megabytes) {
             Ok(text) => Self::Text(text),
             Err(error) if error.kind() == ErrorKind::NotFound => Self::Gone,
-            Err(error) => Self::Unreadable(error.to_string()),
+            Err(error) => Self::Unreadable {
+                error: error.to_string(),
+                stamp,
+            },
         }
     }
 }

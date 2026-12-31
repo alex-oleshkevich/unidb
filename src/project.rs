@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context as _, Result, bail};
 use atomic_write_file::AtomicWriteFile;
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
 use crate::db::{Access, CertFile, ClientCert, Engine, Server, Target, Tls, is_local_host};
-use crate::files;
+use crate::files::{self, OnDisk};
 
 pub const FILE: &str = "unidb.toml";
 const QUERIES: &str = "queries";
@@ -320,23 +321,85 @@ impl Project {
 }
 
 // What is read up to a limit is written up to it, or the file could not be opened again
-pub fn replace_capped(path: &Path, text: &str, max_megabytes: u64) -> Result<()> {
+fn check_capped(path: &Path, text: &str, max_megabytes: u64) -> Result<()> {
     files::check_size(text.len(), max_megabytes)
-        .with_context(|| format!("cannot save {}", path.display()))?;
+        .with_context(|| format!("cannot save {}", path.display()))
+}
 
+pub fn replace_capped(path: &Path, text: &str, max_megabytes: u64) -> Result<()> {
+    check_capped(path, text, max_megabytes)?;
     replace_file(path, text)
 }
 
+// Writes over nothing but `before` and what the user agreed to lose; else tells what is there
+pub fn save_query(
+    path: &Path,
+    text: &str,
+    before: &str,
+    agreed: Option<&OnDisk>,
+) -> Result<Option<OnDisk>> {
+    check_capped(path, text, MAX_QUERY_MEGABYTES)?;
+
+    let mut now = OnDisk::Gone;
+    let is_replaced = replace_if(path, text, || {
+        now = OnDisk::read(path, MAX_QUERY_MEGABYTES);
+        match &now {
+            OnDisk::Gone => true,
+            OnDisk::Text(text) if text == before => true,
+            now => agreed == Some(now),
+        }
+    })?;
+
+    Ok((!is_replaced).then_some(now))
+}
+
+// One file written from several threads: a late write does not replace a newer text
+#[derive(Clone)]
+pub struct NewestFile {
+    path: PathBuf,
+    written: Arc<Mutex<u64>>,
+}
+
+impl NewestFile {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            written: Arc::default(),
+        }
+    }
+
+    pub fn write(&self, number: u64, text: &str) -> Result<()> {
+        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        if number > *written {
+            replace_file(&self.path, text)?;
+            *written = number;
+        }
+
+        Ok(())
+    }
+}
+
 pub fn replace_file(path: &Path, text: &str) -> Result<()> {
+    replace_if(path, text, || true).map(|_| ())
+}
+
+// Asked when the new text is ready beside the old one, so that nobody has time to write between
+fn replace_if(path: &Path, text: &str, may_replace: impl FnOnce() -> bool) -> Result<bool> {
     // Writing through a link keeps the link; a rename would replace it
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = path.parent().context("the file has no folder")?;
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
 
-    let save = || -> std::io::Result<()> {
+    let save = || -> std::io::Result<bool> {
         let mut file = AtomicWriteFile::open(&path)?;
         file.write_all(text.as_bytes())?;
-        file.commit()
+        file.sync_all()?;
+        if !may_replace() {
+            file.discard()?;
+            return Ok(false);
+        }
+        file.commit()?;
+        Ok(true)
     };
 
     save().with_context(|| format!("cannot save {}", path.display()))
