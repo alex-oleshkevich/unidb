@@ -846,8 +846,12 @@ impl QueryTab {
     }
 
     fn finished(&mut self, index: usize, end: End, window: &mut Window, cx: &mut Context<Self>) {
-        // Only the last statement of a run is held open at the limit
-        let is_last = self.dropped + index + 1 == self.total;
+        // Only the last statement of a run is held open at the limit, and Stop makes another one last
+        let is_held = self.dropped + index + 1 == self.total
+            && !matches!(
+                self.results[index].state,
+                RunState::Running { stopping: true, .. }
+            );
         let offer = match &end {
             End::Failed(error) => self.open_on_offer(error, cx),
             _ => None,
@@ -875,7 +879,7 @@ impl QueryTab {
         }
         self.results[index].state = match end {
             End::Stopped => RunState::Closed {
-                why: if is_last {
+                why: if is_held {
                     Closed::Expired
                 } else {
                     Closed::AtLimit
