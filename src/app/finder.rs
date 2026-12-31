@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 use rever_ui::{Palette, key_text, palette, palette_layer};
 
+use super::OpenScratchpad;
 use super::controls::small;
 use super::tree::production_dot;
 use crate::completion::{fuzzy, matched};
@@ -273,6 +274,7 @@ fn found_row(
     let palette = *cx.global::<Palette>();
     let detail = match &found.pick {
         Pick::Command(action) => key_text(action.as_ref(), cx).unwrap_or_default(),
+        Pick::Scratchpad => key_text(&OpenScratchpad, cx).unwrap_or_default(),
         _ => start.unwrap_or(found.detail.clone()),
     };
 

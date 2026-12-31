@@ -2188,8 +2188,15 @@ impl Shell {
                     .map(|_| {
                         small(Button::new("status-read-only"))
                             .ghost()
-                            .icon(Lucide::Lock)
-                            .label("Read-only")
+                            .accessibility_label("Read-only")
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .text_size(px(12.))
+                                    .text_color(palette.muted)
+                                    .child(Icon::new(Lucide::Lock).size(px(14.)))
+                                    .child("Read-only"),
+                            )
                             .disabled(is_table && self.home.is_none())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_write_access(window, cx);
