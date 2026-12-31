@@ -260,8 +260,13 @@ impl Shell {
         let mut kept = None;
         let (layout_file, layout, problem) = match opened.layout {
             Some((file, Ok(layout))) if !is_restoring => {
+                // A new query does not take the name of a kept one
+                let fresh = Layout {
+                    untitled: layout.untitled,
+                    ..Layout::default()
+                };
                 kept = Some(layout);
-                (Some(file), Layout::default(), None)
+                (Some(file), fresh, None)
             }
             Some((_, Err(_))) if !is_restoring => (None, Layout::default(), None),
             Some((file, Ok(mut layout))) => {

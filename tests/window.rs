@@ -1722,6 +1722,7 @@ fn turning_the_restore_on_brings_unsaved_text_back(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let is_new = |window: &AnyWindowHandle| !before.contains(window);
     opening.window = cx.windows().into_iter().find(is_new).unwrap();
+    assert!(opening.sees("Query 2", cx));
     opening.go_to("a.sql", cx);
 
     settings.click(("restore_tabs", 0usize), cx);
@@ -1730,7 +1731,7 @@ fn turning_the_restore_on_brings_unsaved_text_back(cx: &mut TestAppContext) {
     assert_eq!(opening.text(cx).as_deref(), Some("select 7"));
 }
 
-// A field takes its own keys first, so a command of the window would seem dead there.
+// While text is edited, one key can not do both.
 // GIVEN the page Keys
 // WHEN New query is given Ctrl+], which indents in the editor
 // THEN it is refused with the reason, and Ctrl+T still opens a query
