@@ -7,7 +7,10 @@ use tokio::time::timeout;
 
 use super::MAX_MESSAGE_CHARS;
 use super::run::{Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
-use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads, tls};
+use super::{
+    Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, PING_TIMEOUT, Password, Server, Tls,
+    only_reads, tls,
+};
 
 const BINARY_CHARSET: u16 = 63;
 
@@ -89,6 +92,8 @@ impl MySql {
             .pass(password.map(|password| password.expose_secret()))
             .db_name(schema.or(server.database.as_deref()))
             .prefer_socket(false)
+            // The driver leaves the pause and the number of the questions to the system
+            .tcp_keepalive(Some(KEEPALIVE_AFTER))
             .ssl_opts(ssl);
 
         let conn = Conn::new(opts).await.map_err(|error| db_error(error, ""))?;
@@ -101,6 +106,10 @@ impl MySql {
             opts: self.conn.opts().clone(),
             thread_id: self.conn.id(),
         }
+    }
+
+    pub async fn answers(&mut self) -> bool {
+        matches!(timeout(PING_TIMEOUT, self.conn.ping()).await, Ok(Ok(())))
     }
 
     pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
@@ -212,7 +221,7 @@ impl MySql {
             // A server's message can be as long as it likes, so it is not copied whole
             let said = match &error {
                 Error::Server(server) => Cow::Borrowed(server.message.as_str()),
-                other => Cow::Owned(other.to_string()),
+                other => Cow::Owned(said_once(other)),
             };
             messages.push(&["The warnings could not be read: ", &said]);
         }
@@ -362,9 +371,17 @@ fn type_name(column_type: ColumnType, charset: u16) -> &'static str {
     }
 }
 
+// An outer error of the driver repeats the words of the inner one
+fn said_once(error: &Error) -> String {
+    match error {
+        Error::Io(error) => error.to_string(),
+        error => error.to_string(),
+    }
+}
+
 fn db_error(error: Error, sql: &str) -> DbError {
     let Error::Server(server) = error else {
-        return DbError::lost(error.to_string());
+        return DbError::lost(said_once(&error));
     };
 
     // MySQL names the place only by quoting the text that follows it

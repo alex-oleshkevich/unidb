@@ -403,6 +403,7 @@ fn shown(index: usize, row: &Row, marks: Option<Marks>, has_focus: bool, cx: &Ap
         Outcome::Done => duration(past.millis),
         Outcome::Stopped => "stopped".to_string(),
         Outcome::Failed => "failed".to_string(),
+        Outcome::Lost => "connection lost".to_string(),
     };
     let first = match marks {
         Some(marks) => div()
@@ -450,9 +451,10 @@ fn shown(index: usize, row: &Row, marks: Option<Marks>, has_focus: bool, cx: &Ap
                         .child(clock(past.at))
                         .child(
                             div()
-                                .when(past.outcome == Outcome::Failed, |result| {
-                                    result.text_color(palette.error)
-                                })
+                                .when(
+                                    matches!(past.outcome, Outcome::Failed | Outcome::Lost),
+                                    |result| result.text_color(palette.error),
+                                )
                                 .child(result),
                         ),
                 ),

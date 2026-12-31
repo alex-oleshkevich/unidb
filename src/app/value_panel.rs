@@ -23,6 +23,7 @@ use super::ToggleValue;
 use super::clipboard::copy as copy_text;
 use super::controls::{normal, segments};
 use super::grid::{Grid, is_whole, short};
+use super::reader::Heard;
 use super::result::grouped;
 use super::shell::Shell;
 use super::tab::OpenTab;
@@ -285,11 +286,11 @@ impl ValuePanel {
         self.content = Content::Reading;
         self._read = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
-            let (cell, len, error) = match read {
-                None => (cell, len, None),
+            let (cell, len, heard, error) = match read {
+                None => (cell, len, None, None),
                 Some(read) => match read.await {
-                    Ok((whole, len)) => (whole, len, None),
-                    Err(error) => (cell, len, Some(error)),
+                    Ok((whole, len)) => (whole, len, Some(Heard::Answer), None),
+                    Err(error) => (cell, len, Some(Heard::of(&error)), Some(error)),
                 },
             };
             let (cell, pretty) = cx
@@ -302,7 +303,12 @@ impl ValuePanel {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.error = error.map(SharedString::from);
+                if let Some(heard) = heard
+                    && let Some(OpenTab::Table(tab)) = &this.tab
+                {
+                    tab.update(cx, |tab, cx| tab.recheck(heard, window, cx));
+                }
+                this.error = error.map(|error| error.message.into());
                 this.show(cell, pretty, len, window, cx);
                 cx.notify();
             })

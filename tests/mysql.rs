@@ -167,6 +167,41 @@ async fn knows_an_ended_session() {
     assert!(seen.error().connection_lost, "{seen:?}");
 }
 
+// The driver wraps the error of the system twice, and the user reads its words once.
+// GIVEN an address where nothing listens
+// WHEN a session is opened
+// THEN the message says "Input/output error" once
+#[tokio::test(flavor = "multi_thread")]
+async fn says_once_what_went_wrong() {
+    let (target, password) = Target::parse("mysql://ann@127.0.0.1:1/shop").unwrap();
+
+    let error = Session::open(target, password, Access::ReadOnly)
+        .await
+        .err()
+        .unwrap();
+
+    assert_eq!(error.message.matches("Input/output error").count(), 1);
+}
+
+// A session is known to be dead before the next page is sent.
+// GIVEN an open session
+// WHEN the server ends it while nothing runs
+// THEN it is alive before and dead after
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn notices_the_end_of_an_idle_session() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    let seen = all(&session, "set session wait_timeout = 2").await;
+    assert!(seen.is_complete(), "{seen:?}");
+    // Long enough to be asked, and that is a use of the session
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(session.is_alive().await);
+
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    assert!(!session.is_alive().await);
+}
+
 // Warnings come with the run that caused them, and the statement is not sent again.
 // GIVEN a table with a unique column that holds 1
 // WHEN "insert ignore" of 1 and 2 is run, and a select that divides by zero is run read-only

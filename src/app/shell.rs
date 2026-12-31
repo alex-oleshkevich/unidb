@@ -21,7 +21,7 @@ use gpui_kit::{
     AnyView, App, AppContext as _, Context, Entity, EntityId, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
     PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, canvas, div, px,
+    Subscription, Task, WeakEntity, Window, canvas, div, px,
 };
 use rever_ui::{
     Palette, Panel, Panels, PanelsChanged, Side, WorkbenchState, empty_state, icon_button,
@@ -36,15 +36,17 @@ use super::dialogs::{Changed, DialogEvent, SaveAs, SignIn, ValueDialog};
 use super::finder::{Finder, FinderEvent, Found, Pick};
 use super::frame_stats::FrameStats;
 use super::history_panel::{HistoryEvent, HistoryPanel, clock, one_line};
+use super::offline::Offline;
 use super::preferences::Preferences;
 use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popover};
 use super::query_tab::{QueryTab, Source, file_title};
-use super::reader::SharedReader;
+use super::reader::{Heard, SharedReader};
 use super::settings_window::{self, OpenProject};
 use super::suggest::SharedCatalog;
 use super::tab::{OpenTab, table_icon};
 use super::table_tab::TableTab;
 use super::tree::{self, Node, TreeRows, connection_row, group_row, schema_row};
+use super::updates::Updates;
 use super::value_panel::ValuePanel;
 use super::window_controls::window_controls;
 use super::{
@@ -56,7 +58,7 @@ use super::{
 use crate::browse::Page;
 use crate::catalog::{Catalog, Table};
 use crate::completion::quoted;
-use crate::db::{Access, DbError, Password, Target};
+use crate::db::{Access, DbError, Engine, Password, Target};
 use crate::files;
 use crate::layout::{Layout, LayoutFile, LeftPanel, SavedPanel, SavedTab};
 use crate::local::{Approval, KnownProject, Local, State};
@@ -69,6 +71,8 @@ const MESSAGE_CHARS: usize = 500;
 const PATH_CHARS: usize = 28;
 const ROW_HEIGHT: f32 = 26.;
 const SAVE_LAYOUT: Duration = Duration::from_secs(1);
+// How long a session that worked before may take to answer
+const SILENCE: Duration = Duration::from_secs(5);
 const MAX_PROJECTS: usize = 50;
 const QUERIES_MAX_HEIGHT: f32 = 220.;
 const COMMAND_CHARS: usize = 120;
@@ -95,6 +99,10 @@ pub struct Entry {
     pub shared: SharedCatalog,
     pub reader: SharedReader,
     pub settings: Entity<Settings>,
+    // Why the server could not be reached the last time, also while it is tried again
+    pub offline: Option<DbError>,
+    // A tab got an answer while the tree was still asking
+    is_reached: bool,
     pub history: Entity<HistoryPanel>,
     approval: Option<Approval>,
 }
@@ -116,6 +124,8 @@ impl Entry {
             schema: Schema::Closed,
             shared: Rc::new(RefCell::new(None)),
             reader: SharedReader::default(),
+            offline: None,
+            is_reached: false,
             history,
             approval,
         }
@@ -253,6 +263,7 @@ impl Shell {
             this.save_layout_later(cx);
         })
         .detach();
+        cx.observe_global::<Updates>(|_, cx| cx.notify()).detach();
         let is_restoring = settings.read(cx).is_on(Setting::RestoreTabs);
         let mut kept = None;
         let (layout_file, layout, problem) = match opened.layout {
@@ -635,14 +646,15 @@ impl Shell {
         self.open.insert(connection_row(index));
         if self.entries[index].is_changed() {
             self.entries[index].schema = Schema::Changed;
+            self.entries[index].offline = None;
             self.open_changed(index, window, cx);
             return;
         }
 
         let runtime = cx.global::<Runtime>().clone();
         let entry = &mut self.entries[index];
-        let had_session = matches!(entry.schema, Schema::Loaded { .. });
         entry.schema = Schema::Loading;
+        entry.is_reached = false;
         let connection = entry.connection.clone();
         let engine = connection.target.engine();
         let login = entry.login.clone();
@@ -659,6 +671,8 @@ impl Shell {
                 }
                 loaded.map(Arc::new)
             };
+            let patience = || cx.background_executor().timer(SILENCE);
+            let had_session = reader.drop_silent(patience).await;
             let mut loaded = load().await;
             // The session was open before, and the server may have closed it since
             if had_session && matches!(&loaded, Err(error) if error.connection_lost) {
@@ -681,6 +695,18 @@ impl Shell {
                     }
                     Err(error) => Schema::Failed(error),
                 };
+                entry.offline = None;
+                if let Schema::Failed(error) = &entry.schema
+                    && error.connection_lost
+                    && !error.is_login_refused()
+                {
+                    entry.offline = Some(error.clone());
+                    // A server that refuses a new session can still be busy with a page
+                    if error.code.is_none() || engine == Engine::Sqlite {
+                        entry.reader.give_up();
+                    }
+                }
+                let is_outdated = entry.offline.is_some() && entry.is_reached;
                 if matches!(entry.schema, Schema::Loaded { .. }) && entry.approval.is_none() {
                     let access = entry.access;
                     this.approve(index, access, cx);
@@ -702,9 +728,10 @@ impl Shell {
                         continue;
                     }
                     tab.update(cx, |tab, cx| match &entry.schema {
-                        Schema::Failed(error) => tab.fail_first(error.message.clone(), cx),
+                        Schema::Failed(error) => tab.fail_first(error, cx),
                         _ => {
                             tab.catalog_loaded(cx);
+                            tab.back_online(cx);
                             if place == this.active {
                                 tab.load_first(window, cx);
                             }
@@ -716,6 +743,9 @@ impl Shell {
                 }
                 // The load above can have changed the name's case
                 this.mark_table(cx);
+                if is_outdated {
+                    this.refresh(index, window, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -999,6 +1029,70 @@ impl Shell {
             && !matches!(self.entries[index].schema, Schema::Loading)
         {
             self.refresh(index, window, cx);
+            cx.notify();
+        }
+    }
+
+    // Asked for by the user, unlike a tree that looks again by itself
+    pub fn reconnect(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            if let OpenTab::Table(tab) = tab
+                && tab.read(cx).connection.connection_id == connection_id
+            {
+                tab.update(cx, |tab, _| tab.ask_lost());
+            }
+        }
+        self.load_tree(connection_id, window, cx);
+    }
+
+    // A tab has learned whether the server answers. When the tree says otherwise, it looks again
+    pub fn recheck(
+        &mut self,
+        connection_id: &str,
+        heard: Heard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.index_of(connection_id) else {
+            return;
+        };
+
+        let entry = &mut self.entries[index];
+        entry.is_reached |= matches!(heard, Heard::Answer | Heard::Refusal);
+        let is_offline = entry.offline.is_some();
+        let is_news = match heard {
+            Heard::Answer => is_offline,
+            Heard::Refusal => true,
+            Heard::Silence => !is_offline,
+            Heard::Nothing => false,
+        };
+        if is_news {
+            self.load_tree(connection_id, window, cx);
+        }
+    }
+
+    pub fn offline(&self, connection_id: &str, shell: WeakEntity<Self>) -> Option<Offline> {
+        let entry = &self.entries[self.index_of(connection_id)?];
+        let error = entry.offline.as_ref()?;
+        let is_trying = matches!(entry.schema, Schema::Loading);
+
+        Some(Offline::new(
+            &entry.connection,
+            error,
+            is_trying,
+            self.home.is_some(),
+            shell,
+        ))
+    }
+
+    pub fn edit_connection(
+        &mut self,
+        connection_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.index_of(connection_id) {
+            self.open_form(Some(index), window, cx);
         }
     }
 
@@ -2851,6 +2945,7 @@ impl Shell {
         let left_open = self.workbench.read(cx).panels().left.open;
         let is_shown = |left| left_open && self.left == left;
         let active = self.tabs.get(self.active);
+        let newer = cx.try_global::<Updates>().and_then(Updates::newer);
         let has_session = self
             .entries
             .iter()
@@ -2923,6 +3018,17 @@ impl Shell {
                     .flat_map(|tab| tab.status(cx))
                     .map(|text| div().px(px(6.)).child(text)),
             )
+            .children(newer.map(|version| {
+                small(Button::new("update"))
+                    .link()
+                    .label(format!("unidb {version} is out"))
+                    .on_click(|_, _, cx| {
+                        let page = cx.try_global::<Updates>().and_then(Updates::page);
+                        if let Some(page) = page {
+                            cx.open_url(&page);
+                        }
+                    })
+            }))
     }
 
     // A query can be let to write on its own, a table only with its whole connection

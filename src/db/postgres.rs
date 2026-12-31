@@ -13,7 +13,10 @@ use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, Error, SimpleQue
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::run::{Cell, Column, Kind, Messages, Sink};
-use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads, tls};
+use super::{
+    Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, KEEPALIVE_AGAIN, KEEPALIVE_TIMES, Password,
+    Server, Tls, only_reads, tls,
+};
 
 // The server takes a cancel without an answer, so this is the time to act on it
 const CANCEL_LANDS: Duration = Duration::from_millis(500);
@@ -51,6 +54,11 @@ impl Postgres {
             .port(server.port)
             .user(&server.user)
             .application_name("unidb")
+            .keepalives_idle(KEEPALIVE_AFTER)
+            .keepalives_interval(KEEPALIVE_AGAIN)
+            .keepalives_retries(KEEPALIVE_TIMES)
+            // What was sent and never confirmed gets the same time; only Linux has it
+            .tcp_user_timeout(KEEPALIVE_AFTER + KEEPALIVE_AGAIN * KEEPALIVE_TIMES)
             .ssl_mode(match server.tls {
                 Tls::Off => SslMode::Disable,
                 Tls::Unverified | Tls::Verified { .. } => SslMode::Require,
@@ -108,6 +116,10 @@ impl Postgres {
             token: self.client.cancel_token(),
             tls: self.tls.clone(),
         }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.client.is_closed()
     }
 
     // Nothing more is read, not even the rest of an answer
@@ -347,5 +359,6 @@ fn db_error(error: &Error, sql: &str) -> DbError {
             server.parsed_severity(),
             Some(Severity::Fatal | Severity::Panic)
         ),
+        ..DbError::default()
     }
 }

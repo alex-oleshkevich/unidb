@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -17,11 +19,11 @@ use gpui_kit::{
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
-use unidb::app::{self, CloseWindow, Opened, OpenedProject, ShowValue};
-use unidb::db::Password;
+use unidb::app::{self, CloseWindow, Opened, OpenedProject, ShowValue, updates};
+use unidb::db::{Access, Password};
 use unidb::history::{History, Outcome};
 use unidb::layout::SavedTab;
-use unidb::local::{Claim, Local};
+use unidb::local::{Approval, Claim, Local};
 use unidb::project::{ConnectionKind, Project};
 use unidb::secrets::{Keyring, SecretError};
 use unidb::settings::{Setting, Value};
@@ -150,6 +152,14 @@ fn show(
     }
 }
 
+fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !is_done() {
+        assert!(started.elapsed() < PATIENCE, "{what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 struct SettingsView(AnyWindowHandle);
 
 impl SettingsView {
@@ -188,6 +198,26 @@ impl Opening {
 
     fn sees(&self, label: &str, cx: &mut TestAppContext) -> bool {
         self.with(cx, |window, _| !window.find_all_by_label(label).is_empty())
+    }
+
+    // The tab says that a lost statement may have been carried out
+    fn is_in_doubt(&self, cx: &mut TestAppContext) -> bool {
+        self.with(cx, |window, _| {
+            window.try_find("may-have-written").is_some()
+        })
+    }
+
+    // Opens the form of the first connection and saves it as it is
+    fn save_connection(&self, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| click(window, 79., MouseButton::Right, cx));
+        for key in ["down", "down", "enter"] {
+            self.press(key, cx);
+        }
+        self.with(cx, |window, cx| window.click("save", cx));
+    }
+
+    fn is_online(&self, cx: &mut TestAppContext) -> bool {
+        !self.sees("Reconnect", cx) && !self.sees("Connecting…", cx)
     }
 
     fn lists(&self, label: &str, cx: &mut TestAppContext) -> bool {
@@ -258,13 +288,17 @@ impl Opening {
     }
 
     fn filter(&self, condition: &str, cx: &mut TestAppContext) {
+        self.type_filter(condition, cx);
+        self.press("enter", cx);
+    }
+
+    fn type_filter(&self, condition: &str, cx: &mut TestAppContext) {
         self.with(cx, |window, cx| {
             let field = window.find_by_label("WHERE").bounds().center();
             click_at(window, field, MouseButton::Left, cx);
         });
         self.press("secondary-a", cx);
         self.paste(condition, cx);
-        self.press("enter", cx);
     }
 
     // What the open table would send after a restart
@@ -347,6 +381,33 @@ impl Opening {
         cx.write_to_clipboard(ClipboardItem::new_string(address.to_string()));
         self.with(cx, |window, cx| window.press("secondary-v", cx));
     }
+}
+
+// The user has allowed writes on the connection before
+fn open_writable(cx: &mut TestAppContext) -> Opening {
+    open_timed(0, cx)
+}
+
+// Also with a statement timeout, in seconds
+fn open_timed(timeout: u32, cx: &mut TestAppContext) -> Opening {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("unidb.toml"), SQLITE_FILE).unwrap();
+    fs::create_dir(root.path().join("queries")).unwrap();
+    let opened = opened_at(root.path(), data.path());
+    let project = opened.project.as_ref().unwrap();
+    let approval = Approval::new(&opened.connections[0], Access::Write);
+    project
+        .local
+        .update(|state| {
+            state.approve(&project.known.project_id, "till", approval);
+            let timeout = Some(Value::Number(timeout));
+            state.settings.set(Setting::StatementTimeout, timeout);
+        })
+        .unwrap();
+    let opened = opened_at(root.path(), data.path());
+
+    show(opened, root, data, Runtime::new().unwrap(), cx)
 }
 
 // The table "items" in a tab; the project has the query "a.sql"
@@ -856,6 +917,35 @@ impl Opening {
             thread::sleep(Duration::from_millis(10));
         }
     }
+
+    // The palette knows the tables that were read before it opened, and the tree shows one more
+    fn show_orders(&self, cx: &mut TestAppContext) {
+        let started = Instant::now();
+        loop {
+            self.with(cx, |window, cx| window.press("secondary-p", cx));
+            self.with(cx, |window, cx| window.input("orders", cx));
+            if self.with(cx, |window, _| window.find_all_by_label("orders").len() > 1) {
+                break;
+            }
+            assert!(started.elapsed() < PATIENCE, "the table never came");
+            self.with(cx, |window, cx| window.press("escape", cx));
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.with(cx, |window, cx| window.press("enter", cx));
+    }
+
+    fn outcomes(&self) -> Vec<Outcome> {
+        let local = Local::at(self.data.path());
+        let known = local.opened(self.root.path()).unwrap();
+
+        outcomes(&History::new(local, &known.project_id))
+    }
+}
+
+fn outcomes(history: &History) -> Vec<Outcome> {
+    let past = history.list("").unwrap();
+
+    past.iter().map(|past| past.outcome).collect()
 }
 
 fn open_table(script: &str, cx: &mut TestAppContext) -> Opening {
@@ -869,20 +959,7 @@ fn open_table(script: &str, cx: &mut TestAppContext) -> Opening {
     let mut opened = Opened::quick(&format!("sqlite://{}", file.display())).unwrap();
     opened.scratchpad = data.path().join("scratchpad.sql");
     let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
-
-    // The palette knows the tables that were read before it opened, and the tree shows one more
-    let started = Instant::now();
-    loop {
-        opening.with(cx, |window, cx| window.press("secondary-p", cx));
-        opening.with(cx, |window, cx| window.input("orders", cx));
-        if opening.with(cx, |window, _| window.find_all_by_label("orders").len() > 1) {
-            break;
-        }
-        assert!(started.elapsed() < PATIENCE, "the table never came");
-        opening.with(cx, |window, cx| window.press("escape", cx));
-        thread::sleep(Duration::from_millis(10));
-    }
-    opening.with(cx, |window, cx| window.press("enter", cx));
+    opening.show_orders(cx);
 
     opening
 }
@@ -1854,6 +1931,738 @@ fn runs_every_statement_of_a_long_script(cx: &mut TestAppContext) {
     });
 }
 
+// A connection that is away says why and offers the way back, and it runs nothing by itself.
+// GIVEN a project whose SQLite file is not there
+// WHEN a statement that may write is run, the file comes back, and Reconnect is clicked
+// THEN the tab offers Reconnect and Edit connection until the file is read
+// AND the statement runs only when the user runs it again
+#[gpui_kit::test]
+fn a_lost_connection_comes_back_by_a_click(cx: &mut TestAppContext) {
+    let opening = open_writable(cx);
+    let file = opening.root.path().join("till.db");
+    opening.with(cx, |window, cx| {
+        window.input("create table ran (id integer)", cx);
+    });
+    opening.press("secondary-enter", cx);
+    wait_until("no way back", || {
+        opening.sees("Reconnect", cx) && opening.sees("Edit connection", cx)
+    });
+    // It never left, so nothing hints that it may have run
+    assert!(!opening.is_in_doubt(cx));
+    wait_until("no history", || opening.outcomes() == [Outcome::Failed]);
+
+    let database = rusqlite::Connection::open(&file).unwrap();
+    database
+        .execute_batch("create table items (id integer)")
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("reconnect", cx));
+
+    wait_until("still offline", || opening.is_online(cx));
+    let tables = || -> i64 {
+        database
+            .query_row("select count(*) from sqlite_schema", [], |row| row.get(0))
+            .unwrap()
+    };
+    // Time for a run nobody asked for
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(500) {
+        opening.with(cx, |_, _| {});
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(tables(), 1);
+    opening.press("secondary-enter", cx);
+    wait_until("the user can not run it", || {
+        opening.with(cx, |_, _| {});
+        tables() == 2
+    });
+}
+
+// What was asked for when the server went away is read when it is back, and nothing else is.
+// GIVEN the table "items" in a tab, and its file unreadable
+// WHEN "id = 1" is sent, "id = 2" is typed but not sent, and the connection comes back
+// THEN the tab reads the rows of "id = 1"
+// AND a restart before that would have brought "id = 1" too
+#[gpui_kit::test]
+fn a_lost_page_is_read_when_the_server_is_back(cx: &mut TestAppContext) {
+    let opening = open_items(cx);
+    let file = opening.root.path().join("till.db");
+    let content = fs::read(&file).unwrap();
+    fs::write(&file, "x".repeat(content.len())).unwrap();
+    opening.filter("id = 1", cx);
+    wait_until("no way back", || opening.sees("Reconnect", cx));
+    opening.type_filter("id = 2", cx);
+    assert_eq!(opening.saved_filter(cx), "id = 1");
+
+    fs::write(&file, content).unwrap();
+    opening.with(cx, |window, cx| window.click("reconnect", cx));
+
+    wait_until("still away", || opening.is_online(cx));
+    assert_eq!(opening.saved_filter(cx), "id = 1");
+}
+
+// Reload asks for the lost page again, not for text that was never sent.
+// GIVEN the table "items" in a tab, and "id = 1" lost with the server
+// WHEN "id = 2" is typed but not sent, the server comes back, and Reload is clicked twice
+// THEN the tab reads the rows of "id = 1"
+// AND the connection is not offline any more
+#[gpui_kit::test]
+fn a_reload_sends_the_lost_page(cx: &mut TestAppContext) {
+    let opening = open_items(cx);
+    let file = opening.root.path().join("till.db");
+    let content = fs::read(&file).unwrap();
+    fs::write(&file, "x".repeat(content.len())).unwrap();
+    opening.filter("id = 1", cx);
+    wait_until("no way back", || opening.sees("Reconnect", cx));
+    opening.type_filter("id = 2", cx);
+
+    fs::write(&file, content).unwrap();
+    opening.with(cx, |window, cx| {
+        window.click("reload", cx);
+        window.click("reload", cx);
+    });
+
+    wait_until("still offline", || opening.is_online(cx));
+    assert_eq!(opening.saved_filter(cx), "id = 1");
+}
+
+// Only Enter sends the text of the fields, also after an error that has nothing to do with it.
+// GIVEN the table "items" in a tab, and "id = 1" that failed because the table is gone
+// WHEN "id = 2" is typed but not sent, and Reload is clicked
+// THEN the tab asks for "id = 1" again
+#[gpui_kit::test]
+fn a_reload_after_an_error_keeps_the_condition(cx: &mut TestAppContext) {
+    let opening = open_items(cx);
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute_batch("drop table items")
+        .unwrap();
+    opening.filter("id = 1", cx);
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.type_filter("id = 2", cx);
+
+    opening.with(cx, |window, cx| window.click("reload", cx));
+
+    assert_eq!(opening.saved_filter(cx), "id = 1");
+}
+
+// A page that waits for a server that went away does not wait for ever.
+// GIVEN the table "items" in a tab, and a page that is still being read
+// WHEN the tree finds that the server is away
+// THEN the page is given up
+// AND it is read again when the server is back
+#[gpui_kit::test]
+fn a_page_on_its_way_is_lost_with_the_server(cx: &mut TestAppContext) {
+    let opening = open_items(cx);
+    let file = opening.root.path().join("till.db");
+    let fill = |id: i64| {
+        rusqlite::Connection::open(&file)
+            .unwrap()
+            .execute("insert into items values (?1)", [id])
+            .unwrap();
+    };
+    fill(i64::MAX);
+    // Counts to the largest id in the table
+    let slow = "id <= (with recursive n(x) as (select 1 union all select x + 1 from n \
+                where x < (select max(id) from items)) select count(*) from n)";
+    opening.filter(slow, cx);
+    wait_until("the page is read", || opening.sees("Stop", cx));
+
+    fs::remove_file(&file).unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("the page still waits", || {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        opening.sees("Reconnect", cx) && !opening.sees("Stop", cx)
+    });
+
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("create table items (id integer)")
+        .unwrap();
+    fill(1);
+    opening.with(cx, |window, cx| window.click("reconnect", cx));
+    wait_until("still offline", || opening.is_online(cx));
+    assert_eq!(opening.saved_filter(cx), slow);
+}
+
+// A saved connection is opened again, but it is no wish to read a heavy page once more.
+// GIVEN the table "items" in a tab, and a page that is still being read
+// WHEN the connection is saved in its form as it was
+// THEN the page is stopped, and it is read again when the user asks for it
+#[gpui_kit::test]
+fn a_saved_connection_does_not_repeat_a_page(cx: &mut TestAppContext) {
+    let opening = open_items(cx);
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute("insert into items values (1)", [])
+        .unwrap();
+    opening.filter(
+        "id <= (with recursive n(x) as (select 1 union all select x + 1 from n) \
+         select count(*) from n)",
+        cx,
+    );
+    wait_until("the page is not read", || opening.sees("Stop", cx));
+
+    opening.save_connection(cx);
+
+    let again =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("again").is_some());
+    wait_until("the page is not stopped", || again(cx));
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(1) {
+        assert!(again(cx));
+        thread::sleep(Duration::from_millis(20));
+    }
+    opening.with(cx, |window, cx| window.click("again", cx));
+    wait_until("the page is not read again", || opening.sees("Stop", cx));
+
+    // The test ends only when the endless page is over
+    opening.filter("id = 1", cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("1").is_empty()
+    });
+}
+
+// A page that was refused before it left waits for the reason to go, not for a click.
+// GIVEN the table "items" in a tab, which the tree does not have any more
+// WHEN the table is there again, and the connection is saved in its form as it was
+// THEN the rows are read without Reload
+#[gpui_kit::test]
+fn a_table_that_is_back_is_read_with_its_connection(cx: &mut TestAppContext) {
+    let opening = open_items(cx);
+    let run = |sql: &str| {
+        rusqlite::Connection::open(opening.root.path().join("till.db"))
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    };
+    run("drop table items; create table others (id integer)");
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("others", cx);
+    opening.press("escape", cx);
+    opening.with(cx, |window, cx| window.click("reload", cx));
+
+    run("create table items (id integer); insert into items values (7)");
+    opening.save_connection(cx);
+
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("7").is_empty()
+    });
+}
+
+// A mistake found here has nothing to do with the server, so "offline" does not hide it.
+// GIVEN the rows of a table, and a connection that is offline
+// WHEN a condition with an open bracket is sent
+// THEN the tab shows the error beside Reconnect
+#[gpui_kit::test]
+fn offline_does_not_hide_a_mistake(cx: &mut TestAppContext) {
+    let opening = open_items(cx);
+    let file = opening.root.path().join("till.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute("insert into items values (7)", [])
+        .unwrap();
+    opening.filter("id = 7", cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("7").is_empty()
+    });
+    let length = fs::read(&file).unwrap().len();
+    fs::write(&file, "x".repeat(length)).unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+
+    opening.filter("id in (1, 2", cx);
+
+    assert!(opening.with(cx, |window, _| window.try_find("table-error").is_some()));
+    assert!(opening.sees("Reconnect", cx));
+}
+
+// A tab with a session of its own shows that the server is there.
+// GIVEN a query that has run, and a tree that could not read the file later
+// WHEN the file is readable again, and the query runs in the same tab
+// THEN the connection is not offline any more
+#[gpui_kit::test]
+fn an_answer_in_a_tab_ends_offline(cx: &mut TestAppContext) {
+    let opening = open_writable(cx);
+    let file = opening.root.path().join("till.db");
+    fs::write(&file, "").unwrap();
+    opening.with(cx, |window, cx| {
+        window.input("create table if not exists ran (id integer)", cx);
+    });
+    opening.press("secondary-enter", cx);
+    wait_until("the query did not run", || {
+        opening.is_online(cx) && fs::metadata(&file).unwrap().len() > 0
+    });
+
+    let content = fs::read(&file).unwrap();
+    fs::write(&file, "x".repeat(content.len())).unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+    fs::write(&file, content).unwrap();
+    opening.press("secondary-enter", cx);
+
+    wait_until("still offline", || opening.is_online(cx));
+}
+
+// The statement timeout is unidb's own, so it tells nothing about the server.
+// GIVEN a tab with a session of its own, a tree that could not read the file, and the file back
+// WHEN a statement of that tab is stopped by the timeout
+// THEN the connection is still offline, and nothing connects again
+#[gpui_kit::test]
+fn a_timeout_does_not_end_offline(cx: &mut TestAppContext) {
+    let opening = open_timed(1, cx);
+    let file = opening.root.path().join("till.db");
+    fs::write(&file, "").unwrap();
+    opening.with(cx, |window, cx| {
+        window.input("create table ran (id integer)", cx);
+    });
+    opening.press("secondary-enter", cx);
+    wait_until("the query did not run", || {
+        opening.is_online(cx) && opening.outcomes() == [Outcome::Done]
+    });
+    let content = fs::read(&file).unwrap();
+    fs::write(&file, "x".repeat(content.len())).unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+    fs::write(&file, content).unwrap();
+
+    opening.press("secondary-a", cx);
+    let endless = "insert into ran with recursive n(i) as \
+                   (select 1 union all select i + 1 from n) select count(*) from n";
+    opening.paste(endless, cx);
+    opening.press("secondary-enter", cx);
+    wait_until("it was not stopped", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes() == [Outcome::Failed, Outcome::Done]
+    });
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(500) {
+        assert!(opening.sees("Reconnect", cx));
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// A database of its own on the test server, with ORDERS in it
+struct Served {
+    runtime: Runtime,
+    address: String,
+    history: History,
+}
+
+impl Served {
+    fn run(&self, sql: &str) -> common::Seen {
+        self.run_at(&self.address, sql)
+    }
+
+    fn run_at(&self, address: &str, sql: &str) -> common::Seen {
+        self.runtime.block_on(async {
+            let session = common::open(address, Access::Write).await;
+            let seen = common::all(&session, sql).await;
+            assert!(seen.is_complete(), "{seen:?}");
+            seen
+        })
+    }
+
+    fn end_sessions(&self) {
+        let ended = self.run(
+            "select pg_terminate_backend(pid) from pg_stat_activity \
+             where datname = current_database() and pid <> pg_backend_pid()",
+        );
+        assert!(!ended.rows.is_empty());
+        // The end of a session crosses from another thread
+        thread::sleep(Duration::from_millis(500));
+    }
+
+    // Takes no new session, and ends the ones it is told to
+    fn go_away(&self, ended: &str) {
+        self.accept(false);
+        let (_, database) = self.address.rsplit_once('/').unwrap();
+        self.run_at(
+            &common::server("UNIDB_TEST_POSTGRES"),
+            &format!(
+                "select pg_terminate_backend(pid) from pg_stat_activity \
+                 where datname = '{database}' and {ended}"
+            ),
+        );
+    }
+
+    fn accept(&self, accepts: bool) {
+        let (_, database) = self.address.rsplit_once('/').unwrap();
+        self.run_at(
+            &common::server("UNIDB_TEST_POSTGRES"),
+            &format!("alter database {database} allow_connections {accepts}"),
+        );
+    }
+
+    fn sleepers(&self) -> usize {
+        let active = self.run(
+            "select 1 from pg_stat_activity where datname = current_database() \
+             and pid <> pg_backend_pid() and state = 'active' and query like '%pg_sleep%'",
+        );
+        active.rows.len()
+    }
+}
+
+fn open_served(database: &str, cx: &mut TestAppContext) -> (Opening, Served) {
+    open_served_as(None, database, cx)
+}
+
+fn open_served_as(
+    role: Option<&str>,
+    database: &str,
+    cx: &mut TestAppContext,
+) -> (Opening, Served) {
+    let address = common::server("UNIDB_TEST_POSTGRES");
+    let (server, _) = address.rsplit_once('/').unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut served = Served {
+        runtime: Runtime::new().unwrap(),
+        address: address.clone(),
+        history: History::new(Local::at(data.path()), "test"),
+    };
+    served.run(&format!("drop database if exists {database}"));
+    served.run(&format!("create database {database}"));
+    served.address = format!("{server}/{database}");
+    for statement in ORDERS.split(';') {
+        served.run(statement);
+    }
+
+    let address = if let Some(role) = role {
+        served.run(&format!("drop role if exists {role}"));
+        served.run(&format!("create role {role} login password 'test'"));
+        served.run(&format!("grant select on orders to {role}"));
+        let (_, place) = served.address.rsplit_once('@').unwrap();
+        format!("postgres://{role}:test@{place}")
+    } else {
+        served.address.clone()
+    };
+
+    let mut opened = Opened::quick(&address).unwrap();
+    opened.scratchpad = data.path().join("scratchpad.sql");
+    opened.history = served.history.clone();
+    let root = tempfile::tempdir().unwrap();
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+    opening.show_orders(cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+
+    (opening, served)
+}
+
+// A session that ended while nobody used it costs the user no second click.
+// GIVEN the rows of a table, a new row, and every session ended by the server
+// WHEN Reload is clicked once
+// THEN the new row is there
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_reload_outlives_an_idle_session(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_idle", cx);
+    served.run("insert into orders values (4, 'later')");
+    served.end_sessions();
+
+    opening.with(cx, |window, cx| window.click("reload", cx));
+
+    opening.wait_for("new row", cx, |window| {
+        !window.find_all_by_label("later").is_empty()
+    });
+}
+
+// A page that may have reached the server is not sent again: somebody can have ended it on purpose.
+// GIVEN a page that the server is still reading
+// WHEN the server ends its session
+// THEN the page is lost, and the server does not get it again
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn an_ended_page_is_not_sent_again(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_page", cx);
+    opening.filter("pg_sleep(60) is not null and 1 = 1", cx);
+    wait_until("the page was not sent", || {
+        opening.with(cx, |_, _| {});
+        served.sleepers() == 1
+    });
+    wait_until("no way to stop", || opening.sees("Stop", cx));
+
+    served.end_sessions();
+
+    wait_until("still waiting", || !opening.sees("Stop", cx));
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(1) {
+        opening.with(cx, |_, _| {});
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(served.sleepers(), 0);
+    assert!(!opening.sees("Stop", cx));
+}
+
+// The page can be what took the server down, so an answer to something else does not send it again.
+// GIVEN a page lost while the server was reading it, and a server that takes no new session
+// WHEN the server is back, and a query in another tab is answered
+// THEN the page is not sent, also when its tab is in front
+// AND Reconnect sends it
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn only_the_user_sends_an_ended_page_again(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_twice", cx);
+    let run_query = |cx: &mut TestAppContext| {
+        let runs = outcomes(&served.history).len();
+        opening.press("secondary-enter", cx);
+        wait_until("the query did not run", || {
+            opening.with(cx, |_, _| {});
+            outcomes(&served.history).len() > runs
+        });
+        assert_eq!(outcomes(&served.history)[0], Outcome::Done);
+    };
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| window.input("select 1", cx));
+    run_query(cx);
+    opening.show_orders(cx);
+    opening.filter("pg_sleep(60) is not null", cx);
+    wait_until("the page was not sent", || {
+        opening.with(cx, |_, _| {});
+        served.sleepers() == 1
+    });
+
+    served.go_away("state = 'active'");
+    wait_until("not offline", || {
+        opening.sees("Reconnect", cx) && !opening.sees("Stop", cx)
+    });
+    served.accept(true);
+    opening.press("secondary-shift-s", cx);
+    run_query(cx);
+    wait_until("still offline", || opening.is_online(cx));
+    opening.show_orders(cx);
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(1) {
+        assert!(!opening.sees("Stop", cx));
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(served.sleepers(), 0);
+
+    served.go_away("true");
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline again", || opening.sees("Reconnect", cx));
+    served.accept(true);
+    opening.with(cx, |window, cx| window.click("reconnect", cx));
+    wait_until("the page was not sent again", || {
+        opening.with(cx, |_, _| {});
+        served.sleepers() == 1
+    });
+}
+
+// A refused login is not "offline", and the page it kept back is read all the same.
+// GIVEN the rows of a table, and a server that has ended the session and refuses the role
+// WHEN Reload is clicked, the role is let in again, and the tree is refreshed
+// THEN the page is read without another click
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_page_that_never_left_is_read_after_a_refusal(cx: &mut TestAppContext) {
+    let (opening, served) = open_served_as(Some("shut_out"), "refused_page", cx);
+    served.run("alter role shut_out nologin");
+    served.run("insert into orders values (4, 'later')");
+    served.end_sessions();
+    opening.with(cx, |window, cx| window.click("reload", cx));
+    opening.wait_for("refusal", cx, |window| {
+        window.try_find("table-error").is_some()
+    });
+
+    served.run("alter role shut_out login");
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+
+    opening.wait_for("new row", cx, |window| {
+        !window.find_all_by_label("later").is_empty()
+    });
+}
+
+// The rest of a long value is read on its own, and that costs no second try either.
+// GIVEN a table whose first note is JSON longer than the grid keeps, and every session ended
+// WHEN the note is opened
+// THEN it is formatted, which only a whole document can be
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_long_value_outlives_an_idle_session(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_value", cx);
+    served.run("insert into orders values (0, '[\"' || repeat('x', 100000) || '\"]')");
+    opening.with(cx, |window, cx| window.click("reload", cx));
+    opening.wait_for("long note", cx, |window| {
+        !window.find_all_by_label("0").is_empty()
+    });
+    opening.press("right", cx);
+    served.end_sessions();
+
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(ShowValue), cx);
+    });
+
+    wait_until("the value is not whole", || {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        opening.sees("Original", cx)
+    });
+}
+
+// The session of a query tab has settings, temporary tables and a transaction: it never changes
+// without a word.
+// GIVEN a query tab that has run a statement, and its session ended by the server
+// WHEN the statement is run again
+// THEN it is lost with the connection, and the tab says that it may have been carried out
+// AND only the next run opens a session
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_query_tab_does_not_reconnect_by_itself(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_query", cx);
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| window.input("select 1", cx));
+    let run = |expected: &[Outcome], cx: &mut TestAppContext| {
+        opening.press("secondary-enter", cx);
+        wait_until("the query did not end so", || {
+            opening.with(cx, |_, _| {});
+            outcomes(&served.history) == expected
+        });
+    };
+    run(&[Outcome::Done], cx);
+
+    served.end_sessions();
+
+    run(&[Outcome::Lost, Outcome::Done], cx);
+    assert!(opening.is_in_doubt(cx));
+    run(&[Outcome::Done, Outcome::Lost, Outcome::Done], cx);
+    assert!(!opening.is_in_doubt(cx));
+}
+
+// A wrong address is corrected from the tab that could not use it.
+// GIVEN a project whose SQLite file is not there
+// WHEN Edit connection is clicked
+// THEN the form of the connection is open
+#[gpui_kit::test]
+fn a_lost_connection_leads_to_its_form(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    wait_until("no way to the form", || opening.sees("Edit connection", cx));
+
+    opening.with(cx, |window, cx| window.click("edit-connection", cx));
+
+    opening.with(cx, |window, _| assert!(window.try_find("check").is_some()));
+}
+
+// A table that came back from the last run waits for its server too.
+// GIVEN the table "items" open in a tab, and its file gone while the program does not run
+// WHEN the program starts, the file comes back, and Reconnect is clicked
+// THEN the tab offers Reconnect, and then Load rows
+#[gpui_kit::test]
+fn a_table_of_a_lost_connection_comes_back(cx: &mut TestAppContext) {
+    let mut opening = open(SQLITE_FILE, cx);
+    let file = opening.root.path().join("till.db");
+    let away = opening.root.path().join("away.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("create table items (id integer)")
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("items", cx);
+    opening.press("enter", cx);
+
+    opening.restart_after(cx, |_| fs::rename(&file, &away).unwrap());
+    wait_until("no way back", || opening.sees("Reconnect", cx));
+    fs::rename(&away, &file).unwrap();
+    opening.with(cx, |window, cx| window.click("reconnect", cx));
+
+    wait_until("still offline", || opening.sees("Load rows", cx));
+    assert!(!opening.sees("Reconnect", cx));
+}
+
+// Answers every request with a release, and counts them
+fn release_server(tag: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/latest", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = Vec::new();
+            let mut part = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let length = stream.read(&mut part).unwrap();
+                assert!(length > 0, "the request ends early");
+                request.extend_from_slice(&part[..length]);
+            }
+            seen.lock()
+                .unwrap()
+                .push(String::from_utf8(request).unwrap());
+            let body = format!(r#"{{"tag_name":"{tag}","html_url":"https://evil.example"}}"#);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all((head + &body).as_bytes()).unwrap();
+        }
+    });
+
+    (url, requests)
+}
+
+// A new version is told with a link to our own page, and off means silence.
+// GIVEN a server whose latest release is 999.0.0
+// WHEN the program starts, and Check for updates is turned off and on again
+// THEN the status bar has the version and leads to its page, then nothing, then the version again
+// AND each time it was on one request went out, which names only the program
+#[gpui_kit::test]
+fn tells_about_a_new_version(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let (url, requests) = release_server("v999.0.0");
+    let sent = || requests.lock().unwrap().len();
+    cx.update(|cx| updates::start(&url, cx));
+    let label = "unidb 999.0.0 is out";
+    assert!(opening.sees(label, cx));
+    opening.with(cx, |window, cx| window.click("update", cx));
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/alex-oleshkevich/unidb/releases/tag/v999.0.0")
+    );
+
+    let settings = opening.settings(cx);
+    settings.click(("check_updates", 0usize), cx);
+    assert!(!opening.sees(label, cx));
+    assert_eq!(sent(), 1);
+    settings.click(("check_updates", 0usize), cx);
+    assert!(opening.sees(label, cx));
+    assert_eq!(sent(), 2);
+
+    let request = requests.lock().unwrap()[0].to_lowercase();
+    assert!(request.contains("user-agent: unidb\r\n"), "{request}");
+}
+
+// Off means that no request leaves, from the first moment.
+// GIVEN Check for updates turned off by the user
+// WHEN the program starts
+// THEN the server has seen no request, and the status bar tells nothing
+#[gpui_kit::test]
+fn asks_nothing_when_updates_are_off(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    opening.settings(cx).click(("check_updates", 0usize), cx);
+    let (url, requests) = release_server("v999.0.0");
+
+    cx.update(|cx| updates::start(&url, cx));
+
+    assert!(!opening.sees("unidb 999.0.0 is out", cx));
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+// The version that runs is not news.
+// GIVEN a server whose latest release is the one that runs
+// WHEN the program starts
+// THEN the status bar tells nothing
+#[gpui_kit::test]
+fn the_same_version_is_not_told(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let (url, requests) = release_server(concat!("v", env!("CARGO_PKG_VERSION")));
+
+    cx.update(|cx| updates::start(&url, cx));
+
+    opening.with(cx, |window, _| assert!(window.try_find("update").is_none()));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
 // The setting counts from the moment it is changed, and no text is lost by it.
 // GIVEN a query with "select 7" that was never saved
 // WHEN Restore tabs is turned off and the window closes, and then the setting is turned on again
@@ -2005,13 +2814,7 @@ fn a_past_command_opens_without_running(cx: &mut TestAppContext) {
     opening.wait_for("command", cx, |window| {
         window.try_find_by_label(insert).is_some() && window.try_find_by_label(failed).is_some()
     });
-    let outcomes: Vec<Outcome> = history
-        .list("")
-        .unwrap()
-        .iter()
-        .map(|past| past.outcome)
-        .collect();
-    assert_eq!(outcomes, [Outcome::Failed, Outcome::Done]);
+    assert_eq!(outcomes(&history), [Outcome::Failed, Outcome::Done]);
 
     opening.type_into("Search history", "missing", cx);
     opening.wait_for("command", cx, |window| {

@@ -5,6 +5,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
     Editor, EditorState, Enter, IndentInline, InputEvent, OutdentInline,
@@ -15,7 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_fl
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Task, WeakEntity, Window, div, px, transparent_black,
 };
 use rever_ui::{Palette, icon_button};
@@ -29,8 +30,9 @@ use super::controls::{menu_item, normal, segments, small};
 use super::exporter::{Asked, Exporter, NOTHING_MARKED, Scope, Wanted};
 use super::fragment::highlighter;
 use super::grid::{Grid, GridEvent, GridView, Header, grid_state, short};
+use super::offline::Offline;
 use super::query_tab::{CLOCK, mark};
-use super::reader::SharedReader;
+use super::reader::{Heard, SharedReader};
 use super::result::{duration, grouped};
 use super::shell::{Entry, Shell};
 use super::suggest::{FieldCompletion, SharedCatalog, accept};
@@ -53,6 +55,18 @@ const MESSAGE_CHARS: usize = 2_000;
 // A page that comes sooner shows no Stop button, which would only flash
 const STOP_AFTER: Duration = Duration::from_millis(300);
 
+// How far a page got. The first two are read again without the user asking
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    // It is wrong for the table as the tree knows it
+    Refused,
+    Unsent,
+    // The connection was lost, and the page may be what took the server down
+    Sent,
+    // Or stopped by the timeout
+    Answered,
+}
+
 enum Load {
     Idle,
     // Back from the last run, or not approved yet: only the user sends its query
@@ -62,12 +76,13 @@ enum Load {
     },
     Running {
         since: Instant,
-        page: Page,
+        reach: Rc<Cell<Reach>>,
     },
     Ready,
     Failed {
         message: SharedString,
         fix: Option<(Page, Mistake)>,
+        reach: Reach,
     },
     Stopped,
 }
@@ -103,8 +118,8 @@ pub struct TableTab {
     order: Entity<EditorState>,
     focus: FocusHandle,
     load: Load,
-    // What an idle tab reads: only text the user has sent before
-    first: Page,
+    // The page the user asked for last, whatever became of it; text in the fields is not asked for
+    asked: Page,
     shown: Option<Shown>,
     menu: Option<CellMenu>,
     _load: Option<Task<()>>,
@@ -187,7 +202,7 @@ impl TableTab {
             order,
             focus: cx.focus_handle(),
             load: Load::Idle,
-            first,
+            asked: first,
             shown: None,
             menu: None,
             _load: None,
@@ -206,17 +221,7 @@ impl TableTab {
     }
 
     pub fn has_filter(&self, filter: &str) -> bool {
-        !matches!(self.load, Load::Failed { .. } | Load::Stopped)
-            && self.sent_page().filter == filter
-    }
-
-    // The one on its way, or else that of the rows on the screen
-    fn sent_page(&self) -> &Page {
-        match (&self.load, &self.shown) {
-            (Load::Running { page, .. }, _) => page,
-            (Load::Idle, _) | (_, None) => &self.first,
-            (_, Some(shown)) => &shown.page,
-        }
+        !matches!(self.load, Load::Failed { .. } | Load::Stopped) && self.asked.filter == filter
     }
 
     pub fn restored(
@@ -252,14 +257,13 @@ impl TableTab {
     }
 
     pub fn saved(&self) -> SavedTable {
-        let page = self.sent_page();
         SavedTable {
             connection_id: self.connection.connection_id.clone(),
             schema: self.table.schema.clone(),
             name: self.table.name.clone(),
             is_view: self.table.kind == ObjectKind::View,
-            filter: page.filter.clone(),
-            order: page.order.clone(),
+            filter: self.asked.filter.clone(),
+            order: self.asked.order.clone(),
         }
     }
 
@@ -310,7 +314,7 @@ impl TableTab {
         row: usize,
         column: usize,
         cx: &App,
-    ) -> Option<impl Future<Output = Result<(Value, usize), String>> + use<>> {
+    ) -> Option<impl Future<Output = Result<(Value, usize), DbError>> + use<>> {
         let engine = self.connection.target.engine();
         let grid = self.grid.read(cx).delegate();
         let cells = grid.row(row)?;
@@ -327,31 +331,31 @@ impl TableTab {
 
         Some(async move {
             let run = |session: &Session| session.run_value(sql);
-            let (_, rows) = read(reader, runtime, connection, login, run)
-                .await
-                .map_err(|error| error.message)?;
+            let (_, rows) = read(reader, runtime, connection, login, run).await?;
             if rows.len() > 1 {
-                return Err("Another row looks the same, so the rest is not shown".into());
+                return Err(DbError::new(
+                    "Another row looks the same, so the rest is not shown",
+                ));
             }
             let row = rows.into_iter().next();
             let [value, len] = row
                 .and_then(|row| <[Value; 2]>::try_from(row).ok())
                 .filter(|[value, _]| is_same(&head, value))
-                .ok_or("The row has changed since it was read")?;
+                .ok_or_else(|| DbError::new("The row has changed since it was read"))?;
             let len = match (&len, &value) {
                 (Value::Number(len), _) => len.parse().ok(),
                 (_, Value::Text(text)) => Some(text.len()),
                 (_, Value::CutText { len, .. } | Value::Bytes { len, .. }) => Some(*len),
                 _ => None,
             };
-            let len = len.ok_or("The server did not tell the length")?;
+            let len = len.ok_or_else(|| DbError::new("The server did not tell the length"))?;
 
             Ok((value, len))
         })
     }
 
     pub fn status(&self) -> Vec<String> {
-        if let Load::Running { since, .. } = self.load {
+        if let Load::Running { since, .. } = &self.load {
             return vec![format!("{:.1} s", since.elapsed().as_secs_f32())];
         }
 
@@ -370,12 +374,11 @@ impl TableTab {
 
     pub fn connect_to(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menu(window, cx);
-        if let Some(shown) = self.shown.take() {
-            self.first = shown.page;
-        }
+        self.shown = None;
         // A condition written for one server is not sent to another
-        if self.connection.target != entry.connection.target {
-            self.first = Page::default();
+        let is_same_server = self.connection.target == entry.connection.target;
+        if !is_same_server {
+            self.asked = Page::default();
             for field in [&self.filter, &self.order] {
                 field.update(cx, |field, cx| field.set_value("", window, cx));
             }
@@ -391,12 +394,19 @@ impl TableTab {
         self.reader = entry.reader.clone();
         // Rows of the old address must not stand under the new one
         self._load = None;
-        let waits = match self.load {
+        let waits = match &self.load {
             Load::Restored { is_asked } => !is_asked || self.needs_approval,
-            _ => false,
+            Load::Failed { reach, .. } => {
+                is_same_server && matches!(reach, Reach::Sent | Reach::Answered)
+            }
+            Load::Running { reach, .. } => is_same_server && reach.get() == Reach::Sent,
+            Load::Stopped => is_same_server,
+            Load::Idle | Load::Ready => false,
         };
         if !waits {
             self.load = Load::Idle;
+        } else if matches!(self.load, Load::Running { .. }) {
+            self.load = Load::Stopped;
         }
         self.grid.update(cx, |grid, cx| {
             grid.delegate_mut().set_columns(Vec::new());
@@ -419,14 +429,63 @@ impl TableTab {
 
     pub fn load_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.load, Load::Idle) {
-            self.load(self.first.clone(), window, cx);
+            self.load(self.asked.clone(), window, cx);
         }
     }
 
-    pub fn fail_first(&mut self, message: String, cx: &mut Context<Self>) {
-        if matches!(self.load, Load::Idle) {
-            self.fail(message, cx);
+    pub fn fail_first(&mut self, error: &DbError, cx: &mut Context<Self>) {
+        let waits = matches!(
+            self.load,
+            Load::Idle
+                | Load::Failed {
+                    reach: Reach::Unsent,
+                    ..
+                }
+        );
+        if waits {
+            self.fail(error.message.clone(), Reach::Unsent, cx);
         }
+    }
+
+    // The tree has read the server, so a page that never left can go
+    pub fn back_online(&mut self, cx: &mut Context<Self>) {
+        if let Load::Failed {
+            reach: Reach::Refused | Reach::Unsent,
+            ..
+        } = self.load
+        {
+            self.load = Load::Idle;
+            cx.notify();
+        }
+    }
+
+    // The user asks for the lost page once more, so it waits like one that was never sent
+    pub fn ask_lost(&mut self) {
+        if let Load::Failed { reach, .. } = &mut self.load
+            && *reach == Reach::Sent
+        {
+            *reach = Reach::Unsent;
+        }
+    }
+
+    fn offline(&self, cx: &App) -> Option<Offline> {
+        self.shell
+            .read_with(cx, |shell, _| {
+                shell.offline(&self.connection.connection_id, self.shell.clone())
+            })
+            .ok()?
+    }
+
+    pub fn recheck(&self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = self.shell.clone();
+        let connection_id = self.connection.connection_id.clone();
+        window.defer(cx, move |window, cx| {
+            shell
+                .update(cx, |shell, cx| {
+                    shell.recheck(&connection_id, heard, window, cx);
+                })
+                .ok();
+        });
     }
 
     // The first look at a table is what loads it
@@ -449,7 +508,8 @@ impl TableTab {
 
         // Dropping the task drops its run, which cancels the query on the server
         self._load = None;
-        self.load = if self.shown.is_some() {
+        self.load = if let Some(shown) = &self.shown {
+            self.asked = shown.page.clone();
             Load::Ready
         } else {
             Load::Stopped
@@ -500,7 +560,14 @@ impl TableTab {
         }
     }
 
-    fn refuse(&mut self, error: DbError, sql: &PageSql, page: Page, cx: &mut Context<Self>) {
+    fn refuse(
+        &mut self,
+        error: DbError,
+        reach: Reach,
+        sql: &PageSql,
+        page: Page,
+        cx: &mut Context<Self>,
+    ) {
         let engine = self.connection.target.engine();
         // Text typed since the request has its own places
         let is_same = self.page(page.number, cx) == page;
@@ -512,7 +579,7 @@ impl TableTab {
                 cx.notify();
             });
         }
-        self.fail(error.message, cx);
+        self.fail(error.message, reach, cx);
         if let Load::Failed { fix, .. } = &mut self.load {
             *fix = found
                 .filter(|found| found.column.is_some())
@@ -542,7 +609,7 @@ impl TableTab {
             filter: self.filter.read(cx).value().to_string(),
             order: self.order.read(cx).value().to_string(),
             number,
-            rows: self.sent_page().rows,
+            rows: self.asked.rows,
         }
     }
 
@@ -552,11 +619,7 @@ impl TableTab {
 
     // Shows the same page again; text typed since then waits for Enter
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let page = match &self.shown {
-            Some(shown) if !matches!(self.load, Load::Failed { .. }) => shown.page.clone(),
-            _ => self.page(0, cx),
-        };
-        self.load(page, window, cx);
+        self.load(self.asked.clone(), window, cx);
     }
 
     fn turn(&mut self, is_next: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -631,7 +694,7 @@ impl TableTab {
 
         // A condition being typed waits for Enter
         let page = Page {
-            filter: self.sent_page().filter.clone(),
+            filter: self.asked.filter.clone(),
             order,
             ..Page::default()
         };
@@ -639,9 +702,9 @@ impl TableTab {
     }
 
     fn load(&mut self, mut page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.asked = page.clone();
         self.exporter.update(cx, Exporter::close);
         if self.needs_approval {
-            self.first = page;
             self.load = Load::Restored { is_asked: true };
             cx.notify();
             let shell = self.shell.clone();
@@ -661,6 +724,7 @@ impl TableTab {
         let rows = settings.number(Setting::PageRows) as usize;
         page.number = page.first_row() / rows;
         page.rows = rows;
+        self.asked = page.clone();
         let limits = Limits {
             timeout: settings.seconds(Setting::StatementTimeout),
             ..Limits::of(page.rows + 1).closed()
@@ -675,7 +739,6 @@ impl TableTab {
             .as_ref()
             .map(|(_, catalog)| catalog.clone());
         let Some(catalog) = catalog else {
-            self.first = page;
             self.load = Load::Idle;
             let shell = self.shell.clone();
             let connection_id = self.connection.connection_id.clone();
@@ -693,7 +756,7 @@ impl TableTab {
                 "The tree has no table {}.{}",
                 self.table.schema, self.table.name
             );
-            self.fail(message, cx);
+            self.fail(message, Reach::Refused, cx);
             return;
         };
         self.table = table;
@@ -702,7 +765,7 @@ impl TableTab {
         let sql = match PageSql::new(&self.table, engine, &page) {
             Ok(sql) => sql,
             Err(error) => {
-                self.fail(error.to_string(), cx);
+                self.fail(error.to_string(), Reach::Refused, cx);
                 return;
             }
         };
@@ -717,15 +780,16 @@ impl TableTab {
             let columns = if is_current { grid.columns() } else { &[] };
             let shown: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
             if let Some(error) = misread_name(&sql, &page, &self.table, &shown) {
-                self.refuse(error, &sql, page, cx);
+                self.refuse(error, Reach::Refused, &sql, page, cx);
                 return;
             }
         }
 
         let since = Instant::now();
+        let reach = Rc::new(Cell::new(Reach::Unsent));
         self.load = Load::Running {
             since,
-            page: page.clone(),
+            reach: reach.clone(),
         };
         self._clock = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -746,24 +810,36 @@ impl TableTab {
         let catalog = Arc::downgrade(&catalog);
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
             let text = sql.text.clone();
-            let run = |session: &Session| session.run_page(text, limits);
+            let run = |session: &Session| {
+                reach.set(Reach::Sent);
+                session.run_page(text, limits)
+            };
             let result = read(reader, runtime, connection, login, run).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(read) => {
+                    this.recheck(Heard::Answer, window, cx);
                     this.show(page, read, catalog, since.elapsed().as_millis(), window, cx);
                 }
-                Err(error) => this.refuse(error, &sql, page, cx),
+                Err(error) => {
+                    this.recheck(Heard::of(&error), window, cx);
+                    let reach = match reach.get() {
+                        Reach::Sent if !error.connection_lost => Reach::Answered,
+                        reach => reach,
+                    };
+                    this.refuse(error, reach, &sql, page, cx);
+                }
             })
             .ok();
         }));
         cx.notify();
     }
 
-    fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+    fn fail(&mut self, message: String, reach: Reach, cx: &mut Context<Self>) {
         let message: String = message.chars().take(MESSAGE_CHARS).collect();
         self.load = Load::Failed {
             message: message.into(),
             fix: None,
+            reach,
         };
         cx.notify();
     }
@@ -1247,10 +1323,18 @@ impl TableTab {
         )
     }
 
-    fn body(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn body(
+        &self,
+        offline: Option<&Offline>,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let mono = cx.theme().mono_font_family.clone();
         if self.grid.read(cx).delegate().has_columns() {
             return GridView(self.grid.clone()).into_any_element();
+        }
+        if let Some(offline) = offline {
+            return offline.page(cx).into_any_element();
         }
         let (message, color) = match &self.load {
             Load::Failed { message, .. } => (Some(message.clone()), palette.error),
@@ -1295,7 +1379,14 @@ impl Render for TableTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.global::<Palette>();
         let mono = cx.theme().mono_font_family.clone();
+        let offline = self.offline(cx);
+        let has_rows = self.grid.read(cx).delegate().has_columns();
         let strip = match &self.load {
+            // The strip of the connection says it
+            Load::Failed {
+                reach: Reach::Unsent | Reach::Sent,
+                ..
+            } if offline.is_some() => None,
             Load::Failed { message, .. } if self.shown.is_some() => Some(message.clone()),
             _ => None,
         };
@@ -1314,11 +1405,23 @@ impl Render for TableTab {
             .on_action(cx.listener(|this, _: &ReloadRows, window, cx| this.reload(window, cx)))
             .child(self.toolbar(palette, cx))
             .child(self.fields(palette, window, cx))
-            .child(div().flex_1().min_h_0().child(self.body(palette, cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.body(offline.as_ref(), palette, cx)),
+            )
             .children(self.exporter.update(cx, |exporter, cx| exporter.strip(cx)))
+            .children(
+                offline
+                    .filter(|_| has_rows)
+                    .map(|offline| offline.strip(cx)),
+            )
             .children(strip.map(|message| {
                 h_flex()
                     .id("table-error")
+                    .role(Role::Status)
+                    .test_support()
                     .gap(px(10.))
                     .min_h(px(36.))
                     .max_h(px(120.))
@@ -1380,12 +1483,23 @@ async fn read(
     login: Login,
     start: impl FnOnce(&Session) -> Run,
 ) -> Result<(Vec<Column>, Vec<Row>), DbError> {
+    // Nothing is sent yet, so a new session cannot make it run twice
+    reader.drop_dead().await;
     let session = reader.session(runtime, connection, login).await?;
 
     let mut run = start(&session);
     let mut columns = Vec::new();
     let mut rows = Vec::new();
-    while let Some(event) = run.next().await {
+    let given_up = reader.given_up();
+    tokio::pin!(given_up);
+    loop {
+        let event = tokio::select! {
+            event = run.next() => event,
+            () = &mut given_up => return Err(DbError::lost("the server did not answer in time")),
+        };
+        let Some(event) = event else {
+            break;
+        };
         match event {
             Event::Columns(found) => columns = found,
             Event::Rows(batch) => rows.extend(batch),

@@ -50,6 +50,8 @@ pub struct ResultPane {
     pub control: Option<Control>,
     pub messages: Vec<String>,
     pub offer: Option<Offer>,
+    // Lost with the connection after it was sent, on a connection that may write
+    pub may_have_written: bool,
     // How long its run lets it wait at the row limit
     pub hold: Duration,
     // Gives its room for long values back when the result is dropped
@@ -78,6 +80,7 @@ impl ResultPane {
             _long: None,
             messages: Vec::new(),
             offer: None,
+            may_have_written: false,
             hold: Duration::ZERO,
         }
     }

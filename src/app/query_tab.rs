@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
@@ -21,8 +22,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, Anchor, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
     FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point,
-    PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Task, WeakEntity, Window, div, px, relative,
+    PromptButton, PromptLevel, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, WeakEntity, Window, div, px, relative,
 };
 use rever_ui::{
     Palette, disabled_option_row, icon_button, key_text, menu_entry, option_row, picker,
@@ -38,6 +39,8 @@ use super::controls::{menu_item, normal, segments, small, text_input};
 use super::exporter::{Asked, Exporter, NOTHING_MARKED, Scope, Wanted};
 use super::grid::{Grid, GridView};
 use super::history_panel::HistoryPanel;
+use super::offline::Offline;
+use super::reader::Heard;
 use super::result::{Closed, Offer, ResultPane, RunState, Statement, grouped};
 use super::shell::{Entry, Shell};
 use super::suggest::{SharedCatalog, SqlCompletion, accept};
@@ -1020,7 +1023,13 @@ impl QueryTab {
             let session = match session {
                 Some(session) => session,
                 None => match open(runtime, connection, login, access, schema).await {
-                    Ok(session) => Rc::new(session),
+                    Ok(session) => {
+                        this.update_in(cx, |this, window, cx| {
+                            this.recheck(Heard::Answer, window, cx);
+                        })
+                        .ok();
+                        Rc::new(session)
+                    }
                     Err(error) => {
                         this.update_in(cx, |this, window, cx| {
                             this.keep(1, window, cx);
@@ -1171,7 +1180,14 @@ impl QueryTab {
         self.refresh_output(window, cx);
     }
 
+    fn is_last(&self, index: usize) -> bool {
+        self.dropped + index + 1 == self.total
+    }
+
     fn receive(&mut self, index: usize, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(event, Event::Columns(_)) && self.is_last(index) {
+            self.recheck(Heard::Answer, window, cx);
+        }
         let pane = &mut self.results[index];
         match event {
             Event::Columns(columns) => pane.grid.update(cx, |grid, cx| {
@@ -1202,7 +1218,7 @@ impl QueryTab {
 
     fn finished(&mut self, index: usize, end: End, window: &mut Window, cx: &mut Context<Self>) {
         // Only the last statement of a run is held open at the limit, and Stop makes another one last
-        let is_held = self.dropped + index + 1 == self.total
+        let is_held = self.is_last(index)
             && !matches!(
                 self.results[index].state,
                 RunState::Running { stopping: true, .. }
@@ -1211,8 +1227,17 @@ impl QueryTab {
             End::Failed(error) => self.open_on_offer(error, cx),
             _ => None,
         };
+        match &end {
+            End::Failed(error) => self.recheck(Heard::of(error), window, cx),
+            End::Complete { .. } | End::Stopped if self.is_last(index) => {
+                self.recheck(Heard::Answer, window, cx);
+            }
+            // It can be cancelled before it is sent
+            _ => {}
+        }
         let pane = &mut self.results[index];
-        pane.control = None;
+        // A connection that did not open got nothing
+        let was_sent = pane.control.take().is_some();
         pane.offer = offer;
         pane.grid
             .update(cx, |grid, _| grid.delegate_mut().is_done = true);
@@ -1220,8 +1245,10 @@ impl QueryTab {
         let outcome = match &end {
             End::Complete { .. } | End::Stopped => Outcome::Done,
             End::Cancelled => Outcome::Stopped,
+            End::Failed(error) if was_sent && error.connection_lost => Outcome::Lost,
             End::Failed(_) => Outcome::Failed,
         };
+        pane.may_have_written = outcome == Outcome::Lost && self.access == Access::Write;
         if let End::Failed(error) = &end {
             // The offers under an error are drawn with it, not in the text views
             self.view = View::Rows;
@@ -1252,6 +1279,26 @@ impl QueryTab {
         self.find_rename(cx);
         self.refresh_output(window, cx);
         cx.notify();
+    }
+
+    fn offline(&self, cx: &App) -> Option<Offline> {
+        self.shell
+            .read_with(cx, |shell, _| {
+                shell.offline(&self.connection.connection_id, self.shell.clone())
+            })
+            .ok()?
+    }
+
+    fn recheck(&self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = self.shell.clone();
+        let connection_id = self.connection.connection_id.clone();
+        window.defer(cx, move |window, cx| {
+            shell
+                .update(cx, |shell, cx| {
+                    shell.recheck(&connection_id, heard, window, cx);
+                })
+                .ok();
+        });
     }
 
     fn open_on_offer(&self, error: &DbError, cx: &App) -> Option<Offer> {
@@ -1677,17 +1724,66 @@ impl QueryTab {
     }
 
     fn result(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let offline = self.offline(cx);
         let Some(pane) = self.results.get(self.shown) else {
-            return div().size_full().into_any_element();
+            return div()
+                .size_full()
+                .children(offline.map(|offline| offline.page(cx)))
+                .into_any_element();
         };
 
-        let has_columns = pane.grid.read(cx).delegate().has_columns();
-        let body = match &pane.state {
-            _ if self.view == View::Messages => self.output_view(cx).into_any_element(),
+        let lost = match &pane.state {
             RunState::Finished {
                 end: End::Failed(error),
                 ..
-            } => self.error(pane, error, palette, cx).into_any_element(),
+            } if error.connection_lost => Some(error),
+            _ => None,
+        };
+        // Rows that were read stay
+        let kept = lost.filter(|_| pane.grid.read(cx).delegate().len() > 0);
+        let (page, strip) = if lost.is_some() && kept.is_none() {
+            (offline, None)
+        } else {
+            (None, offline)
+        };
+        let reason = kept.filter(|_| strip.is_none()).map(|error| {
+            div()
+                .id("lost")
+                .flex_none()
+                .max_h(px(120.))
+                .overflow_y_scroll()
+                .px(px(10.))
+                .py(px(8.))
+                .border_t_1()
+                .border_color(palette.line)
+                .bg(palette.panel)
+                .text_color(palette.error)
+                .child(headline(error))
+        });
+        let doubt = pane.may_have_written.then(|| {
+            div()
+                .id("may-have-written")
+                .role(Role::Status)
+                .test_support()
+                .flex_none()
+                .px(px(10.))
+                .py(px(8.))
+                .border_t_1()
+                .border_color(palette.line)
+                .bg(palette.panel)
+                .child(
+                    "The connection was lost before the server answered. \
+                     The statement may have been carried out",
+                )
+        });
+        let has_columns = pane.grid.read(cx).delegate().has_columns();
+        let body = match &pane.state {
+            _ if self.view == View::Messages => self.output_view(cx).into_any_element(),
+            _ if let Some(offline) = &page => offline.page(cx).into_any_element(),
+            RunState::Finished {
+                end: End::Failed(error),
+                ..
+            } if kept.is_none() => self.error(pane, error, palette, cx).into_any_element(),
             _ if self.view == View::Text => self.output_view(cx).into_any_element(),
             _ if has_columns => GridView(pane.grid.clone()).into_any_element(),
             _ => div().into_any_element(),
@@ -1700,6 +1796,9 @@ impl QueryTab {
             .child(div().flex_1().min_h_0().child(body))
             .children(self.strip(pane, palette, cx))
             .children(self.exporter.update(cx, |exporter, cx| exporter.strip(cx)))
+            .children(strip.map(|offline| offline.strip(cx)))
+            .children(reason)
+            .children(doubt)
             .into_any_element()
     }
 
@@ -2144,6 +2243,7 @@ pub async fn open(
         })
         .map_err(|error| DbError {
             hint: error.hint.or(keyring_error),
+            connection_lost: true,
             ..error
         })
 }

@@ -12,6 +12,7 @@ mod frame_stats;
 mod grid;
 mod history_panel;
 pub mod keys;
+mod offline;
 mod preferences;
 mod project_menu;
 mod prompt;
@@ -25,6 +26,7 @@ mod tab;
 mod table_tab;
 mod theme;
 mod tree;
+pub mod updates;
 mod value_panel;
 mod window_controls;
 mod windows;
@@ -336,7 +338,11 @@ pub fn run(mut opened: Opened) -> Result<()> {
             };
             init(runtime, cx);
             match user {
-                Ok((local, state)) => preferences::start(local, &state, cx),
+                Ok((local, state)) => {
+                    preferences::start(local, &state, cx);
+                    updates::start(updates::LATEST, cx);
+                }
+                // What the user has set is not known, so nothing is sent
                 Err(error) => {
                     preferences::fail(format!("the settings are not saved: {error:#}"), cx);
                 }
