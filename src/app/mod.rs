@@ -10,6 +10,7 @@ mod finder;
 mod fragment;
 mod frame_stats;
 mod grid;
+mod history_panel;
 mod project_menu;
 mod prompt;
 mod query_tab;
@@ -34,6 +35,7 @@ use gpui_kit::{App, Global, KeyBinding, px, size};
 use rever_ui::Metrics;
 
 use crate::db::{Access, Password, Target, Tls};
+use crate::history::History;
 use crate::local::{AlreadyOpen, Approval, Claim, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
 use crate::secrets::{Keyring, Login, SecretError, SystemKeyring};
@@ -84,6 +86,7 @@ gpui_kit::actions!(
         OpenRow,
         FilterTree,
         ToggleTree,
+        ToggleHistory,
         ToggleValue,
         ShowValue,
         NextPane,
@@ -106,6 +109,7 @@ pub struct Opened {
     pub queries: Vec<PathBuf>,
     pub password: Option<Password>,
     pub scratchpad: PathBuf,
+    pub history: History,
     // None for a database opened by its address
     pub project: Option<OpenedProject>,
 }
@@ -137,6 +141,7 @@ impl Opened {
             queries: project.queries()?,
             password: None,
             scratchpad: local.scratchpad(&known.project_id),
+            history: History::new(local.clone(), &known.project_id),
             project: Some(OpenedProject {
                 state: local.read()?,
                 project,
@@ -168,10 +173,13 @@ impl Opened {
     pub fn quick(address: &str) -> Result<Self> {
         let (mut connection, password) = connection_at(address)?;
         connection.target.hash_certificates();
+        let local = Local::system()?;
+        let project_id = Local::id_of(&connection.target);
 
         Ok(Self {
             name: connection.name.clone(),
-            scratchpad: Local::system()?.scratchpad_of(&connection.target),
+            scratchpad: local.scratchpad(&project_id),
+            history: History::new(local, project_id),
             connections: vec![connection],
             queries: Vec::new(),
             password,
