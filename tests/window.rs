@@ -641,7 +641,7 @@ fn reloads_the_newest_text(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_closing_window_writes_the_scratchpad(cx: &mut TestAppContext) {
     let opening = open(SQLITE_FILE, cx);
-    opening.press("secondary-p", cx);
+    opening.press("secondary-shift-p", cx);
     opening.with(cx, |window, cx| window.input("Scratchpad", cx));
     opening.press("enter", cx);
     opening.with(cx, |window, cx| window.input("select 1", cx));
