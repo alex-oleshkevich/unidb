@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 use crate::db::{Access, Target};
 use crate::layout::LayoutFile;
 use crate::project::{Connection, replace_file};
-use crate::settings::Layer;
+use crate::settings::{Layer, MAX_KEEP_DAYS, Setting, Settings, Value};
 
 const FILE: &str = "local.json";
 const LOCK: &str = "local.lock";
@@ -95,6 +95,9 @@ pub struct State {
     // must not make the file unreadable
     pub keys: BTreeMap<String, serde_json::Value>,
     approvals: BTreeMap<String, Approval>,
+    // Where 0.4.0 kept the settings of the history
+    #[serde(rename = "history", skip_serializing)]
+    old_history: serde_json::Value,
 }
 
 impl State {
@@ -107,6 +110,27 @@ impl State {
         self.approval(project_id, &connection.connection_id)
             .filter(|approval| approval.covers(connection))
             .map_or(Access::ReadOnly, Approval::access)
+    }
+
+    // Without them the history would go by the defaults, and lose what the user keeps for longer
+    fn adopt_old_history(&mut self) {
+        let old = std::mem::take(&mut self.old_history);
+        let days = old["keep_days"].as_u64().map(|days| {
+            let days = days.clamp(1, MAX_KEEP_DAYS.into());
+            Value::Number(u32::try_from(days).unwrap_or(MAX_KEEP_DAYS))
+        });
+        let production = old["keeps_production_sql"].as_bool().map(Value::Switch);
+
+        for (setting, value) in [
+            (Setting::KeepHistory, days),
+            (Setting::ProductionSql, production),
+        ] {
+            // 0.4.0 wrote its defaults down too, and nobody chose them
+            let value = value.filter(|value| *value != Settings::default().own(setting).0);
+            if value.is_some() && self.settings.get(setting).is_none() {
+                self.settings.set(setting, value);
+            }
+        }
     }
 
     pub fn approve(&mut self, project_id: &str, connection_id: &str, approval: Approval) {
@@ -130,11 +154,20 @@ impl Local {
         Self { dir: dir.into() }
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn read(&self) -> Result<State> {
         let path = self.dir.join(FILE);
         match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .with_context(|| format!("cannot read {}", path.display())),
+            Ok(text) => {
+                let mut state: State = serde_json::from_str(&text)
+                    .with_context(|| format!("cannot read {}", path.display()))?;
+                state.adopt_old_history();
+
+                Ok(state)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
             Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
         }
@@ -192,8 +225,8 @@ impl Local {
         LayoutFile::new(self.dir.join("tabs").join(format!("{project_id}.json")))
     }
 
-    // A database opened by its address has no project, so its address names the file
-    pub fn scratchpad_of(&self, target: &Target) -> PathBuf {
+    // A database opened by its address has no project, so its address stands for the id
+    pub fn id_of(target: &Target) -> String {
         let place = match target {
             Target::Sqlite(path) => format!("{path:?}"),
             Target::Postgres(server) | Target::MySql(server) => format!(
@@ -206,7 +239,35 @@ impl Local {
             ),
         };
 
-        self.scratchpad(&hex::encode(Sha256::digest(place)))
+        hex::encode(Sha256::digest(place))
+    }
+
+    // The first untitled project that nothing was put into and no window has, else a new one
+    pub fn empty_project(&self) -> Result<PathBuf> {
+        // The known roots have no links in them
+        let untitled = self.dir.join("projects").canonicalize().ok();
+        let empty = self.read()?.projects.into_iter().find(|known| {
+            known.root.parent().map(Path::to_path_buf) == untitled && self.is_unused(known)
+        });
+
+        match empty {
+            Some(known) => Ok(known.root),
+            None => self.new_project(),
+        }
+    }
+
+    fn is_unused(&self, known: &KnownProject) -> bool {
+        let is_empty = |mut files: fs::ReadDir| files.next().is_none();
+        let scratchpad = self.scratchpad(&known.project_id);
+        let has_text = fs::metadata(&scratchpad).is_ok_and(|file| file.len() > 0);
+
+        fs::read_dir(&known.root).is_ok_and(is_empty)
+            && !has_text
+            && Claim::new(&scratchpad).is_ok()
+            && self
+                .layout(&known.project_id)
+                .read(&scratchpad)
+                .is_ok_and(|layout| layout.tabs.is_empty())
     }
 
     pub fn new_project(&self) -> Result<PathBuf> {

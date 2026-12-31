@@ -20,7 +20,8 @@ Fixes go back to the worker that owns the code. Where `epic-orchestrator` differ
 
 ## Every brief carries
 
-- The task's acceptance criteria, error paths included, word for word.
+- The task's acceptance criteria, error paths included, word for word, and the rules behind them
+  from step 1 of `work-loop`. A review brief follows step 4 there.
 - The worktree path and branch.
 - The files and symbols to touch, checked to exist, and the `docs/` sections that decide behavior.
 - The skills to load: `karpathy-guidelines`, `code-style`, `testing`; for UI also `ui-rules`,

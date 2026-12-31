@@ -2,7 +2,7 @@ mod common;
 
 use common::{all, open, server};
 use unidb::browse::{Field, Page, PageSql};
-use unidb::catalog::{Catalog, ObjectKind, Table, TableColumn};
+use unidb::catalog::{Catalog, Fill, ObjectKind, Table, TableColumn};
 use unidb::db::{Access, DbError, Engine, Session, Target};
 use unidb::filter::{Mistake, complete_field, misread_name, mistake, pasted};
 
@@ -15,6 +15,7 @@ fn orders() -> Table {
         nullable: true,
         key_place: None,
         is_invisible: false,
+        fill: Fill::Anyone,
         has_order: true,
         values: values.iter().map(|value| value.to_string()).collect(),
     };

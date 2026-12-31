@@ -1,6 +1,6 @@
 [package]
 name = "unidb"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 publish = false
 
@@ -22,6 +22,7 @@ percent-encoding = "2.3.2"
 quick-xml = "0.41.0"
 rever-ui = { git = "https://github.com/alex-oleshkevich/rever", rev = "8e397c9b1597ec37d1ab5a24e4a4c6cfe63a018d" }
 rusqlite = { version = "0.44.0", features = ["bundled", "hooks", "column_decltype"] }
+rust_xlsxwriter = { version = "0.107.0", features = ["constant_memory"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 rustls-platform-verifier = "0.7.1"
@@ -44,6 +45,8 @@ url = "2.5.9"
 uuid = { version = "1", default-features = false, features = ["v4", "std"] }
 
 [dev-dependencies]
+calamine = "0.41.0"
+csv = "1.4.0"
 tempfile = "3.27.0"
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["test-support"] }
 

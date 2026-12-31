@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 pub const MAX_TEXT_CHARS: usize = 200;
+pub const MAX_KEEP_DAYS: u32 = 3_650;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -42,6 +44,8 @@ pub enum Setting {
     RowLimit,
     PausedResult,
     StatementTimeout,
+    KeepHistory,
+    ProductionSql,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +108,7 @@ const fn number(default: u32, min: u32, max: u32, unit: &'static str) -> Control
 }
 
 // In the order of Setting, which is the order on the screen
-pub static SPECS: [Spec; 24] = [
+pub static SPECS: [Spec; 26] = [
     spec(
         Setting::AtStart,
         Page::General,
@@ -273,6 +277,20 @@ pub static SPECS: [Spec; 24] = [
         "Statement timeout, 0 for none",
         number(0, 0, 86_400, "s"),
     ),
+    spec(
+        Setting::KeepHistory,
+        Page::Queries,
+        "keep_history",
+        "Keep history",
+        number(30, 1, MAX_KEEP_DAYS, "days"),
+    ),
+    spec(
+        Setting::ProductionSql,
+        Page::Queries,
+        "production_sql",
+        "SQL text in history on production",
+        Control::Switch(false),
+    ),
 ];
 
 impl Setting {
@@ -281,11 +299,17 @@ impl Setting {
     }
 
     // How the program looks and starts is a matter of this computer. A project comes from git: it
-    // can not make Run send more than the statement, lift a time limit, or give NULL another look
+    // can not make Run send more than the statement, lift a time limit, give NULL another look, or
+    // decide which SQL is written down here
     pub fn is_for_project(self) -> bool {
         let is_users_alone = matches!(
             self,
-            Self::Run | Self::StatementTimeout | Self::PausedResult | Self::NullText
+            Self::Run
+                | Self::StatementTimeout
+                | Self::PausedResult
+                | Self::NullText
+                | Self::KeepHistory
+                | Self::ProductionSql
         );
 
         !is_users_alone
@@ -322,10 +346,22 @@ impl Setting {
             // Nothing in place of NULL would look like an empty text
             (Control::Text(_), Value::Text(text)) => !text.trim().is_empty() && is_short_line(text),
             (Control::Font, Value::Text(text)) => is_short_line(text),
-            (Control::Folder, Value::Text(text)) => !text.contains('\0'),
+            (Control::Folder, Value::Text(text)) => {
+                text.is_empty() || (folder(text).is_some() && !text.contains(char::is_control))
+            }
             _ => false,
         }
     }
+}
+
+// "~/" is the home folder. None for a path that depends on where the program was started
+pub fn folder(text: &str) -> Option<PathBuf> {
+    let path = match text.strip_prefix("~/") {
+        Some(rest) => std::env::home_dir()?.join(rest),
+        None => PathBuf::from(text),
+    };
+
+    path.is_absolute().then_some(path)
 }
 
 fn is_short_line(text: &str) -> bool {

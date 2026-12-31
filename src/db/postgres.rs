@@ -1,9 +1,11 @@
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use futures_util::{StreamExt as _, stream};
 use secrecy::ExposeSecret as _;
-use tokio::time::timeout;
+use tokio::task::AbortHandle;
+use tokio::time::{sleep, timeout};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::{ErrorPosition, Severity, SqlState};
 use tokio_postgres::types::Type;
@@ -16,8 +18,12 @@ use super::{
     Server, Tls, only_reads, tls,
 };
 
+// The server takes a cancel without an answer, so this is the time to act on it
+const CANCEL_LANDS: Duration = Duration::from_millis(500);
+
 pub struct Postgres {
     client: Client,
+    connection: AbortHandle,
     tls: MakeRustlsConnect,
     access: Access,
     notices: Arc<Mutex<Messages>>,
@@ -29,8 +35,9 @@ pub struct Canceller {
 }
 
 impl Canceller {
-    pub async fn cancel(self) {
-        let _ = timeout(CANCEL_TIMEOUT, self.token.cancel_query(self.tls)).await;
+    pub async fn cancel(&self) -> bool {
+        let request = self.token.cancel_query(self.tls.clone());
+        matches!(timeout(CANCEL_TIMEOUT, request).await, Ok(Ok(())))
     }
 }
 
@@ -78,7 +85,7 @@ impl Postgres {
             .map_err(|error| db_error(&error, ""))?;
         let notices = Arc::new(Mutex::new(Messages::default()));
         let heard = notices.clone();
-        tokio::spawn(async move {
+        let connection = tokio::spawn(async move {
             let mut messages = stream::poll_fn(move |cx| connection.poll_message(cx));
             while let Some(Ok(message)) = messages.next().await {
                 if let AsyncMessage::Notice(notice) = message {
@@ -92,10 +99,12 @@ impl Postgres {
                     lock(&heard).push(&parts);
                 }
             }
-        });
+        })
+        .abort_handle();
 
         Ok(Self {
             client,
+            connection,
             tls,
             access,
             notices,
@@ -107,6 +116,11 @@ impl Postgres {
             token: self.client.cancel_token(),
             tls: self.tls.clone(),
         }
+    }
+
+    // Nothing more is read, not even the rest of an answer
+    pub fn hang_up(&self) {
+        self.connection.abort();
     }
 
     pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
@@ -167,6 +181,11 @@ impl Postgres {
         kinds: &[Kind],
         sink: &mut Sink,
     ) -> Result<Option<u64>, DbError> {
+        if sink.is_unwanted() {
+            return Err(DbError::new("cancelled"));
+        }
+
+        let droppable = self.access == Access::ReadOnly || only_reads(sql);
         let stream = self
             .client
             .simple_query_raw(sql)
@@ -174,20 +193,33 @@ impl Postgres {
             .map_err(|error| db_error(&error, sql))?;
         let mut stream = pin!(stream);
         let mut affected = None;
-        let droppable = self.access == Access::ReadOnly || only_reads(sql);
         while let Some(message) = stream.next().await {
             match message {
                 Ok(SimpleQueryMessage::Row(row)) => {
                     let cells = (0..row.len())
                         .map(|index| match row.try_get(index) {
-                            Ok(Some(value)) => cell(value, kinds[index], sink.cell_bytes),
+                            Ok(Some(value)) => cell(value, kinds[index], sink),
                             Ok(None) => Cell::Null,
-                            Err(error) => Cell::text(&error.to_string(), sink.cell_bytes),
+                            Err(error) => {
+                                // Never a whole value, so nothing copies or exports it as one
+                                let head = error.to_string();
+                                let len = head.len() + 1;
+                                Cell::CutText { head, len }
+                            }
                         })
                         .collect();
                     let was_stopped = sink.stopped();
                     let wanted = sink.row(cells).await;
-                    if !wanted && !was_stopped && droppable {
+                    if sink.is_left() {
+                        // Read to its end, a cancelled write that returns rows still commits
+                        if !droppable {
+                            sleep(CANCEL_LANDS).await;
+                        }
+                        self.hang_up();
+                        return Err(DbError::lost("the connection is closed"));
+                    }
+                    let is_cancelled = *sink.cancel_sent.borrow();
+                    if !wanted && !was_stopped && droppable && !is_cancelled {
                         self.canceller().cancel().await;
                     }
                 }
@@ -230,7 +262,15 @@ fn kind(column_type: &Type) -> Kind {
     }
 }
 
-fn cell(value: &str, kind: Kind, cap: usize) -> Cell {
+fn cell(value: &str, kind: Kind, sink: &mut Sink) -> Cell {
+    // The usual form of a bytea takes two digits for each byte, the other one up to four
+    let len = match (kind, value.strip_prefix("\\x")) {
+        (Kind::Bytes, Some(digits)) => digits.len() / 2,
+        (Kind::Bytes, None) => unescaped(value, 0).1,
+        _ => value.len(),
+    };
+    let cap = sink.cap(len);
+
     match kind {
         Kind::Text => return Cell::text(value, cap),
         Kind::Number => return Cell::number(value, cap),
@@ -238,7 +278,8 @@ fn cell(value: &str, kind: Kind, cap: usize) -> Cell {
     }
     // The other form of bytea_output writes a backslash twice, so it never begins like this
     let Some(digits) = value.strip_prefix("\\x") else {
-        return unescaped(value, cap);
+        let (head, len) = unescaped(value, cap);
+        return Cell::Bytes { head, len };
     };
 
     let end = digits.len().min(cap * 2);
@@ -255,7 +296,7 @@ fn cell(value: &str, kind: Kind, cap: usize) -> Cell {
 }
 
 // bytea_output = escape: \\ is a backslash and \001 a byte in octal
-fn unescaped(value: &str, cap: usize) -> Cell {
+fn unescaped(value: &str, cap: usize) -> (Vec<u8>, usize) {
     let mut rest = value.as_bytes();
     let mut head = Vec::new();
     let mut len = 0;
@@ -278,7 +319,7 @@ fn unescaped(value: &str, cap: usize) -> Cell {
         rest = after;
     }
 
-    Cell::Bytes { head, len }
+    (head, len)
 }
 
 fn db_error(error: &Error, sql: &str) -> DbError {

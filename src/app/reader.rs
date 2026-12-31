@@ -6,7 +6,7 @@ use tokio::sync::{Mutex, Notify};
 
 use super::Runtime;
 use super::query_tab::open;
-use crate::db::{Access, DbError, Session};
+use crate::db::{Access, DbError, Limits, Session};
 use crate::project::Connection;
 use crate::secrets::Login;
 
@@ -68,7 +68,7 @@ impl SharedReader {
             return false;
         };
 
-        let mut run = session.run_closed("select 1", 1);
+        let mut run = session.run_page("select 1", Limits::of(1).closed());
         let answer = async { while run.next().await.is_some() {} };
         tokio::select! {
             biased;

@@ -9,12 +9,15 @@ use crate::project::{MAX_QUERY_MEGABYTES, NewestFile};
 
 const MAX_MEGABYTES: u64 = 256;
 
+// A file of another version can lack a field, and it holds text that is nowhere else
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Layout {
     pub tabs: Vec<SavedTab>,
     pub active: usize,
     // How many queries got a number for a name
     pub untitled: usize,
+    pub left: LeftPanel,
     pub tree: SavedPanel,
     pub value: SavedPanel,
     // What could not be brought back
@@ -22,7 +25,15 @@ pub struct Layout {
     pub problem: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeftPanel {
+    #[default]
+    Databases,
+    History,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SavedPanel {
     pub is_open: bool,
     pub size: f32,
@@ -34,7 +45,8 @@ pub enum SavedTab {
     Table(SavedTable),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SavedQuery {
     pub connection_id: String,
     pub place: Place,
@@ -52,7 +64,8 @@ pub enum Place {
     Scratchpad,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SavedTable {
     pub connection_id: String,
     pub schema: String,
@@ -68,6 +81,7 @@ impl Default for Layout {
             tabs: Vec::new(),
             active: 0,
             untitled: 0,
+            left: LeftPanel::default(),
             tree: SavedPanel {
                 is_open: true,
                 size: 252.,
@@ -78,6 +92,21 @@ impl Default for Layout {
             },
             problem: None,
         }
+    }
+}
+
+impl Default for SavedPanel {
+    fn default() -> Self {
+        Self {
+            is_open: false,
+            size: 252.,
+        }
+    }
+}
+
+impl Default for Place {
+    fn default() -> Self {
+        Self::Untitled("Query".into())
     }
 }
 

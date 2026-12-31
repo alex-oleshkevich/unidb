@@ -19,6 +19,7 @@ use rever_ui::{Palette, key_text, palette, palette_layer};
 
 use super::OpenScratchpad;
 use super::controls::{SMALL_TEXT, small};
+use super::history_panel::one_line;
 use super::tree::production_dot;
 use crate::completion::{fuzzy, matched};
 use crate::project::query_texts;
@@ -30,6 +31,7 @@ pub enum Pick {
     Table { entry: usize, table: usize },
     Query(PathBuf),
     Scratchpad,
+    Past(i64),
     Command(Box<dyn Action>),
 }
 
@@ -53,7 +55,7 @@ pub enum FinderEvent {
 }
 
 pub struct Finder {
-    pub all: Rc<Vec<Found>>,
+    pub all: Vec<Rc<Found>>,
     texts: HashMap<PathBuf, QueryText>,
     shown: Vec<usize>,
     query: String,
@@ -74,7 +76,7 @@ impl Finder {
         let command = cx.new(|cx| CommandState::new(window, cx));
         command.read(cx).focus_handle(cx).focus(window, cx);
         let mut this = Self {
-            all: Rc::new(all),
+            all: all.into_iter().map(Rc::new).collect(),
             texts: HashMap::new(),
             shown: Vec::new(),
             query: String::new(),
@@ -85,6 +87,13 @@ impl Finder {
         this.read(queries, cx);
 
         this
+    }
+
+    // What takes a while to read comes after the rest is shown
+    pub fn extend(&mut self, more: impl IntoIterator<Item = Found>, cx: &mut Context<Self>) {
+        self.all.extend(more.into_iter().map(Rc::new));
+        let query = self.query.clone();
+        self.search(&query, cx);
     }
 
     // The palette opens at once, and the texts join it when they are read
@@ -119,7 +128,7 @@ impl Finder {
     fn text(&self, found: &Found) -> Option<&QueryText> {
         match &found.pick {
             Pick::Query(path) => self.texts.get(path),
-            Pick::Table { .. } | Pick::Scratchpad | Pick::Command(_) => None,
+            Pick::Table { .. } | Pick::Scratchpad | Pick::Past(_) | Pick::Command(_) => None,
         }
     }
 
@@ -160,13 +169,12 @@ impl Render for Finder {
         let searched = this.clone();
         let dismissed = this.clone();
         let items = self.shown.iter().map(|index| {
-            let all = self.all.clone();
-            let index = *index;
-            let marks = matched(&self.query, &all[index].label);
-            let start = self.text(&all[index]).map(|text| text.start.clone());
+            let found = self.all[*index].clone();
+            let marks = matched(&self.query, &found.label);
+            let start = self.text(&found).map(|text| text.start.clone());
             CommandItem::new()
-                .label(all[index].label.clone())
-                .child(move |_, cx| found_row(&all[index], start.clone(), &marks, cx))
+                .label(found.label.clone())
+                .child(move |_, cx| found_row(&found, start.clone(), &marks, cx))
         });
         let list = palette(&self.command, window)
             .placeholder(self.placeholder)
@@ -253,10 +261,6 @@ impl Render for Finder {
                 cx,
             ))
     }
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn first_words(text: &str) -> String {

@@ -14,8 +14,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
     FontWeight, Global, Hsla, InteractiveElement as _, IntoElement, KeystrokeEvent, MouseDownEvent,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, WeakEntity, Window, WindowBounds, div, px, size,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, WeakEntity, Window, WindowBounds, div, px, size,
 };
 use rever_ui::{Palette, icon_button, title_bar};
 
@@ -40,9 +40,6 @@ const CONTROL_WIDTH: f32 = 220.;
 const MAX_PROJECTS: usize = 100;
 const MAX_ACCOUNT_CHARS: usize = 2_000;
 const FIRST_FONT: &str = "Default";
-
-// Until each of them does something, the window does not show it
-const NOT_READY: [Setting; 1] = [Setting::ExportFolder];
 
 #[derive(Clone)]
 pub struct OpenProject {
@@ -113,7 +110,10 @@ pub fn open(project: Option<OpenProject>, cx: &mut App) {
     if let Some((window, view)) = known {
         let is_shown = window.update(cx, |_, window, cx| {
             window.activate_window();
-            view.update(cx, |view, cx| view.bind(project.clone(), window, cx))
+            view.update(cx, |view, cx| {
+                view.save_fields(window, cx);
+                view.bind(project.clone(), window, cx);
+            })
         });
         if matches!(is_shown, Ok(Ok(()))) {
             return;
@@ -150,6 +150,7 @@ pub fn leave(settings: &Entity<Settings>, cx: &mut App) {
             view.update(cx, |view, cx| {
                 let project = view.project.as_ref();
                 if project.is_some_and(|project| project.settings == *settings) {
+                    view.save_fields(window, cx);
                     view.bind(None, window, cx);
                 }
             })
@@ -211,7 +212,6 @@ impl SettingsWindow {
     }
 
     fn bind(&mut self, project: Option<OpenProject>, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_fields(window, cx);
         self._project = project.as_ref().map(|project| {
             cx.observe_in(&project.settings, window, |this, _, window, cx| {
                 this.show_values(window, cx);
@@ -235,12 +235,18 @@ impl SettingsWindow {
             .chain(names.into_iter().map(SharedString::from))
             .collect();
 
-        for spec in ready() {
+        for spec in &SPECS {
             let setting = spec.setting;
             let field = match spec.control {
                 Control::Switch(_) | Control::Choice(_) => continue,
                 Control::Number { .. } | Control::Text(_) | Control::Folder => {
-                    let state = cx.new(|cx| InputState::new(window, cx));
+                    let state = cx.new(|cx| {
+                        let state = InputState::new(window, cx);
+                        match spec.control {
+                            Control::Folder => state.placeholder("Downloads"),
+                            _ => state,
+                        }
+                    });
                     self._fields.push(cx.subscribe_in(
                         &state,
                         window,
@@ -291,7 +297,7 @@ impl SettingsWindow {
 
     fn show_values(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.settings(cx);
-        for spec in ready() {
+        for spec in &SPECS {
             let (value, _) = settings.find(spec.setting);
             let text = match value {
                 Value::Number(number) => number.to_string(),
@@ -326,7 +332,7 @@ impl SettingsWindow {
 
     // A window can close with the caret still in a field
     fn save_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for spec in ready() {
+        for spec in &SPECS {
             self.save_field(spec.setting, window, cx);
         }
     }
@@ -336,6 +342,10 @@ impl SettingsWindow {
             return;
         };
         if self.scope == Scope::Project && !setting.is_for_project() {
+            return;
+        }
+        // A shorter time deletes for good, and a look at another window leaves the number half typed
+        if setting == Setting::KeepHistory && !window.is_window_active() {
             return;
         }
 
@@ -373,6 +383,7 @@ impl SettingsWindow {
                         };
                         format!("From {min} to {most}")
                     }
+                    Control::Folder => "Use a full path".to_string(),
                     _ => format!("From 1 to {MAX_TEXT_CHARS} characters"),
                 };
                 self.mistake = Some((setting, message));
@@ -392,6 +403,44 @@ impl SettingsWindow {
             ),
             _ => preferences::set(setting, value, cx),
         }
+    }
+
+    fn choose_folder(&mut self, setting: Setting, cx: &mut Context<Self>) {
+        let folders = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(answer) = folders.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                match answer {
+                    Ok(folders) => {
+                        let Some(folder) = folders.into_iter().flatten().next() else {
+                            return;
+                        };
+                        let folder = folder.to_str().map(|folder| Value::Text(folder.into()));
+                        match folder.filter(|folder| setting.accepts(folder)) {
+                            Some(folder) => {
+                                this.mistake = None;
+                                preferences::set(setting, Some(folder), cx);
+                            }
+                            None => {
+                                let message = "The name of this folder can not be saved";
+                                this.mistake = Some((setting, message.to_string()));
+                            }
+                        }
+                    }
+                    Err(error) => this.error = Some(format!("{error:#}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn reset(&mut self, setting: Setting, cx: &mut Context<Self>) {
@@ -686,7 +735,7 @@ impl SettingsWindow {
 
     fn pages(&self) -> Vec<Page> {
         let mut pages: Vec<Page> = Vec::new();
-        for spec in ready().filter(|spec| self.is_in_scope(spec)) {
+        for spec in SPECS.iter().filter(|spec| self.is_in_scope(spec)) {
             if !pages.contains(&spec.page) {
                 pages.push(spec.page);
             }
@@ -830,6 +879,15 @@ impl SettingsWindow {
                         )
                     },
                 )
+                .when(matches!(control, Control::Folder), |field| {
+                    field.child(
+                        icon_button("choose-folder", Lucide::Folder, false, cx)
+                            .tooltip("Choose folder")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.choose_folder(setting, cx);
+                            })),
+                    )
+                })
                 .into_any_element(),
             (_, Some(Field::Font(state))) => Select::new(state)
                 .accessibility_label(spec.label)
@@ -898,12 +956,6 @@ fn stored(
     Ok(found)
 }
 
-fn ready() -> impl Iterator<Item = &'static Spec> {
-    SPECS
-        .iter()
-        .filter(|spec| !NOT_READY.contains(&spec.setting))
-}
-
 fn shown(setting: Setting, value: &Value) -> String {
     match (setting.spec().control, value) {
         (Control::Choice(choices), Value::Text(name)) => choices
@@ -943,7 +995,7 @@ impl Render for SettingsWindow {
         };
         let mut rows: Vec<AnyElement> = found
             .into_iter()
-            .filter(|spec| !NOT_READY.contains(&spec.setting) && self.is_in_scope(spec))
+            .filter(|spec| self.is_in_scope(spec))
             .map(|spec| self.row(spec, &settings, cx))
             .collect();
         if self.scope == Scope::User && (is_searching || self.page == Page::Keys) {

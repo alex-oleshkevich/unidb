@@ -64,14 +64,15 @@ fn ssl_opts(server: &Server) -> Result<Option<SslOpts>, DbError> {
 }
 
 impl Canceller {
-    pub async fn cancel(self) {
+    pub async fn cancel(&self) -> bool {
         let request = async {
-            let mut conn = Conn::new(self.opts).await?;
+            let mut conn = Conn::new(self.opts.clone()).await?;
             conn.query_drop(format!("KILL QUERY {}", self.thread_id))
                 .await?;
-            conn.disconnect().await
+            let _ = conn.disconnect().await;
+            Ok::<_, Error>(())
         };
-        let _ = timeout(CANCEL_TIMEOUT, request).await;
+        matches!(timeout(CANCEL_TIMEOUT, request).await, Ok(Ok(())))
     }
 }
 
@@ -175,10 +176,13 @@ impl MySql {
                         .unwrap()
                         .into_iter()
                         .zip(&kinds)
-                        .map(|(value, kind)| cell(value, *kind, sink.cell_bytes))
+                        .map(|(value, kind)| cell(value, *kind, sink))
                         .collect();
-                    if !sink.row(cells).await
+                    let wanted = sink.row(cells).await;
+                    let is_cancelled = *sink.cancel_sent.borrow();
+                    if !wanted
                         && droppable
+                        && !is_cancelled
                         && let Some(canceller) = canceller.take()
                     {
                         canceller.cancel().await;
@@ -268,15 +272,24 @@ impl MySql {
     }
 }
 
-fn cell(value: Value, kind: Kind, cap: usize) -> Cell {
+fn cell(value: Value, kind: Kind, sink: &mut Sink) -> Cell {
+    let text = |text: &str, sink: &mut Sink| Cell::text(text, sink.cap(text.len()));
+
     match value {
         Value::NULL => Cell::Null,
         Value::Bytes(bytes) => match kind {
-            Kind::Bytes => Cell::bytes(&bytes, cap),
-            Kind::Number => Cell::number(&String::from_utf8_lossy(&bytes), cap),
-            Kind::Text => Cell::text(&String::from_utf8_lossy(&bytes), cap),
+            Kind::Bytes => Cell::bytes(&bytes, sink.cap(bytes.len())),
+            Kind::Number => {
+                let number = String::from_utf8_lossy(&bytes);
+                Cell::number(&number, sink.cap(number.len()))
+            }
+            Kind::Text => match str::from_utf8(&bytes) {
+                Ok(value) => text(value, sink),
+                // Letters put in for the broken ones would pass for the value
+                Err(_) => Cell::bytes(&bytes, sink.cap(bytes.len())),
+            },
         },
-        value => Cell::text(value.as_sql(true).trim_matches('\''), cap),
+        value => text(value.as_sql(true).trim_matches('\''), sink),
     }
 }
 
@@ -302,7 +315,7 @@ fn is_binary(column_type: ColumnType, charset: u16) -> bool {
     use ColumnType::*;
 
     match column_type {
-        MYSQL_TYPE_BIT | MYSQL_TYPE_GEOMETRY => true,
+        MYSQL_TYPE_BIT | MYSQL_TYPE_GEOMETRY | MYSQL_TYPE_VECTOR => true,
         MYSQL_TYPE_VARCHAR
         | MYSQL_TYPE_VAR_STRING
         | MYSQL_TYPE_STRING

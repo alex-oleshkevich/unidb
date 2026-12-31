@@ -5,13 +5,13 @@ mod sqlite;
 mod target;
 mod tls;
 
-use std::sync::Once;
-use std::time::Duration;
+use std::sync::{LazyLock, Once};
+use std::time::{Duration, Instant};
 
+use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::AbortHandle;
 
-pub use run::{Cell, Column, Control, End, Event, Limits, Row, Run};
+pub use run::{Cell, Column, Control, End, Event, Limits, LongValues, Row, Run};
 pub use target::{
     Access, Engine, Password, Server, Target, TargetError, Tls, TlsMode, is_local_host, names_tls,
 };
@@ -21,6 +21,8 @@ use run::Sink;
 
 pub const MAX_CELL_BYTES: usize = 64 * 1024;
 pub const MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
+// A result can not be read again, so its long values stay whole while they fit in here
+pub const MAX_RESULT_LONG_BYTES: usize = 256 * 1024 * 1024;
 
 const MAX_MESSAGE_CHARS: usize = 2_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -28,7 +30,64 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEPALIVE_AFTER: Duration = Duration::from_secs(30);
 const KEEPALIVE_AGAIN: Duration = Duration::from_secs(10);
 const KEEPALIVE_TIMES: u32 = 3;
+pub const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+const CANCEL_AGAIN: Duration = Duration::from_millis(50);
+const MAX_CANCEL_AGAIN: Duration = Duration::from_secs(1);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+
+static QUITTING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
+static BUSY: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+
+// A statement that runs, or the request to stop one
+struct Busy;
+
+impl Busy {
+    fn new() -> Self {
+        BUSY.send_modify(|count| *count += 1);
+        Self
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.send_modify(|count| *count -= 1);
+    }
+}
+
+// Only for the end of the program: the statements of every session are stopped, and later ones too
+pub fn shut_down(runtime: Runtime) {
+    QUITTING.send_replace(true);
+    runtime.block_on(async {
+        let mut busy = BUSY.subscribe();
+        let _ = tokio::time::timeout(QUIT_TIMEOUT, busy.wait_for(|count| *count == 0)).await;
+    });
+
+    // Dropping it would wait for a statement that did not stop in time
+    runtime.shutdown_background();
+}
+
+// The session was closed or the program ends: nobody reads what a statement still gives
+#[derive(Clone)]
+struct Leaving(watch::Receiver<()>);
+
+impl Leaving {
+    fn is_set(&self) -> bool {
+        self.0.has_changed().is_err() || *QUITTING.borrow()
+    }
+
+    async fn wait(&self) {
+        let mut session = self.0.clone();
+        tokio::select! {
+            // Nothing is ever sent, so this is the end of the session
+            _ = session.changed() => {}
+            () = raised(&QUITTING) => {}
+        }
+    }
+}
+
+async fn raised(flag: &watch::Sender<bool>) {
+    let _ = flag.subscribe().wait_for(|is_raised| *is_raised).await;
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
@@ -126,11 +185,15 @@ impl Db {
 }
 
 impl Canceller {
-    async fn cancel(self) {
+    // False when the server did not take it
+    async fn cancel(&self) -> bool {
         match self {
             Self::Postgres(canceller) => canceller.cancel().await,
             Self::MySql(canceller) => canceller.cancel().await,
-            Self::Sqlite(canceller) => canceller.cancel(),
+            Self::Sqlite(canceller) => {
+                canceller.cancel();
+                true
+            }
         }
     }
 }
@@ -143,7 +206,8 @@ struct Job {
 
 pub struct Session {
     jobs: mpsc::UnboundedSender<Job>,
-    owner: AbortHandle,
+    // Dropped with the session, which stops what it runs
+    open: watch::Sender<()>,
 }
 
 impl Session {
@@ -166,9 +230,18 @@ impl Session {
 
         let (opened, wait_opened) = oneshot::channel();
         let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
-        let owner = tokio::spawn(async move {
+        let session = Self {
+            jobs,
+            open: watch::Sender::new(()),
+        };
+        let leaving = Leaving(session.open.subscribe());
+        tokio::spawn(async move {
             let open = Db::open(&target, password.as_ref(), access, schema.as_deref());
-            let mut db = match tokio::time::timeout(CONNECT_TIMEOUT, open).await {
+            let opening = tokio::select! {
+                () = leaving.wait() => return,
+                opening = tokio::time::timeout(CONNECT_TIMEOUT, open) => opening,
+            };
+            let mut db = match opening {
                 Ok(Ok(db)) => db,
                 Ok(Err(error)) => {
                     let _ = opened.send(Err(error.capped()));
@@ -182,13 +255,25 @@ impl Session {
             let _ = opened.send(Ok(()));
 
             while let Some(job) = queue.recv().await {
-                perform(&mut db, job).await;
+                // Not at once: without the cancel the driver reads on, and a write commits
+                let too_long = async {
+                    leaving.wait().await;
+                    tokio::time::sleep(CANCEL_TIMEOUT).await;
+                };
+                let is_stuck = tokio::select! {
+                    () = perform(&mut db, job) => false,
+                    () = too_long => true,
+                };
+                if is_stuck {
+                    if let Db::Postgres(db) = &db {
+                        db.hang_up();
+                    }
+                    return;
+                }
             }
-        })
-        .abort_handle();
+        });
 
-        // Dropping the guard aborts the owner when the caller gives up on connecting
-        let session = Self { jobs, owner };
+        // Dropped here when the caller gives up on connecting, which ends the task
         wait_opened
             .await
             .unwrap_or_else(|_| Err(DbError::lost("the connection task stopped")))?;
@@ -197,25 +282,38 @@ impl Session {
     }
 
     pub fn run(&self, sql: impl Into<String>, limit: usize) -> Run {
-        self.run_within(sql, Limits::of(limit))
+        self.run_within(
+            sql,
+            Limits::of(limit),
+            &LongValues::new(MAX_RESULT_LONG_BYTES),
+        )
     }
 
-    pub fn run_within(&self, sql: impl Into<String>, limits: Limits) -> Run {
-        self.start(sql.into(), limits, MAX_CELL_BYTES)
+    // Closed limits end the result there, so that the next statement does not wait
+    pub fn run_within(&self, sql: impl Into<String>, limits: Limits, long: &LongValues) -> Run {
+        self.start(sql.into(), limits, MAX_CELL_BYTES, long.clone())
     }
 
-    // Closes the result at the limit, so that the next statement does not wait
-    pub fn run_closed(&self, sql: impl Into<String>, limit: usize) -> Run {
-        self.run_within(sql, Limits::of(limit).closed())
+    // Long values come cut: a table reads one again when it is looked at
+    pub fn run_page(&self, sql: impl Into<String>, limits: Limits) -> Run {
+        self.start(sql.into(), limits, MAX_CELL_BYTES, LongValues::new(0))
+    }
+
+    // Without the statement timeout: a whole table takes its time, and the user can stop it
+    pub fn run_export(&self, sql: impl Into<String>) -> Run {
+        let limits = Limits::of(usize::MAX).closed();
+        self.start(sql.into(), limits, MAX_VALUE_BYTES, LongValues::new(0))
     }
 
     // Cells as long as the value panel shows; a second row tells that the first is not the only one
     pub fn run_value(&self, sql: impl Into<String>) -> Run {
-        self.start(sql.into(), Limits::of(2).closed(), MAX_VALUE_BYTES)
+        let limits = Limits::of(2).closed();
+        self.start(sql.into(), limits, MAX_VALUE_BYTES, LongValues::new(0))
     }
 
-    fn start(&self, sql: String, limits: Limits, cell_bytes: usize) -> Run {
-        let (run, sink, cancelled) = run::channel(limits, cell_bytes);
+    fn start(&self, sql: String, limits: Limits, cell_bytes: usize, long: LongValues) -> Run {
+        let leaving = Leaving(self.open.subscribe());
+        let (run, sink, cancelled) = run::channel(limits, cell_bytes, long, leaving);
         let job = Job {
             sql,
             sink,
@@ -228,19 +326,15 @@ impl Session {
     }
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.owner.abort();
-    }
-}
-
 async fn perform(db: &mut Db, job: Job) {
     let Job {
         sql,
         mut sink,
         mut cancelled,
     } = job;
-    if *cancelled.borrow() || cancelled.has_changed().is_err() {
+    let _busy = Busy::new();
+    let leaving = sink.leaving.clone();
+    if *cancelled.borrow() || cancelled.has_changed().is_err() || leaving.is_set() {
         sink.finish(End::Cancelled).await;
         return;
     }
@@ -249,37 +343,59 @@ async fn perform(db: &mut Db, job: Job) {
     let deadline = sink.start();
     let canceller = db.canceller();
     let mut signal = cancelled.clone();
-    let (done, finished) = oneshot::channel::<()>();
+    let cancel_sent = sink.cancel_sent.clone();
+    let (done, mut finished) = oneshot::channel::<()>();
+    let busy = Busy::new();
     let watcher = tokio::spawn(async move {
+        let _busy = busy;
         let timed_out = tokio::select! {
             biased;
-            _ = finished => return false,
+            _ = &mut finished => return false,
             // An error means the run's owner is gone, which stops the query too
             _ = signal.wait_for(|cancelled| *cancelled) => false,
+            () = leaving.wait() => false,
             () = run::passed(deadline) => true,
         };
-        canceller.cancel().await;
-        timed_out
+
+        let started = Instant::now();
+        let mut pause = CANCEL_AGAIN;
+        loop {
+            // A server that takes no cancel must not hold the statement for good
+            if canceller.cancel().await || started.elapsed() >= CANCEL_TIMEOUT {
+                cancel_sent.send_replace(true);
+            }
+            // One that came before the statement had started is lost
+            tokio::select! {
+                biased;
+                _ = &mut finished => return timed_out,
+                () = tokio::time::sleep(pause) => {}
+            }
+            pause = (pause * 2).min(MAX_CANCEL_AGAIN);
+        }
     });
 
     let result = db.run(&sql, &mut sink).await;
 
-    let was_cancelled = *cancelled.borrow_and_update() || cancelled.has_changed().is_err();
-    drop(done);
+    let was_cancelled =
+        *cancelled.borrow_and_update() || cancelled.has_changed().is_err() || sink.leaving.is_set();
+    let _ = done.send(());
     // A cancel still on its way would hit the next statement
     let timed_out = watcher.await.unwrap_or_default();
+    // Nothing is left to cancel, so what is still sent does not wait for it
+    sink.cancel_sent.send_replace(true);
 
     let end = match result {
-        Ok(_) if sink.stopped() && !was_cancelled => End::Stopped,
         Ok(affected) if !sink.stopped() => End::Complete { affected },
-        Err(error) if timed_out && !was_cancelled && !error.connection_lost => {
+        Err(error) if error.connection_lost => End::Failed(error.capped()),
+        _ if was_cancelled => End::Cancelled,
+        _ if timed_out => {
             let seconds = timeout.map_or(0, |timeout| timeout.as_secs());
             End::Failed(DbError::new(format!(
                 "stopped: it ran longer than the statement timeout of {seconds} s"
             )))
         }
-        Err(error) if !was_cancelled || error.connection_lost => End::Failed(error.capped()),
-        _ => End::Cancelled,
+        Ok(_) => End::Stopped,
+        Err(error) => End::Failed(error.capped()),
     };
     sink.finish(end).await;
 }

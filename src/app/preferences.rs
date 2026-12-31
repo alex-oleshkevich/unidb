@@ -2,10 +2,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::FutureExt as _;
 use futures_util::future::Shared;
-use gpui_kit::{App, Entity, EntityId, Global, SharedString, Task};
+use gpui_kit::{App, AppContext as _, Entity, EntityId, Global, SharedString, Task};
 
 use super::keys::{self, ChosenKeys, Command};
 use super::theme;
+use crate::history::History;
 use crate::local::{Local, State};
 use crate::project::Project;
 use crate::settings::{Layer, Setting, Settings, Value};
@@ -41,6 +42,14 @@ impl Global for Preferences {}
 impl Preferences {
     pub fn local(&self) -> Option<Local> {
         self.local.clone()
+    }
+
+    // What the user has set, for what no project has a say in
+    pub fn settings(&self) -> Settings {
+        Settings {
+            user: self.user.clone(),
+            project: Layer::default(),
+        }
     }
 }
 
@@ -95,6 +104,9 @@ pub fn set(setting: Setting, value: Option<Value>, cx: &mut App) {
         .set(setting, value.clone());
     theme::apply_chosen(cx);
     save_user(move |state| state.settings.set(setting, value), cx);
+    if setting == Setting::KeepHistory {
+        forget_old_history(cx);
+    }
 }
 
 // None gives the command its own key back
@@ -142,6 +154,21 @@ pub fn set_of_project(
         }
     };
     save(work, Some(settings), cx);
+}
+
+// Commands past the new time go now, not at the next look at the history
+fn forget_old_history(cx: &mut App) {
+    let preferences = cx.global::<Preferences>();
+    let Some((local, saving)) = preferences.local.clone().zip(preferences.saving.clone()) else {
+        return;
+    };
+
+    cx.background_spawn(async move {
+        saving.await;
+        // Of every project; a failure is told at the next use of the history
+        History::new(local, "").tidy().ok();
+    })
+    .detach();
 }
 
 fn save_user(change: impl FnOnce(&mut State) + Send + 'static, cx: &mut App) {

@@ -5,9 +5,10 @@ use gpui_kit::component::input::ShowCompletions;
 use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke};
 
 use super::{
-    CloseForm, CloseTab, CloseWindow, CopyCell, FilterTree, GoToObject, NewQuery, NextPage,
-    NextPane, OpenFinder, OpenFolder, OpenRow, OpenScratchpad, OpenSettings, PreviousPage, Quit,
-    ReloadRows, RunAll, RunStatement, SaveQuery, StopStatement, ToggleTree, ToggleValue,
+    CloseForm, CloseTab, CloseWindow, CopyCell, FilterTree, GoToObject, MarkAll, MarkDown,
+    MarkLeft, MarkRight, MarkUp, NewQuery, NextPage, NextPane, OpenFinder, OpenFolder, OpenRow,
+    OpenScratchpad, OpenSettings, PreviousPage, Quit, ReloadRows, RunAll, RunStatement, SaveQuery,
+    StopStatement, ToggleHistory, ToggleTree, ToggleValue,
 };
 
 pub struct Command {
@@ -41,7 +42,7 @@ const TABLE: &[Option<&str>] = &[Some("Table")];
 const QUERY: &[Option<&str>] = &[Some("Query"), Some("Query > Input")];
 const EDITORS: &[Option<&str>] = &[Some("Query > Input"), Some("Table > Input")];
 
-pub static COMMANDS: [Command; 21] = [
+pub static COMMANDS: [Command; 22] = [
     command(
         "command_palette",
         "Command palette",
@@ -111,6 +112,9 @@ pub static COMMANDS: [Command; 21] = [
     ),
     command("databases", "Databases", &["secondary-b"], WINDOW, || {
         Box::new(ToggleTree)
+    }),
+    command("history", "History", &[], WINDOW, || {
+        Box::new(ToggleHistory)
     }),
     command("value", "Value", &["secondary-alt-b"], WINDOW, || {
         Box::new(ToggleValue)
@@ -272,6 +276,11 @@ fn bindings(chosen: &ChosenKeys, cx: &App) -> Vec<KeyBinding> {
     let fixed = [
         ("secondary-c", CopyCell.boxed_clone(), "Query > DataTable"),
         ("secondary-c", CopyCell.boxed_clone(), "Table > DataTable"),
+        ("shift-up", MarkUp.boxed_clone(), "DataTable"),
+        ("shift-down", MarkDown.boxed_clone(), "DataTable"),
+        ("shift-left", MarkLeft.boxed_clone(), "DataTable"),
+        ("shift-right", MarkRight.boxed_clone(), "DataTable"),
+        ("secondary-a", MarkAll.boxed_clone(), "DataTable"),
         ("enter", OpenRow.boxed_clone(), "Tree"),
         ("escape", FilterTree.boxed_clone(), "TreeFilter"),
         ("escape", CloseForm.boxed_clone(), "ConnectionForm"),
