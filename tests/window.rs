@@ -1266,3 +1266,49 @@ fn quick_project_settings_keep_their_order(cx: &mut TestAppContext) {
     let saved = Project::open(opening.root.path()).unwrap().settings();
     assert_eq!(saved.get(Setting::Dates), Some(Value::Text("local".into())));
 }
+
+// A long script runs to its end, not up to the results that can be kept.
+// GIVEN a SQLite file with an empty table, and 60 statements that each add a row
+// WHEN the user runs all of them
+// THEN the table has 60 rows, added in order
+// AND the results shown are those of the statements 11 to 60
+#[gpui_kit::test]
+fn runs_every_statement_of_a_long_script(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("till.db");
+    let table = rusqlite::Connection::open(&file).unwrap();
+    table.execute("create table sales (n integer)", []).unwrap();
+    let mut opened = Opened::quick(&format!("sqlite://{}", file.display())).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    opened.scratchpad = data.path().join("scratchpad.sql");
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+
+    let script: String = (1..=60)
+        .map(|n| format!("insert into sales values ({n});\n"))
+        .collect();
+    opening.paste(&script, cx);
+    opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
+
+    let started = Instant::now();
+    loop {
+        opening.with(cx, |_, _| {});
+        let added: String = table
+            .query_row("select group_concat(n) from sales", [], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+            .unwrap_or_default();
+        if added.ends_with(",60") {
+            let all: Vec<String> = (1..=60).map(|n| n.to_string()).collect();
+            assert_eq!(added, all.join(","));
+            break;
+        }
+        assert!(started.elapsed() < PATIENCE, "only {added:?} ran");
+        thread::sleep(Duration::from_millis(10));
+    }
+    opening.with(cx, |window, _| {
+        assert!(window.try_find_by_label("10").is_none());
+        assert!(window.try_find_by_label("11").is_some());
+        assert!(window.try_find_by_label("60").is_some());
+    });
+}
