@@ -24,6 +24,10 @@ pub const MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
 
 const MAX_MESSAGE_CHARS: usize = 2_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+// The system asks a silent server whether it is there, so a long statement on a live one goes on
+const KEEPALIVE_AFTER: Duration = Duration::from_secs(30);
+const KEEPALIVE_AGAIN: Duration = Duration::from_secs(10);
+const KEEPALIVE_TIMES: u32 = 3;
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, thiserror::Error)]

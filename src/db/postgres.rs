@@ -11,7 +11,10 @@ use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, Error, SimpleQue
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::run::{Cell, Column, Kind, Messages, Sink};
-use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads, tls};
+use super::{
+    Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, KEEPALIVE_AGAIN, KEEPALIVE_TIMES, Password,
+    Server, Tls, only_reads, tls,
+};
 
 pub struct Postgres {
     client: Client,
@@ -44,6 +47,11 @@ impl Postgres {
             .port(server.port)
             .user(&server.user)
             .application_name("unidb")
+            .keepalives_idle(KEEPALIVE_AFTER)
+            .keepalives_interval(KEEPALIVE_AGAIN)
+            .keepalives_retries(KEEPALIVE_TIMES)
+            // What was sent and never confirmed gets the same time; only Linux has it
+            .tcp_user_timeout(KEEPALIVE_AFTER + KEEPALIVE_AGAIN * KEEPALIVE_TIMES)
             .ssl_mode(match server.tls {
                 Tls::Off => SslMode::Disable,
                 Tls::Unverified | Tls::Verified { .. } => SslMode::Require,

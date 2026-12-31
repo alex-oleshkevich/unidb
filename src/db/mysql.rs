@@ -7,7 +7,9 @@ use tokio::time::timeout;
 
 use super::MAX_MESSAGE_CHARS;
 use super::run::{Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
-use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads, tls};
+use super::{
+    Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, Password, Server, Tls, only_reads, tls,
+};
 
 const BINARY_CHARSET: u16 = 63;
 
@@ -88,6 +90,8 @@ impl MySql {
             .pass(password.map(|password| password.expose_secret()))
             .db_name(schema.or(server.database.as_deref()))
             .prefer_socket(false)
+            // The driver leaves the pause and the number of the questions to the system
+            .tcp_keepalive(Some(KEEPALIVE_AFTER))
             .ssl_opts(ssl);
 
         let conn = Conn::new(opts).await.map_err(|error| db_error(error, ""))?;
