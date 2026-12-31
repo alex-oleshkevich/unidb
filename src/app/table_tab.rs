@@ -308,6 +308,17 @@ impl TableTab {
         cx.notify();
     }
 
+    // The rows stay, but the fields offer the columns of the new tree
+    pub fn catalog_loaded(&mut self, cx: &mut Context<Self>) {
+        let engine = self.connection.target.engine();
+        let Some(catalog) = self.catalog() else {
+            return;
+        };
+        if let Some(table) = catalog.table(engine, &self.table.schema, &self.table.name) {
+            self.suggest(table, &catalog, cx);
+        }
+    }
+
     pub fn load_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.load, Load::Idle) {
             self.load(self.first.clone(), window, cx);
@@ -374,12 +385,12 @@ impl TableTab {
         }
     }
 
-    fn suggest(&self, catalog: &Arc<Catalog>, cx: &mut Context<Self>) {
+    fn suggest(&self, table: &Table, catalog: &Arc<Catalog>, cx: &mut Context<Self>) {
         for field in [Field::Filter, Field::Order] {
             let provider = FieldCompletion {
                 field,
                 engine: self.connection.target.engine(),
-                table: self.table.clone(),
+                table: table.clone(),
                 catalog: catalog.clone(),
                 was_deleted: Cell::new(false),
             };
@@ -571,7 +582,7 @@ impl TableTab {
             return;
         };
         self.table = table;
-        self.suggest(&catalog, cx);
+        self.suggest(&self.table, &catalog, cx);
         self.clear_marks(cx);
         let sql = match PageSql::new(&self.table, engine, &page) {
             Ok(sql) => sql,
@@ -805,10 +816,14 @@ impl TableTab {
             };
             let order = |label: &'static str, order: String| {
                 let this = this.clone();
+                let name = name.clone();
                 let item = menu_item(label).disabled(!can_sort);
                 item.on_click(move |_, window, cx| {
                     this.update(cx, |this, cx| {
-                        this.set_order(order.clone(), window, cx);
+                        // The tree can have come while the menu was open
+                        if this.can_sort(&name) {
+                            this.set_order(order.clone(), window, cx);
+                        }
                     })
                     .ok();
                 })

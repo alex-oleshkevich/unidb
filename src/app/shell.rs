@@ -359,8 +359,12 @@ impl Shell {
                     }
                     tab.update(cx, |tab, cx| match &entry.schema {
                         Schema::Failed(error) => tab.fail_first(error.message.clone(), cx),
-                        _ if place == this.active => tab.load_first(window, cx),
-                        _ => {}
+                        _ => {
+                            tab.catalog_loaded(cx);
+                            if place == this.active {
+                                tab.load_first(window, cx);
+                            }
+                        }
                     });
                 }
                 if this.home.is_none() {

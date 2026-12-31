@@ -287,6 +287,13 @@ pub fn misread_name(
         let is_symbol = |at: usize, symbol| {
             matches!(tokens.get(at), Some((Token::Symbol(found), _)) if *found == symbol)
         };
+        // cast(id as unsigned "big int")
+        let is_type = |at: usize| {
+            (0..at)
+                .rev()
+                .take_while(|at| matches!(tokens[*at].0, Token::Word(_)))
+                .any(|at| is_word(at, &["as"]))
+        };
         // The names of a subquery belong to other tables
         if (0..tokens.len()).any(|at| is_word(at, &["select"])) {
             return None;
@@ -296,7 +303,8 @@ pub fn misread_name(
             let before = at.checked_sub(1);
             let is_other = is_symbol(at + 1, '.')
                 || is_symbol(at + 1, '(')
-                || before.is_some_and(|at| is_symbol(at, '.') || is_word(at, &["collate", "as", "in"]));
+                || before.is_some_and(|at| is_symbol(at, '.') || is_word(at, &["collate", "in"]))
+                || is_type(at);
             let word = &text[range.clone()];
             let is_unknown = word.starts_with('"')
                 && !known.iter().any(|name| name.eq_ignore_ascii_case(&unquoted(word)));
