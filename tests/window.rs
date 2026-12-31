@@ -534,6 +534,109 @@ fn a_second_address_brings_no_certificates_of_the_first(cx: &mut TestAppContext)
     }
 }
 
+impl Opening {
+    fn wait_for(&self, what: &str, cx: &mut TestAppContext, seen: impl Fn(&Window) -> bool) {
+        let started = Instant::now();
+        while !self.with(cx, |window, _| seen(window)) {
+            assert!(started.elapsed() < PATIENCE, "no {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn open_table(script: &str, cx: &mut TestAppContext) -> Opening {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let file = root.path().join("till.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch(script)
+        .unwrap();
+    let mut opened = Opened::quick(&format!("sqlite://{}", file.display())).unwrap();
+    opened.scratchpad = data.path().join("scratchpad.sql");
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+
+    // The palette knows the tables that were read before it opened, and the tree shows one more
+    let started = Instant::now();
+    loop {
+        opening.with(cx, |window, cx| window.press("secondary-p", cx));
+        opening.with(cx, |window, cx| window.input("orders", cx));
+        if opening.with(cx, |window, _| window.find_all_by_label("orders").len() > 1) {
+            break;
+        }
+        assert!(started.elapsed() < PATIENCE, "the table never came");
+        opening.with(cx, |window, cx| window.press("escape", cx));
+        thread::sleep(Duration::from_millis(10));
+    }
+    opening.with(cx, |window, cx| window.press("enter", cx));
+
+    opening
+}
+
+const ORDERS: &str = "create table orders (id integer primary key, note text);
+                      insert into orders values (1, 'first'), (2, null), (3, 'third')";
+
+// Several cells are marked with the keyboard, and copied and exported.
+// GIVEN a table of three orders with the focus on its first cell
+// WHEN the user presses Shift+Down, Shift+Right and copies
+// THEN the clipboard has the four cells with tabs between them
+// AND after "Export", "Selected" and "Save…" the chosen file has the two marked rows
+#[gpui_kit::test]
+fn marks_copies_and_exports_cells(cx: &mut TestAppContext) {
+    let opening = open_table(ORDERS, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+
+    opening.with(cx, |window, cx| window.press("shift-down", cx));
+    opening.with(cx, |window, cx| window.press("shift-right", cx));
+    opening.with(cx, |window, cx| window.press("secondary-c", cx));
+    let started = Instant::now();
+    let copied = loop {
+        opening.with(cx, |_, _| {});
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            break text;
+        }
+        assert!(started.elapsed() < PATIENCE, "nothing was copied");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(copied, "1\tfirst\n2\t\n");
+
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    opening.with(cx, |window, cx| {
+        window.click(ElementId::from(("export-rows", 2_usize)), cx);
+    });
+    opening.with(cx, |window, cx| window.click("export-save", cx));
+    opening.with(cx, |_, _| {});
+    let path = opening.root.path().join("out.csv");
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+
+    opening.wait_for("file", cx, |_| path.exists());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "id,note\n1,first\n2,\n");
+}
+
+// The export form is about the rows on the screen.
+// GIVEN a table with the export form open
+// WHEN the user reads the rows again with F5
+// THEN the form is closed
+#[gpui_kit::test]
+fn new_rows_close_the_export_form(cx: &mut TestAppContext) {
+    let opening = open_table(ORDERS, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    opening.with(cx, |window, _| {
+        assert!(window.try_find_by_label("Save…").is_some());
+    });
+
+    opening.press("f5", cx);
+
+    opening.with(cx, |window, _| {
+        assert!(window.try_find_by_label("Save…").is_none());
+    });
+}
+
 // Ctrl+P is for tables and queries alone, and Ctrl+K is for everything.
 // GIVEN a project with the query "quiet.sql"
 // WHEN "qui" is typed after Ctrl+P, and then after Ctrl+K
