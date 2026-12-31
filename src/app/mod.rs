@@ -32,7 +32,7 @@ use gpui_kit::{App, Global, KeyBinding, px, size};
 use rever_ui::Metrics;
 
 use crate::db::{Access, Password, Target, Tls};
-use crate::local::{Approval, KnownProject, Local, State};
+use crate::local::{AlreadyOpen, Approval, Claim, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
 use crate::secrets::{Keyring, Login, SecretError, SystemKeyring};
 pub use draft::Draft;
@@ -110,6 +110,10 @@ pub struct OpenedProject {
 
 impl Opened {
     pub fn project(root: PathBuf) -> Result<Self> {
+        // A project has one id, whatever link leads to it
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("cannot open {}", root.display()))?;
         let project = Project::open(&root)?;
         let name = root.file_name().map_or_else(
             || "unidb".into(),
@@ -261,6 +265,11 @@ pub fn run(opened: Opened) -> Result<()> {
         .enable_all()
         .build()?;
     let handle = runtime.handle().clone();
+    let claim = match Claim::new(&opened.scratchpad) {
+        Ok(claim) => Some(claim),
+        Err(error) if error.is::<AlreadyOpen>() => None,
+        Err(error) => return Err(error),
+    };
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -277,7 +286,10 @@ pub fn run(opened: Opened) -> Result<()> {
             })
             .detach();
 
-            windows::open(opened, cx);
+            match claim {
+                Some(claim) => windows::open(opened, claim, cx),
+                None => windows::say_open(&opened.name, cx),
+            }
         });
 
     Ok(())
@@ -289,6 +301,7 @@ pub fn init(runtime: Runtime, cx: &mut App) {
     cx.set_global(runtime);
     cx.bind_keys(key_bindings());
     cx.set_global(Windows::default());
+    cx.on_window_closed(windows::forget).detach();
     cx.set_prompt_builder(prompt::themed_prompt);
     cx.on_action(|_: &Quit, cx| cx.defer(windows::quit));
     cx.on_action(|_: &ToggleTheme, cx| theme::toggle(cx));
