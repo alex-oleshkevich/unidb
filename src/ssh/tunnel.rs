@@ -356,9 +356,14 @@ impl Tunnel {
     pub(crate) async fn reason(&self, refusals: u64, place: &str) -> Option<String> {
         let mut refused = self.0.log.refused.subscribe();
         let refused = async {
-            match refused.wait_for(|(count, _)| *count > refusals).await {
-                Ok(last) => format!("{place} {}", last.1),
-                Err(_) => std::future::pending().await,
+            let last = refused
+                .wait_for(|(count, _)| *count > refusals)
+                .await
+                .ok()
+                .map(|last| last.1.clone());
+            match last {
+                Some(last) => format!("{place} {last}"),
+                None => std::future::pending().await,
             }
         };
         let broken = async {

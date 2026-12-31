@@ -27,6 +27,7 @@ use rever_ui::{
     Palette, Panel, Panels, PanelsChanged, Side, WorkbenchState, empty_state, icon_button,
     panel_head, picker, status_bar, text_button, title_bar, workbench,
 };
+use tokio::sync::{mpsc, oneshot};
 
 use super::clipboard::{Claim, copy as copy_text};
 use super::column_order::ColumnOrder;
@@ -786,7 +787,7 @@ impl Shell {
                 }
 
                 let answer = tokio::select! {
-                    answer = answered => answer.ok().flatten(),
+                    answer = answered => answer.unwrap_or(None),
                     () = question.withdrawn() => None,
                 };
                 question.answer(answer);
@@ -1465,8 +1466,9 @@ impl Shell {
                 name: file_title(&path).to_string(),
                 kind: ConnectionKind::Local,
                 target: Target::Sqlite(path),
+                ssh: None,
             };
-            this.save_connection(connection, None, Access::Write, window, cx);
+            this.save_connection(connection, None, None, Access::Write, window, cx);
         });
     }
 

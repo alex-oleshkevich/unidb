@@ -41,7 +41,7 @@ impl Tunneled {
     ) -> Result<
         (
             UnixStream,
-            impl TlsConnect<UnixStream, Stream: Send> + use<>,
+            impl TlsConnect<UnixStream, Stream: Send, Future: Send> + use<>,
         ),
         DbError,
     > {

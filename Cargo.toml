@@ -18,7 +18,7 @@ keyring = "4.2.0"
 keyring-core = "1.1.1"
 lsp-types = "0.97.0"
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
-nix = { version = "0.31.4", default-features = false, features = ["socket"] }
+nix = { version = "0.31.4", default-features = false, features = ["net", "socket"] }
 nucleo-matcher = "0.3.1"
 percent-encoding = "2.3.2"
 quick-xml = "0.41.0"
