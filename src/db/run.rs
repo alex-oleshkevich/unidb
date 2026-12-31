@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
-use super::{DbError, MAX_MESSAGE_CHARS, MAX_VALUE_BYTES};
+use super::{DbError, Leaving, MAX_MESSAGE_CHARS, MAX_VALUE_BYTES, raised};
 
 pub(super) const HOLD: Duration = Duration::from_secs(30);
 const BATCH_ROWS: usize = 200;
@@ -234,11 +234,12 @@ impl Run {
 }
 
 pub(super) struct Sink {
+    pub cancel_sent: watch::Sender<bool>,
+    pub leaving: Leaving,
     cell_bytes: usize,
     long: LongValues,
     events: mpsc::Sender<Event>,
     more: mpsc::Receiver<()>,
-    cancelled: watch::Receiver<bool>,
     limit: usize,
     hold: Duration,
     sent: usize,
@@ -253,6 +254,7 @@ pub(super) fn channel(
     hold: Duration,
     cell_bytes: usize,
     long: LongValues,
+    leaving: Leaving,
 ) -> (Run, Sink, watch::Receiver<bool>) {
     // One row of whole long values can be a batch of many megabytes
     let batches = if cell_bytes > BATCH_BYTES {
@@ -272,10 +274,11 @@ pub(super) fn channel(
     };
     let sink = Sink {
         cell_bytes,
+        cancel_sent: watch::Sender::new(false),
+        leaving,
         long,
         events,
         more: wait_more,
-        cancelled: cancelled.clone(),
         limit: limit.max(1),
         hold,
         sent: 0,
@@ -298,6 +301,16 @@ impl Sink {
         self.stopped
     }
 
+    // Cancelled, and nobody is left to read the rest
+    pub fn is_left(&self) -> bool {
+        *self.cancel_sent.borrow() && self.leaving.is_set()
+    }
+
+    // A statement that was not sent yet must not start any more
+    pub fn is_unwanted(&self) -> bool {
+        *self.cancel_sent.borrow() || self.leaving.is_set()
+    }
+
     // How many bytes of a value to keep
     pub fn cap(&mut self, len: usize) -> usize {
         let whole = len.min(MAX_VALUE_BYTES);
@@ -314,6 +327,7 @@ impl Sink {
 
     // False once no more rows are wanted
     pub async fn row(&mut self, row: Row) -> bool {
+        self.stopped |= self.is_left();
         if self.stopped {
             return false;
         }
@@ -325,8 +339,9 @@ impl Sink {
             self.send(Event::LimitReached).await;
 
             let wanted = tokio::select! {
-                more = self.more.recv() => more.is_some(),
-                _ = self.cancelled.wait_for(|cancelled| *cancelled) => false,
+                Some(()) = self.more.recv() => true,
+                // Not before the cancel is sent: a write would go on to its end and commit
+                _ = raised(&self.cancel_sent) => false,
                 _ = tokio::time::sleep(self.hold) => false,
             };
             if !wanted {
@@ -357,8 +372,17 @@ impl Sink {
     }
 
     pub async fn finish(mut self, end: End) {
+        let was_stopped = self.stopped;
         self.flush().await;
-        let _ = self.events.send(Event::Finished(end)).await;
+        if self.stopped && !was_stopped {
+            // The last rows found no reader, and an export must not take the result for whole
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = self.events.send(Event::Finished(end)) => {}
+            () = left(&self.leaving, &self.cancel_sent) => {}
+        }
     }
 
     async fn flush(&mut self) {
@@ -371,8 +395,20 @@ impl Sink {
     }
 
     async fn send(&mut self, event: Event) {
-        if self.events.send(event).await.is_err() {
+        let is_sent = tokio::select! {
+            biased;
+            sent = self.events.send(event) => sent.is_ok(),
+            () = left(&self.leaving, &self.cancel_sent) => false,
+        };
+        if !is_sent {
+            raised(&self.cancel_sent).await;
             self.stopped = true;
         }
     }
+}
+
+// Nobody reads the events any more, and a full channel would hold the statement up
+async fn left(leaving: &Leaving, cancel_sent: &watch::Sender<bool>) {
+    leaving.wait().await;
+    raised(cancel_sent).await;
 }

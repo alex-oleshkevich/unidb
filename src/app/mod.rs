@@ -27,15 +27,17 @@ mod window_controls;
 mod windows;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::input::ShowCompletions;
 use gpui_kit::{App, Global, KeyBinding, px, size};
 use rever_ui::Metrics;
 
-use crate::db::{Access, Password, Target, Tls};
-use crate::history::History;
+use crate::db::{Access, Password, QUIT_TIMEOUT, Target, Tls, shut_down};
+use crate::history::{self, History};
 use crate::local::{AlreadyOpen, Approval, Claim, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
 use crate::secrets::{Keyring, Login, SecretError, SystemKeyring};
@@ -308,6 +310,17 @@ pub fn run(opened: Opened) -> Result<()> {
                 None => windows::say_open(&opened.name, cx),
             }
         });
+
+    // GPUI waits only 200 ms for the last commands, and a busy disk takes longer
+    let quit_at = Instant::now();
+    let (written, wait_written) = mpsc::channel();
+    thread::spawn(move || {
+        history::finish();
+        let _ = written.send(());
+    });
+    shut_down(runtime);
+    let left = QUIT_TIMEOUT.saturating_sub(quit_at.elapsed());
+    let _ = wait_written.recv_timeout(left);
 
     Ok(())
 }
