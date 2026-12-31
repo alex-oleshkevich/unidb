@@ -3362,11 +3362,16 @@ fn a_file_on_a_server_opens_or_is_copied(cx: &mut TestAppContext) {
     opening.with(cx, |window, cx| window.click("copy-file", cx));
     cx.run_until_parked();
     cx.simulate_new_path_selection(|_| Some(to.clone()));
-    wait_until("no copy", || {
+    let started = Instant::now();
+    while connections().len() < 2 {
+        let check = opening.with(cx, |window, _| {
+            let check = window.try_find("check")?;
+            check.label().map(str::to_string)
+        });
+        assert!(started.elapsed() < PATIENCE, "no copy: {check:?}");
         cx.executor().advance_clock(Duration::from_secs(1));
-        cx.run_until_parked();
-        connections().len() == 2
-    });
+        thread::sleep(Duration::from_millis(20));
+    }
     let copy = &connections()[1];
     assert!(copy.name.ends_with(" copy"), "{}", copy.name);
     assert!(copy.ssh.is_none());
