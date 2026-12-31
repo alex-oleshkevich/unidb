@@ -63,7 +63,7 @@
 | Исправление под ошибкой: ближайшее имя таблицы, тот же SQL на соединении с правом записи; ничего не запускается само | 1A | | [error](mockups/index.html#error), [readonly](mockups/index.html#readonly) |
 | Результат текстом, сообщения сервера | 1A | DB, DG | [query](mockups/index.html#query) |
 | Палитра: команды, таблицы, запросы, история | 1A | | [palette](mockups/index.html#palette) |
-| Переход к таблице или запросу отдельно от команд | 1A | DG | [settings](mockups/index.html#settings) |
+| Переход к таблице или запросу отдельно от команд, запрос находится и по тексту | 1A | DG | [settings](mockups/index.html#settings) |
 | История | 1B | | [history](mockups/index.html#history) |
 | Форматирование, параметры запроса, сниппеты | 2 | DB | |
 | План запроса, с выполнением и без: дерево, граф, flame, текст; время, промах оценки, буферы, сравнение с прошлым | 2 | DB, DG | [plan](mockups/index.html#plan), [plangraph](mockups/index.html#plangraph), [planflame](mockups/index.html#planflame), [plantext](mockups/index.html#plantext) |
