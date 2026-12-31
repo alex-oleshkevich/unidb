@@ -76,7 +76,7 @@ impl Render for ThemedPrompt {
             )
             .child(
                 div()
-                    .text_size(px(14.))
+                    .text_base()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child(self.message.clone()),
             )

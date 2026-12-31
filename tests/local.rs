@@ -1,6 +1,8 @@
+use std::fs;
 use std::path::PathBuf;
 
 use unidb::db::{Access, CertFile, ClientCert, Server, Target, Tls};
+use unidb::layout::{Layout, SavedQuery, SavedTab};
 use unidb::local::{AlreadyOpen, Approval, Claim, Local, State};
 use unidb::project::{Connection, ConnectionKind};
 
@@ -124,6 +126,39 @@ fn names_new_projects_apart() {
 
     assert!(first.ends_with("untitled"));
     assert!(second.ends_with("untitled 2"));
+}
+
+// Starting empty does not leave one more folder behind every time.
+// GIVEN an untitled project that was opened and left as it was
+// WHEN the program starts empty again
+// THEN it is the same project
+// AND it is another one while a window has the first, and once the first has a file, a text in its
+// scratchpad or a tab
+#[test]
+fn starts_empty_in_an_unused_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Local::at(dir.path());
+    let start = || local.opened(&local.empty_project().unwrap().canonicalize().unwrap());
+    let first = start().unwrap();
+    assert_eq!(start().unwrap(), first);
+
+    let scratchpad = local.scratchpad(&first.project_id);
+    let claim = Claim::new(&scratchpad).unwrap();
+    let second = start().unwrap();
+    assert_ne!(second, first);
+    drop(claim);
+
+    let layout = Layout {
+        tabs: vec![SavedTab::Query(SavedQuery::default())],
+        ..Layout::default()
+    };
+    local.layout(&first.project_id).write(1, &layout).unwrap();
+    fs::write(local.scratchpad(&second.project_id), "select 1").unwrap();
+    let third = start().unwrap();
+    assert!(third != first && third != second);
+
+    fs::write(third.root.join("unidb.toml"), "").unwrap();
+    assert!(![first, second, third].contains(&start().unwrap()));
 }
 
 // Two windows never write one scratchpad.

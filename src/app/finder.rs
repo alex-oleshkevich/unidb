@@ -18,7 +18,7 @@ use gpui_kit::{
 use rever_ui::{Palette, key_text, palette, palette_layer};
 
 use super::OpenScratchpad;
-use super::controls::small;
+use super::controls::{SMALL_TEXT, small};
 use super::history_panel::one_line;
 use super::tree::production_dot;
 use crate::completion::{fuzzy, matched};
@@ -295,7 +295,7 @@ fn found_row(
         .w_full()
         .min_w_0()
         .gap(px(8.))
-        .text_size(px(14.))
+        .text_base()
         .child(
             Icon::new(found.icon)
                 .size(px(14.))
@@ -328,7 +328,7 @@ fn found_row(
                 .flex_none()
                 .max_w(relative(0.6))
                 .truncate()
-                .text_size(px(12.))
+                .text_size(SMALL_TEXT)
                 .text_color(palette.faint)
                 .child(detail),
         )

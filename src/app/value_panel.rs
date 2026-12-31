@@ -22,14 +22,16 @@ use rever_ui::{Palette, icon_button};
 use super::ToggleValue;
 use super::clipboard::copy as copy_text;
 use super::controls::{normal, segments};
-use super::grid::{Grid, is_whole, short, shown};
+use super::grid::{Grid, is_whole, short};
 use super::result::grouped;
 use super::shell::Shell;
 use super::tab::OpenTab;
 use crate::catalog::Catalog;
 use crate::db::Cell;
 use crate::export::{Format, Options};
-use crate::value::{HEX_ROW_BYTES, Related, Relations, folded, hex_row, pretty_json, unfolded};
+use crate::settings::{Setting, Settings};
+use crate::text::CellStyle;
+use crate::value::{HEX_ROW_BYTES, Related, Relations, folded, hex_row, pretty, unfolded};
 
 // The arrow keys pass over many cells, and only the one they stop at is worth a query
 const SETTLE: Duration = Duration::from_millis(120);
@@ -80,6 +82,9 @@ pub struct ValuePanel {
     view: View,
     content: Content,
     is_raw: bool,
+    // What the settings say; the button changes the one above
+    opens_raw: bool,
+    style: CellStyle,
     error: Option<SharedString>,
     relations: Relations,
     editor: Option<Entity<EditorState>>,
@@ -93,7 +98,27 @@ pub struct ValuePanel {
 }
 
 impl ValuePanel {
-    pub fn new(shell: &Entity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        shell: &Entity<Shell>,
+        settings: &Entity<Settings>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe_in(settings, window, |this, settings, window, cx| {
+            let settings = settings.read(cx);
+            let style = CellStyle::of(settings);
+            let is_raw = !settings.is_on(Setting::FormatDocuments);
+            if this.opens_raw != is_raw {
+                this.opens_raw = is_raw;
+                this.is_raw = is_raw;
+                this.fill_editor(window, cx);
+            }
+            this.style = style;
+            cx.notify();
+        })
+        .detach();
+        let opens_raw = !settings.read(cx).is_on(Setting::FormatDocuments);
+        let style = CellStyle::of(settings.read(cx));
         cx.observe_in(shell, window, |this, shell, window, cx| {
             this.follow(shell.read(cx).inspected_tab(cx), window, cx);
         })
@@ -106,7 +131,9 @@ impl ValuePanel {
             catalog: None,
             view: View::Value,
             content: Content::Nothing,
-            is_raw: false,
+            is_raw: opens_raw,
+            opens_raw,
+            style,
             error: None,
             relations: Relations::default(),
             editor: None,
@@ -235,7 +262,7 @@ impl ValuePanel {
                 return;
             }
             Cell::Text(text) if text.len() <= WRAPPED_BYTES => {
-                let pretty = pretty_json(text);
+                let pretty = pretty(text);
                 let len = text.len();
                 self.show(cell, pretty, len, window, cx);
                 return;
@@ -268,7 +295,7 @@ impl ValuePanel {
             let (cell, pretty) = cx
                 .background_spawn(async move {
                     let pretty = match &cell {
-                        Cell::Text(text) => pretty_json(text),
+                        Cell::Text(text) => pretty(text),
                         _ => None,
                     };
                     (cell, pretty)
@@ -318,7 +345,9 @@ impl ValuePanel {
         };
         let text = pretty.as_ref().filter(|_| !self.is_raw).unwrap_or(raw);
         let text = text.clone();
-        let is_json = pretty.is_some();
+        let is_json = pretty
+            .as_ref()
+            .is_some_and(|pretty| !pretty.starts_with('<'));
         if text.len() <= WRAPPED_BYTES {
             self.breaks.clear();
             self.columns = None;
@@ -549,7 +578,7 @@ impl ValuePanel {
                     .p(px(10.))
                     .italic()
                     .text_color(palette.faint)
-                    .child("NULL"),
+                    .child(self.style.shown(&Cell::Null, "")),
             ),
             Content::Text { .. } => body
                 .on_prepaint({
@@ -570,11 +599,12 @@ impl ValuePanel {
             Content::Bytes { bytes, .. } => {
                 let bytes = bytes.clone();
                 let rows = bytes.len().div_ceil(HEX_ROW_BYTES);
+                let row_height = size * 1.55;
                 let list = uniform_list("hex", rows, move |range, _, _| {
                     range
                         .map(|row| {
                             div()
-                                .h(px(20.))
+                                .h(row_height)
                                 .px(px(10.))
                                 .whitespace_nowrap()
                                 .child(hex_row(&bytes, row))
@@ -601,11 +631,13 @@ impl ValuePanel {
         let count = grid.read(cx).delegate().columns().len();
         let this = cx.weak_entity();
 
+        let style = self.style.clone();
         uniform_list("row-values", count, move |range, _, cx| {
             let rows = grid.read(cx).delegate();
             range
                 .filter_map(|column| {
                     let name = short(&rows.columns()[column].name);
+                    let type_name = &rows.columns()[column].type_name;
                     let cell = rows.row(place.row)?.get(column)?;
                     let is_faint = matches!(cell, Cell::Null | Cell::Bytes { .. });
                     let this = this.clone();
@@ -644,7 +676,7 @@ impl ValuePanel {
                                             palette.text
                                         })
                                         .when(matches!(cell, Cell::Null), |text| text.italic())
-                                        .child(shown(cell)),
+                                        .child(style.shown(cell, type_name)),
                                 ),
                         )
                         .on_click(move |_, window, cx| {

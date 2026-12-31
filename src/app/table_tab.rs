@@ -35,14 +35,18 @@ use super::result::{duration, grouped};
 use super::shell::{Entry, Shell};
 use super::suggest::{FieldCompletion, SharedCatalog, accept};
 use super::{CopyCell, NextPage, PreviousPage, ReloadRows, Runtime};
-use crate::browse::{Field, PAGE_ROWS, Page, PageSql, identity, next_order, sorted};
+use crate::browse::{Field, Page, PageSql, identity, next_order, sorted};
 use crate::catalog::{Catalog, ObjectKind, Table};
 use crate::completion::matched;
-use crate::db::{Access, Cell as Value, Column, DbError, End, Engine, Event, Row, Run, Session};
+use crate::db::{
+    Access, Cell as Value, Column, DbError, End, Engine, Event, Limits, Row, Run, Session,
+};
 use crate::filter::{Mistake, misread_name, mistake, pasted};
 use crate::layout::SavedTable;
 use crate::project::Connection;
 use crate::secrets::Login;
+use crate::settings::{Setting, Settings};
+use crate::text::CellStyle;
 use crate::value::{Link, Relations, links, relations, value_sql};
 
 const MESSAGE_CHARS: usize = 2_000;
@@ -89,6 +93,7 @@ pub struct TableTab {
     needs_approval: bool,
     catalog: SharedCatalog,
     reader: SharedReader,
+    settings: Entity<Settings>,
     shell: WeakEntity<Shell>,
     pub grid: Entity<TableState<Grid>>,
     pub exporter: Entity<Exporter>,
@@ -145,6 +150,18 @@ impl TableTab {
             field
         });
         let [filter, order] = fields;
+        let settings = entry.settings.clone();
+        let style = CellStyle::of(settings.read(cx));
+        grid.update(cx, |grid, _| grid.delegate_mut().set_style(style));
+        cx.observe(&settings, |this, settings, cx| {
+            let style = CellStyle::of(settings.read(cx));
+            this.grid.update(cx, |grid, cx| {
+                if grid.delegate_mut().set_style(style) {
+                    grid.refresh(cx);
+                }
+            });
+        })
+        .detach();
         let exporter = cx.new(|cx| {
             let engine = entry.connection.target.engine();
             let scopes = &[Scope::Filtered, Scope::Loaded, Scope::Marked];
@@ -161,6 +178,7 @@ impl TableTab {
             needs_approval: entry.is_changed(),
             catalog: entry.shared.clone(),
             reader: entry.reader.clone(),
+            settings,
             shell,
             grid,
             exporter,
@@ -225,7 +243,7 @@ impl TableTab {
         let first = Page {
             filter: saved.filter,
             order: saved.order,
-            number: 0,
+            ..Page::default()
         };
         let mut this = Self::new(table, first, entry, shell, window, cx);
         this.load = Load::Restored { is_asked: false };
@@ -340,7 +358,7 @@ impl TableTab {
         let Some(shown) = &self.shown else {
             return Vec::new();
         };
-        let first = shown.page.number * PAGE_ROWS;
+        let first = shown.page.first_row();
         let range = if shown.rows == 0 {
             "0 rows".to_string()
         } else {
@@ -474,6 +492,7 @@ impl TableTab {
                 table: table.clone(),
                 catalog: catalog.clone(),
                 was_deleted: Cell::new(false),
+                settings: self.settings.clone(),
             };
             self.field(field).update(cx, |field, _| {
                 field.lsp_mut().completion_provider = Some(Rc::new(provider));
@@ -523,6 +542,7 @@ impl TableTab {
             filter: self.filter.read(cx).value().to_string(),
             order: self.order.read(cx).value().to_string(),
             number,
+            rows: self.sent_page().rows,
         }
     }
 
@@ -613,12 +633,12 @@ impl TableTab {
         let page = Page {
             filter: self.sent_page().filter.clone(),
             order,
-            number: 0,
+            ..Page::default()
         };
         self.load(page, window, cx);
     }
 
-    fn load(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    fn load(&mut self, mut page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.exporter.update(cx, Exporter::close);
         if self.needs_approval {
             self.first = page;
@@ -635,6 +655,16 @@ impl TableTab {
             });
             return;
         }
+
+        // The same rows stay on the screen when the size of a page has changed
+        let settings = self.settings.read(cx);
+        let rows = settings.number(Setting::PageRows) as usize;
+        page.number = page.first_row() / rows;
+        page.rows = rows;
+        let limits = Limits {
+            timeout: settings.seconds(Setting::StatementTimeout),
+            ..Limits::of(page.rows + 1).closed()
+        };
 
         // Its rows must not replace what this request shows, not even an error
         self._load = None;
@@ -716,7 +746,7 @@ impl TableTab {
         let catalog = Arc::downgrade(&catalog);
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
             let text = sql.text.clone();
-            let run = |session: &Session| session.run_page(text, PAGE_ROWS + 1);
+            let run = |session: &Session| session.run_page(text, limits);
             let result = read(reader, runtime, connection, login, run).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(read) => {
@@ -749,8 +779,8 @@ impl TableTab {
     ) {
         // The menu and the export form are about the rows that go away
         self.close_menu(window, cx);
-        let has_next = rows.len() > PAGE_ROWS;
-        rows.truncate(PAGE_ROWS);
+        let has_next = rows.len() > page.rows;
+        rows.truncate(page.rows);
         let hidden = identity(&self.table, self.connection.target.engine()).len();
         let own = columns.len().saturating_sub(hidden);
         columns.truncate(own);
@@ -775,7 +805,7 @@ impl TableTab {
             let delegate = grid.delegate_mut();
             delegate.headers = headers;
             delegate.sorted = sorted;
-            delegate.first_row = page.number * PAGE_ROWS;
+            delegate.first_row = page.first_row();
             delegate.set_columns(columns);
             delegate.push(rows);
             delegate.is_done = true;

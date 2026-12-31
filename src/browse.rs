@@ -5,17 +5,33 @@ use crate::completion::quoted;
 use crate::db::Engine;
 use crate::split::{Scan, Token};
 
-pub const PAGE_ROWS: usize = 500;
+const PAGE_ROWS: usize = 500;
 const SORTED_CHARS: usize = 1_000;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
     pub filter: String,
     pub order: String,
     pub number: usize,
+    pub rows: usize,
+}
+
+impl Default for Page {
+    fn default() -> Self {
+        Self {
+            filter: String::new(),
+            order: String::new(),
+            number: 0,
+            rows: PAGE_ROWS,
+        }
+    }
 }
 
 impl Page {
+    pub fn first_row(&self) -> usize {
+        self.number * self.rows
+    }
+
     pub fn text(&self, field: Field) -> &str {
         match field {
             Field::Filter => &self.filter,
@@ -49,11 +65,7 @@ impl PageSql {
         columns.extend(identity(table, engine));
         let ties = ties(table, engine, &page.order);
         // One row more tells whether there is a next page
-        let limit = format!(
-            "\nlimit {} offset {}",
-            PAGE_ROWS + 1,
-            page.number * PAGE_ROWS
-        );
+        let limit = format!("\nlimit {} offset {}", page.rows + 1, page.first_row());
 
         Self::build(table, engine, page, &columns, &ties, &limit)
     }

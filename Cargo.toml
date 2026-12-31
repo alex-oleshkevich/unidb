@@ -14,10 +14,12 @@ gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pr
 hex = "0.4.3"
 jiff = "1.1.1"
 keyring = "4.2.0"
+keyring-core = "1.1.1"
 lsp-types = "0.97.0"
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
 nucleo-matcher = "0.3.1"
 percent-encoding = "2.3.2"
+quick-xml = "0.41.0"
 rever-ui = { git = "https://github.com/alex-oleshkevich/rever", rev = "8e397c9b1597ec37d1ab5a24e4a4c6cfe63a018d" }
 rusqlite = { version = "0.44.0", features = ["bundled", "hooks", "column_decltype"] }
 rust_xlsxwriter = { version = "0.107.0", features = ["constant_memory"] }

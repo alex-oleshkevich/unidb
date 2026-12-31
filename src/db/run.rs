@@ -6,12 +6,52 @@ use tokio::sync::{mpsc, watch};
 
 use super::{DbError, Leaving, MAX_MESSAGE_CHARS, MAX_VALUE_BYTES, raised};
 
-pub(super) const HOLD: Duration = Duration::from_secs(30);
+const HOLD: Duration = Duration::from_secs(30);
 const BATCH_ROWS: usize = 200;
 const BATCH_AGE: Duration = Duration::from_millis(50);
 const BATCH_BYTES: usize = 1024 * 1024;
 const BATCHES_IN_FLIGHT: usize = 8;
 pub(super) const MAX_MESSAGES: usize = 200;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub rows: usize,
+    // How long a result waits at the row limit; zero closes it there
+    pub hold: Duration,
+    pub timeout: Option<Duration>,
+}
+
+impl Limits {
+    pub fn of(rows: usize) -> Self {
+        Self {
+            rows,
+            hold: HOLD,
+            timeout: None,
+        }
+    }
+
+    pub fn closed(self) -> Self {
+        Self {
+            hold: Duration::ZERO,
+            ..self
+        }
+    }
+}
+
+// Ends when the statement has used up its time; the time it waits for the user does not count
+pub(super) async fn passed(mut deadline: watch::Receiver<Option<tokio::time::Instant>>) {
+    loop {
+        let ends = *deadline.borrow_and_update();
+        let changed = tokio::select! {
+            changed = deadline.changed() => changed,
+            () = tokio::time::sleep_until(ends.unwrap_or_else(tokio::time::Instant::now)),
+                if ends.is_some() => return,
+        };
+        if changed.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Column {
@@ -177,7 +217,7 @@ impl Drop for Share {
 
 pub struct Run {
     events: mpsc::Receiver<Event>,
-    more: mpsc::Sender<()>,
+    more: mpsc::Sender<usize>,
     cancel: Arc<watch::Sender<bool>>,
     finished: bool,
 }
@@ -185,14 +225,14 @@ pub struct Run {
 // Weak, so that dropping the run still stops the query
 #[derive(Clone)]
 pub struct Control {
-    more: mpsc::WeakSender<()>,
+    more: mpsc::WeakSender<usize>,
     cancel: Weak<watch::Sender<bool>>,
 }
 
 impl Control {
-    pub fn more(&self) {
+    pub fn more(&self, rows: usize) {
         if let Some(more) = self.more.upgrade() {
-            let _ = more.try_send(());
+            let _ = more.try_send(rows);
         }
     }
 
@@ -224,8 +264,8 @@ impl Run {
         }
     }
 
-    pub fn more(&self) {
-        self.control().more();
+    pub fn more(&self, rows: usize) {
+        self.control().more(rows);
     }
 
     pub fn cancel(&self) {
@@ -239,9 +279,9 @@ pub(super) struct Sink {
     cell_bytes: usize,
     long: LongValues,
     events: mpsc::Sender<Event>,
-    more: mpsc::Receiver<()>,
-    limit: usize,
-    hold: Duration,
+    more: mpsc::Receiver<usize>,
+    limits: Limits,
+    deadline: watch::Sender<Option<tokio::time::Instant>>,
     sent: usize,
     batch: Vec<Row>,
     batch_bytes: usize,
@@ -250,8 +290,7 @@ pub(super) struct Sink {
 }
 
 pub(super) fn channel(
-    limit: usize,
-    hold: Duration,
+    limits: Limits,
     cell_bytes: usize,
     long: LongValues,
     leaving: Leaving,
@@ -279,8 +318,8 @@ pub(super) fn channel(
         long,
         events,
         more: wait_more,
-        limit: limit.max(1),
-        hold,
+        limits,
+        deadline: watch::channel(None).0,
         sent: 0,
         batch: Vec::new(),
         batch_bytes: 0,
@@ -294,7 +333,24 @@ pub(super) fn channel(
 impl Sink {
     // A closed run is one that another statement of the same session follows
     pub fn is_closed(&self) -> bool {
-        self.hold.is_zero()
+        self.limits.hold.is_zero()
+    }
+
+    pub fn timeout(&self) -> Option<Duration> {
+        self.limits.timeout
+    }
+
+    pub fn start(&self) -> watch::Receiver<Option<tokio::time::Instant>> {
+        self.set_deadline();
+        self.deadline.subscribe()
+    }
+
+    fn set_deadline(&self) {
+        let ends = self
+            .limits
+            .timeout
+            .map(|it| tokio::time::Instant::now() + it);
+        self.deadline.send_replace(ends);
     }
 
     pub fn stopped(&self) -> bool {
@@ -332,22 +388,25 @@ impl Sink {
             return false;
         }
 
-        if self.sent == self.limit {
+        if self.sent == self.limits.rows.max(1) {
             // A request left over from an earlier page must not open this one
             while self.more.try_recv().is_ok() {}
             self.flush().await;
             self.send(Event::LimitReached).await;
+            self.deadline.send_replace(None);
 
             let wanted = tokio::select! {
-                Some(()) = self.more.recv() => true,
+                Some(rows) = self.more.recv() => Some(rows),
                 // Not before the cancel is sent: a write would go on to its end and commit
-                _ = raised(&self.cancel_sent) => false,
-                _ = tokio::time::sleep(self.hold) => false,
+                _ = raised(&self.cancel_sent) => None,
+                _ = tokio::time::sleep(self.limits.hold) => None,
             };
-            if !wanted {
+            let Some(rows) = wanted else {
                 self.stopped = true;
                 return false;
-            }
+            };
+            self.limits.rows = rows;
+            self.set_deadline();
             self.sent = 0;
         }
 

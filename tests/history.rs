@@ -6,6 +6,7 @@ use std::thread;
 use tempfile::TempDir;
 use unidb::history::{Command, History, Outcome, now};
 use unidb::local::Local;
+use unidb::settings::{Setting, Value};
 
 const DAY: i64 = 24 * 60 * 60 * 1_000;
 
@@ -83,7 +84,11 @@ fn production_keeps_no_text() {
 
     let keep = |keeps| {
         local
-            .update(|state| state.history.keeps_production_sql = keeps)
+            .update(|state| {
+                state
+                    .settings
+                    .set(Setting::ProductionSql, Some(Value::Switch(keeps)))
+            })
             .unwrap();
     };
     keep(true);
@@ -116,7 +121,13 @@ fn old_commands_disappear() {
 
     assert_eq!(heads(&history), [Some("select 29".to_string())]);
 
-    local.update(|state| state.history.keep_days = 7).unwrap();
+    local
+        .update(|state| {
+            state
+                .settings
+                .set(Setting::KeepHistory, Some(Value::Number(7)))
+        })
+        .unwrap();
     assert!(heads(&history).is_empty());
 }
 

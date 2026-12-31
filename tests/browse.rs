@@ -39,7 +39,7 @@ fn page(filter: &str, order: &str) -> Page {
     Page {
         filter: filter.into(),
         order: order.into(),
-        number: 0,
+        ..Page::default()
     }
 }
 
@@ -203,6 +203,7 @@ async fn pages_hold_every_row_once(target: Target, password: Option<Password>) {
                 filter: format!("{id} >= 0 -- all"),
                 order: order.into(),
                 number,
+                ..Page::default()
             };
             let sql = sql(table, engine, &page);
             assert!(sql.contains("order by"), "{sql}");

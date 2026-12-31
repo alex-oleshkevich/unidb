@@ -17,21 +17,21 @@ use gpui_kit::{
 };
 use rever_ui::Palette;
 
-use super::theme::Colors;
+use super::theme::{Colors, RowHeight};
 use super::{MarkAll, MarkDown, MarkLeft, MarkRight, MarkUp};
 
 use crate::db::{self, Cell, Row};
 pub use crate::export::is_whole;
-pub use crate::text::shown;
+use crate::text::CellStyle;
 use crate::value::is_number;
 
-const CHAR_WIDTH: f32 = 8.;
+// A character of the code font, in parts of its size
+const CHAR_WIDTH: f32 = 8. / 13.;
 const CELL_PADDING: f32 = 18.;
 const MIN_WIDTH: f32 = 72.;
 const MAX_WIDTH: f32 = 320.;
 const ICON_WIDTH: f32 = 17.;
 const ARROW_WIDTH: f32 = 14.;
-const ROW_HEIGHT: f32 = 24.;
 const HEADER_HEIGHT: f32 = 28.;
 const MEASURED_ROWS: usize = 100;
 const TYPE_CHARS: usize = 200;
@@ -97,7 +97,7 @@ impl RenderOnce for GridView {
                     .bordered(false)
                     .fixed_cols_border(false)
                     .header_row_height(px(HEADER_HEIGHT))
-                    .with_size(px(ROW_HEIGHT))
+                    .with_size(px(cx.global::<RowHeight>().0))
                     // The kit's ring lies outside the table, where the pane cuts it off
                     .focus_ring(false),
             )
@@ -191,6 +191,7 @@ pub struct Grid {
     // Only a table sorts by a click on a header
     is_table: bool,
     pub hides_types: bool,
+    style: CellStyle,
     pub sorted: Vec<(String, bool)>,
     pub headers: HashMap<String, Header>,
     columns: Vec<db::Column>,
@@ -243,7 +244,7 @@ impl Grid {
         let icon = if has_icon { ICON_WIDTH } else { 0. };
         let arrow = if self.is_table { ARROW_WIDTH } else { 0. };
 
-        (width(column.name.chars().count()) + icon + arrow).min(MAX_WIDTH)
+        (width(column.name.chars().count(), self.style.code_size) + icon + arrow).min(MAX_WIDTH)
     }
 
     // Every column with its name and whether it is shown
@@ -377,6 +378,23 @@ impl Grid {
         }
     }
 
+    // Whether the columns have to be laid out again
+    pub fn set_style(&mut self, style: CellStyle) -> bool {
+        if self.style == style {
+            return false;
+        }
+
+        self.style = style;
+        for row in self.rows.iter().take(MEASURED_ROWS) {
+            for ((cell, column), current) in row.iter().zip(&self.columns).zip(&mut self.widths) {
+                let text = self.style.shown(cell, &column.type_name);
+                *current = current.max(width(text.chars().count(), self.style.code_size));
+            }
+        }
+
+        true
+    }
+
     // True when a column became wider
     pub fn push(&mut self, rows: Vec<Row>) -> bool {
         let measured = if self.is_measured {
@@ -386,8 +404,9 @@ impl Grid {
         };
         let widths = self.widths.clone();
         for row in rows.iter().take(measured) {
-            for (cell, current) in row.iter().zip(&mut self.widths) {
-                *current = current.max(width(shown(cell).chars().count()));
+            for ((cell, column), current) in row.iter().zip(&self.columns).zip(&mut self.widths) {
+                let text = self.style.shown(cell, &column.type_name);
+                *current = current.max(width(text.chars().count(), self.style.code_size));
             }
         }
         self.rows.extend(rows.into_iter().map(Arc::new));
@@ -559,6 +578,14 @@ impl Grid {
         )
     }
 
+    fn written(&self, shown_column: usize, cell: &Cell) -> String {
+        let type_name = self
+            .data_column(shown_column)
+            .map_or("", |index| self.columns[index].type_name.as_str());
+
+        self.style.shown(cell, type_name)
+    }
+
     fn is_number(&self, index: usize) -> bool {
         is_number(&self.columns[index].type_name)
     }
@@ -682,6 +709,7 @@ impl TableDelegate for Grid {
     ) -> impl IntoElement {
         let palette = *cx.global::<Palette>();
         let line = palette.line.alpha(0.55);
+        let row_height = cx.global::<RowHeight>().0;
         // One cell lights up its row, several only themselves
         let is_selected = if self.has_range() {
             self.marked().is_some_and(|(rows, columns)| {
@@ -693,7 +721,7 @@ impl TableDelegate for Grid {
         let text = div()
             .size_full()
             .px(px(8.))
-            .line_height(px(ROW_HEIGHT - 1.))
+            .line_height(px(row_height - 1.))
             .truncate()
             .border_r_1()
             .border_b_1()
@@ -740,7 +768,7 @@ impl TableDelegate for Grid {
                 .child(place.absolute().inset_0())
                 .border_2()
                 .px(px(6.))
-                .line_height(px(ROW_HEIGHT - 4.))
+                .line_height(px(row_height - 4.))
                 .border_color(palette.accent)
         });
 
@@ -753,7 +781,7 @@ impl TableDelegate for Grid {
         };
         text.text_color(color)
             .when(matches!(cell, Cell::Null), |text| text.italic())
-            .child(shown(cell))
+            .child(self.written(column, cell))
     }
 
     fn render_empty(
@@ -768,7 +796,8 @@ impl TableDelegate for Grid {
     }
 
     fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {
-        self.cell(row, column).map(|cell| shown(cell).into())
+        self.cell(row, column)
+            .map(|cell| self.written(column, cell).into())
     }
 
     fn cell_text(&self, row: usize, column: usize, _: &App) -> String {
@@ -790,6 +819,8 @@ pub fn short(name: &str) -> String {
     name.chars().take(TYPE_CHARS).collect()
 }
 
-fn width(chars: usize) -> f32 {
-    (chars as f32 * CHAR_WIDTH + CELL_PADDING).clamp(MIN_WIDTH, MAX_WIDTH)
+fn width(chars: usize, code_size: u32) -> f32 {
+    let text = chars as f32 * CHAR_WIDTH * code_size as f32;
+
+    (text + CELL_PADDING).clamp(MIN_WIDTH, MAX_WIDTH)
 }

@@ -5,6 +5,9 @@ use gpui_kit::component::{Theme, ThemeMode, oklch};
 use gpui_kit::{App, Global, Hsla, SharedString, Window, WindowAppearance, px, transparent_black};
 use rever_ui::{Palette, apply_theme};
 
+use super::preferences::{self, Preferences};
+use crate::settings::{Setting, Value};
+
 const UI_FONTS: [&str; 5] = [
     "Inter",
     "Adwaita Sans",
@@ -33,6 +36,10 @@ pub struct Colors {
 }
 
 impl Global for Colors {}
+
+pub struct RowHeight(pub f32);
+
+impl Global for RowHeight {}
 
 impl Colors {
     fn of(mode: ThemeMode) -> Self {
@@ -63,22 +70,38 @@ impl Colors {
 }
 
 pub fn follow(window: &mut Window, cx: &mut App) {
-    apply(mode_of(window.appearance()), cx);
+    apply(mode_of(window.appearance(), cx), cx);
     window
-        .observe_window_appearance(|window, cx| apply(mode_of(window.appearance()), cx))
+        .observe_window_appearance(|window, cx| apply(mode_of(window.appearance(), cx), cx))
         .detach();
 }
 
 pub fn toggle(cx: &mut App) {
     let next = if Theme::global(cx).mode.is_dark() {
-        ThemeMode::Light
+        "light"
     } else {
-        ThemeMode::Dark
+        "dark"
     };
-    apply(next, cx);
+    preferences::set(Setting::Theme, Some(Value::Text(next.to_string())), cx);
 }
 
-fn mode_of(appearance: WindowAppearance) -> ThemeMode {
+pub fn apply_chosen(cx: &mut App) {
+    apply(mode_of(cx.window_appearance(), cx), cx);
+    cx.refresh_windows();
+}
+
+fn mode_of(appearance: WindowAppearance, cx: &App) -> ThemeMode {
+    match cx
+        .global::<Preferences>()
+        .settings()
+        .text(Setting::Theme)
+        .as_str()
+    {
+        "light" => return ThemeMode::Light,
+        "dark" => return ThemeMode::Dark,
+        _ => {}
+    }
+
     match appearance {
         WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
         WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
@@ -99,10 +122,19 @@ fn apply(mode: ThemeMode, cx: &mut App) {
             .find(|name| installed.iter().any(|font| font == *name))
             .map(|name| SharedString::from(name.to_string()))
     };
-    let ui_font = first(&UI_FONTS);
-    let code_font = first(&CODE_FONTS);
+    let settings = cx.global::<Preferences>().settings();
+    let chosen = |setting| first(&[settings.text(setting).as_str()]);
+    let ui_font = chosen(Setting::UiFont).or_else(|| first(&UI_FONTS));
+    let code_font = chosen(Setting::CodeFont).or_else(|| first(&CODE_FONTS));
+    let size = |setting| px(settings.number(setting) as f32);
 
-    apply_theme(mode, palette, px(14.), px(13.), cx);
+    apply_theme(
+        mode,
+        palette,
+        size(Setting::UiSize),
+        size(Setting::CodeSize),
+        cx,
+    );
 
     // Theme::change inside apply_theme reloads every colour, so these go in a second update
     Theme::update(cx, |theme| {
@@ -149,6 +181,13 @@ fn apply(mode: ThemeMode, cx: &mut App) {
         }
     });
     cx.set_global(colors);
+    // 24 and 30 at the usual size of the code
+    let around_text = match settings.text(Setting::TableRows).as_str() {
+        "normal" => 17.,
+        _ => 11.,
+    };
+    let code_size = settings.number(Setting::CodeSize) as f32;
+    cx.set_global(RowHeight(code_size + around_text));
 }
 
 fn syntax_style(color: Hsla, italic: bool) -> Option<ThemeStyle> {

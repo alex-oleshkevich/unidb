@@ -117,6 +117,18 @@ impl SavedTab {
             Self::Table(table) => &table.connection_id,
         }
     }
+
+    // Text that is in no other file
+    pub fn has_unsaved(&self) -> bool {
+        matches!(
+            self,
+            Self::Query(SavedQuery {
+                saved: Some(_),
+                place: Place::Untitled(_) | Place::File(_),
+                ..
+            })
+        )
+    }
 }
 
 impl SavedQuery {

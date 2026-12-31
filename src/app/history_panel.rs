@@ -22,7 +22,7 @@ use rever_ui::{Palette, empty_state, icon_button, panel_head};
 
 use super::OpenRow;
 use super::clipboard::Claim;
-use super::controls::{heading, menu_item, text_input};
+use super::controls::{SMALL_TEXT, heading, menu_item, text_input};
 use super::result::duration;
 use super::tree::production_dot;
 use crate::history::{Command, History, Outcome, Past, Text};
@@ -409,7 +409,7 @@ fn shown(index: usize, row: &Row, marks: Option<Marks>, has_focus: bool, cx: &Ap
             .min_w_0()
             .truncate()
             .font_family(cx.theme().mono_font_family.clone())
-            .text_size(px(12.))
+            .text_size(SMALL_TEXT)
             .child(StyledText::new(row.label.clone()).with_highlights(marks.iter().cloned())),
         None => div()
             .min_w_0()
@@ -445,7 +445,7 @@ fn shown(index: usize, row: &Row, marks: Option<Marks>, has_focus: bool, cx: &Ap
                     h_flex()
                         .h(px(18.))
                         .gap(px(6.))
-                        .text_size(px(12.))
+                        .text_size(SMALL_TEXT)
                         .text_color(palette.muted)
                         .child(clock(past.at))
                         .child(
