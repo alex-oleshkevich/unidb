@@ -1655,7 +1655,7 @@ impl QueryTab {
                             .ghost()
                             .label("Load all")
                             .disabled(is_capped)
-                            .on_click(cx.listener(|this, _, _, cx| this.more(room, cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.more(room, cx))),
                     )
             }
             RunState::Closed { why, .. } if *why != Closed::AtLimit => h_flex()
