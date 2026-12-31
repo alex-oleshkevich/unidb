@@ -32,6 +32,7 @@ use super::controls::{SMALL_TEXT, heading, menu_item, normal, small, text_input}
 use super::dialogs::{Changed, DialogEvent, SaveAs, SignIn, ValueDialog};
 use super::finder::{Finder, FinderEvent, Found, Pick};
 use super::frame_stats::FrameStats;
+use super::offline::Offline;
 use super::preferences::Preferences;
 use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popover};
 use super::query_tab::{QueryTab, Source, file_title};
@@ -41,6 +42,7 @@ use super::suggest::SharedCatalog;
 use super::tab::{OpenTab, table_icon};
 use super::table_tab::TableTab;
 use super::tree::{self, Node, TreeRows, connection_row, group_row, schema_row};
+use super::updates::Updates;
 use super::value_panel::ValuePanel;
 use super::window_controls::window_controls;
 use super::{
@@ -90,6 +92,8 @@ pub struct Entry {
     pub shared: SharedCatalog,
     pub reader: SharedReader,
     pub settings: Entity<Settings>,
+    // Why the server could not be reached the last time, also while it is tried again
+    pub offline: Option<DbError>,
     approval: Option<Approval>,
 }
 
@@ -109,6 +113,7 @@ impl Entry {
             schema: Schema::Closed,
             shared: Rc::new(RefCell::new(None)),
             reader: SharedReader::default(),
+            offline: None,
             approval,
         }
     }
@@ -234,6 +239,7 @@ impl Shell {
         .detach();
         cx.observe(&settings, |this, _, cx| this.build_tree(cx))
             .detach();
+        cx.observe_global::<Updates>(|_, cx| cx.notify()).detach();
         let (layout_file, layout, problem) = match opened.layout {
             Some((file, Ok(layout))) => (Some(file), layout, None),
             // The file may hold text the user never saved, so nothing is written over it
@@ -518,6 +524,7 @@ impl Shell {
         self.open.insert(connection_row(index));
         if self.entries[index].is_changed() {
             self.entries[index].schema = Schema::Changed;
+            self.entries[index].offline = None;
             self.open_changed(index, window, cx);
             return;
         }
@@ -564,6 +571,13 @@ impl Shell {
                     }
                     Err(error) => Schema::Failed(error),
                 };
+                let was_offline = entry.offline.take().is_some();
+                if let Schema::Failed(error) = &entry.schema
+                    && error.connection_lost
+                    && !error.is_login_refused()
+                {
+                    entry.offline = Some(error.clone());
+                }
                 if matches!(entry.schema, Schema::Loaded { .. }) && entry.approval.is_none() {
                     let access = entry.access;
                     this.approve(index, access, cx);
@@ -585,9 +599,15 @@ impl Shell {
                         continue;
                     }
                     tab.update(cx, |tab, cx| match &entry.schema {
-                        Schema::Failed(error) => tab.fail_first(error.message.clone(), cx),
-                        _ if place == this.active => tab.load_first(window, cx),
-                        _ => {}
+                        Schema::Failed(error) => tab.fail_first(error, cx),
+                        _ => {
+                            if was_offline {
+                                tab.back_online(cx);
+                            }
+                            if place == this.active {
+                                tab.load_first(window, cx);
+                            }
+                        }
                     });
                 }
                 if this.home.is_none() {
@@ -838,6 +858,46 @@ impl Shell {
             && !matches!(self.entries[index].schema, Schema::Loading)
         {
             self.refresh(index, window, cx);
+            cx.notify();
+        }
+    }
+
+    // A tab has learned whether the server answers. When the tree says otherwise, it looks again
+    pub fn recheck(
+        &mut self,
+        connection_id: &str,
+        is_reached: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self.index_of(connection_id);
+        if index.is_some_and(|index| self.entries[index].offline.is_some() == is_reached) {
+            self.load_tree(connection_id, window, cx);
+        }
+    }
+
+    pub fn offline(&self, connection_id: &str, shell: WeakEntity<Self>) -> Option<Offline> {
+        let entry = &self.entries[self.index_of(connection_id)?];
+        let error = entry.offline.as_ref()?;
+        let is_trying = matches!(entry.schema, Schema::Loading);
+
+        Some(Offline::new(
+            &entry.connection,
+            error,
+            is_trying,
+            self.home.is_some(),
+            shell,
+        ))
+    }
+
+    pub fn edit_connection(
+        &mut self,
+        connection_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.index_of(connection_id) {
+            self.open_form(Some(index), window, cx);
         }
     }
 
@@ -2533,6 +2593,7 @@ impl Shell {
     fn status(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tree_open = self.workbench.read(cx).panels().left.open;
         let active = self.tabs.get(self.active);
+        let newer = cx.try_global::<Updates>().and_then(Updates::newer);
         let has_session = self
             .entries
             .iter()
@@ -2586,6 +2647,17 @@ impl Shell {
                     .flat_map(|tab| tab.status(cx))
                     .map(|text| div().px(px(6.)).child(text)),
             )
+            .children(newer.map(|version| {
+                small(Button::new("update"))
+                    .link()
+                    .label(format!("unidb {version} is out"))
+                    .on_click(|_, _, cx| {
+                        let page = cx.try_global::<Updates>().and_then(Updates::page);
+                        if let Some(page) = page {
+                            cx.open_url(&page);
+                        }
+                    })
+            }))
     }
 
     // A query can be let to write on its own, a table only with its whole connection

@@ -21,6 +21,7 @@ pub enum Setting {
     AtStart,
     RestoreTabs,
     ExportFolder,
+    CheckUpdates,
     Theme,
     UiFont,
     UiSize,
@@ -103,7 +104,7 @@ const fn number(default: u32, min: u32, max: u32, unit: &'static str) -> Control
 }
 
 // In the order of Setting, which is the order on the screen
-pub static SPECS: [Spec; 23] = [
+pub static SPECS: [Spec; 24] = [
     spec(
         Setting::AtStart,
         Page::General,
@@ -124,6 +125,13 @@ pub static SPECS: [Spec; 23] = [
         "export_folder",
         "Save exports to",
         Control::Folder,
+    ),
+    spec(
+        Setting::CheckUpdates,
+        Page::General,
+        "check_updates",
+        "Check for updates",
+        Control::Switch(true),
     ),
     spec(
         Setting::Theme,

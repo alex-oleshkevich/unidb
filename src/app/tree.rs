@@ -45,6 +45,7 @@ pub struct TreeRow {
     engine: Option<Engine>,
     detail: Option<SharedString>,
     is_production: bool,
+    is_offline: bool,
 }
 
 pub type TreeRows = HashMap<SharedString, TreeRow>;
@@ -135,6 +136,7 @@ impl Builder<'_> {
                 engine: None,
                 detail: None,
                 is_production: false,
+                is_offline: false,
             },
         );
 
@@ -163,6 +165,11 @@ impl Builder<'_> {
         if let Some(row) = self.rows.get_mut(&row_id) {
             row.engine = Some(engine);
             row.is_production = entry.connection.kind == ConnectionKind::Production;
+            // A server that answers with a refusal is not offline
+            row.is_offline = entry
+                .offline
+                .as_ref()
+                .is_some_and(|error| error.code.is_none());
         }
 
         // Only an item with children can be opened, and opening is what connects
@@ -375,7 +382,16 @@ pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, has_focus: bool, cx: 
                         .text_size(SMALL_TEXT)
                         .text_color(palette.faint)
                         .child(detail)
-                })),
+                }))
+                .when(row.is_offline, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_size(SMALL_TEXT)
+                            .text_color(palette.error)
+                            .child("offline"),
+                    )
+                }),
         )
 }
 

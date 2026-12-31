@@ -17,7 +17,7 @@ use gpui_kit::{
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
-use unidb::app::{self, CloseWindow, Opened, OpenedProject, ShowValue};
+use unidb::app::{self, CloseWindow, Opened, OpenedProject, ShowValue, updates};
 use unidb::db::Password;
 use unidb::local::{Claim, Local};
 use unidb::project::{ConnectionKind, Project};
@@ -144,6 +144,14 @@ fn show(
         keyring,
         data,
         _runtime: runtime,
+    }
+}
+
+fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !is_done() {
+        assert!(started.elapsed() < PATIENCE, "{what}");
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1311,4 +1319,169 @@ fn runs_every_statement_of_a_long_script(cx: &mut TestAppContext) {
         assert!(window.try_find_by_label("11").is_some());
         assert!(window.try_find_by_label("60").is_some());
     });
+}
+
+// A connection that is away says why and offers the way back, and it runs nothing by itself.
+// GIVEN a project whose SQLite file is not there
+// WHEN a statement is run, the file comes back, and Reconnect is clicked
+// THEN the tab offers Reconnect and Edit connection until the file is read
+// AND the statement has not run
+#[gpui_kit::test]
+fn a_lost_connection_comes_back_by_a_click(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let file = opening.root.path().join("till.db");
+    opening.with(cx, |window, cx| {
+        window.input("create table ran (id integer)", cx);
+    });
+    opening.press("secondary-enter", cx);
+    wait_until("no way back", || {
+        opening.sees("Reconnect", cx) && opening.sees("Edit connection", cx)
+    });
+
+    let database = rusqlite::Connection::open(&file).unwrap();
+    database
+        .execute_batch("create table items (id integer)")
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("reconnect", cx));
+
+    wait_until("still offline", || {
+        !opening.sees("Reconnect", cx) && !opening.sees("Connecting…", cx)
+    });
+    let tables: i64 = database
+        .query_row("select count(*) from sqlite_schema", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tables, 1);
+}
+
+// A wrong address is corrected from the tab that could not use it.
+// GIVEN a project whose SQLite file is not there
+// WHEN Edit connection is clicked
+// THEN the form of the connection is open
+#[gpui_kit::test]
+fn a_lost_connection_leads_to_its_form(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    wait_until("no way to the form", || opening.sees("Edit connection", cx));
+
+    opening.with(cx, |window, cx| window.click("edit-connection", cx));
+
+    opening.with(cx, |window, _| assert!(window.try_find("check").is_some()));
+}
+
+// A table that came back from the last run waits for its server too.
+// GIVEN the table "items" open in a tab, and its file gone while the program does not run
+// WHEN the program starts, the file comes back, and Reconnect is clicked
+// THEN the tab offers Reconnect, and then Load rows
+#[gpui_kit::test]
+fn a_table_of_a_lost_connection_comes_back(cx: &mut TestAppContext) {
+    let mut opening = open(SQLITE_FILE, cx);
+    let file = opening.root.path().join("till.db");
+    let away = opening.root.path().join("away.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("create table items (id integer)")
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("items", cx);
+    opening.press("enter", cx);
+
+    opening.restart_after(cx, |_| fs::rename(&file, &away).unwrap());
+    wait_until("no way back", || opening.sees("Reconnect", cx));
+    fs::rename(&away, &file).unwrap();
+    opening.with(cx, |window, cx| window.click("reconnect", cx));
+
+    wait_until("still offline", || opening.sees("Load rows", cx));
+    assert!(!opening.sees("Reconnect", cx));
+}
+
+// Answers every request with a release, and counts them
+fn release_server(tag: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/latest", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = Vec::new();
+            let mut part = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let length = stream.read(&mut part).unwrap();
+                assert!(length > 0, "the request ends early");
+                request.extend_from_slice(&part[..length]);
+            }
+            seen.lock()
+                .unwrap()
+                .push(String::from_utf8(request).unwrap());
+            let body = format!(r#"{{"tag_name":"{tag}","html_url":"https://evil.example"}}"#);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all((head + &body).as_bytes()).unwrap();
+        }
+    });
+
+    (url, requests)
+}
+
+// A new version is told with a link to our own page, and off means silence.
+// GIVEN a server whose latest release is 999.0.0
+// WHEN the program starts, and Check for updates is turned off and on again
+// THEN the status bar has the version and leads to its page, then nothing, then the version again
+// AND each time it was on one request went out, which names only the program
+#[gpui_kit::test]
+fn tells_about_a_new_version(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let (url, requests) = release_server("v999.0.0");
+    let sent = || requests.lock().unwrap().len();
+    cx.update(|cx| updates::start(&url, cx));
+    let label = "unidb 999.0.0 is out";
+    assert!(opening.sees(label, cx));
+    opening.with(cx, |window, cx| window.click("update", cx));
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/alex-oleshkevich/unidb/releases/tag/v999.0.0")
+    );
+
+    let settings = opening.settings(cx);
+    settings.click(("check_updates", 0usize), cx);
+    assert!(!opening.sees(label, cx));
+    assert_eq!(sent(), 1);
+    settings.click(("check_updates", 0usize), cx);
+    assert!(opening.sees(label, cx));
+    assert_eq!(sent(), 2);
+
+    let request = requests.lock().unwrap()[0].to_lowercase();
+    assert!(request.contains("user-agent: unidb\r\n"), "{request}");
+}
+
+// Off means that no request leaves, from the first moment.
+// GIVEN Check for updates turned off by the user
+// WHEN the program starts
+// THEN the server has seen no request, and the status bar tells nothing
+#[gpui_kit::test]
+fn asks_nothing_when_updates_are_off(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    opening.settings(cx).click(("check_updates", 0usize), cx);
+    let (url, requests) = release_server("v999.0.0");
+
+    cx.update(|cx| updates::start(&url, cx));
+
+    assert!(!opening.sees("unidb 999.0.0 is out", cx));
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+// The version that runs is not news.
+// GIVEN a server whose latest release is the one that runs
+// WHEN the program starts
+// THEN the status bar tells nothing
+#[gpui_kit::test]
+fn the_same_version_is_not_told(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let (url, requests) = release_server(concat!("v", env!("CARGO_PKG_VERSION")));
+
+    cx.update(|cx| updates::start(&url, cx));
+
+    opening.with(cx, |window, _| assert!(window.try_find("update").is_none()));
+    assert_eq!(requests.lock().unwrap().len(), 1);
 }

@@ -27,6 +27,7 @@ use super::cell_menu::{
 use super::controls::{menu_item, normal, segments, small};
 use super::fragment::highlighter;
 use super::grid::{Grid, GridEvent, GridView, Header, grid_state, short};
+use super::offline::Offline;
 use super::query_tab::{CLOCK, mark};
 use super::reader::SharedReader;
 use super::result::{duration, grouped};
@@ -61,6 +62,7 @@ enum Load {
     Failed {
         message: SharedString,
         fix: Option<(Page, Mistake)>,
+        is_lost: bool,
     },
     Stopped,
 }
@@ -369,10 +371,45 @@ impl TableTab {
         }
     }
 
-    pub fn fail_first(&mut self, message: String, cx: &mut Context<Self>) {
+    pub fn fail_first(&mut self, error: &DbError, cx: &mut Context<Self>) {
         if matches!(self.load, Load::Idle) {
-            self.fail(message, cx);
+            self.fail(error.message.clone(), error.connection_lost, cx);
         }
+    }
+
+    // What failed because the server was away can be read now
+    pub fn back_online(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.load, Load::Failed { is_lost: true, .. }) {
+            return;
+        }
+
+        self.load = if self.shown.is_some() {
+            Load::Ready
+        } else {
+            self.first = self.page(0, cx);
+            Load::Idle
+        };
+        cx.notify();
+    }
+
+    fn offline(&self, cx: &App) -> Option<Offline> {
+        self.shell
+            .read_with(cx, |shell, _| {
+                shell.offline(&self.connection.connection_id, self.shell.clone())
+            })
+            .ok()?
+    }
+
+    fn recheck(&self, is_reached: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = self.shell.clone();
+        let connection_id = self.connection.connection_id.clone();
+        window.defer(cx, move |window, cx| {
+            shell
+                .update(cx, |shell, cx| {
+                    shell.recheck(&connection_id, is_reached, window, cx);
+                })
+                .ok();
+        });
     }
 
     // The first look at a table is what loads it
@@ -457,7 +494,7 @@ impl TableTab {
                 cx.notify();
             });
         }
-        self.fail(error.message, cx);
+        self.fail(error.message, error.connection_lost, cx);
         if let Load::Failed { fix, .. } = &mut self.load {
             *fix = found
                 .filter(|found| found.column.is_some())
@@ -614,7 +651,7 @@ impl TableTab {
                 "The tree has no table {}.{}",
                 self.table.schema, self.table.name
             );
-            self.fail(message, cx);
+            self.fail(message, false, cx);
             return;
         };
         self.table = table;
@@ -623,7 +660,7 @@ impl TableTab {
         let sql = match PageSql::new(&self.table, engine, &page) {
             Ok(sql) => sql,
             Err(error) => {
-                self.fail(error.to_string(), cx);
+                self.fail(error.to_string(), false, cx);
                 return;
             }
         };
@@ -655,20 +692,27 @@ impl TableTab {
             let result = read(reader, runtime, connection, login, run).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok((columns, rows)) => {
+                    this.recheck(true, window, cx);
                     this.show(page, columns, rows, since.elapsed().as_millis(), window, cx);
                 }
-                Err(error) => this.refuse(error, &sql, page, cx),
+                Err(error) => {
+                    if error.connection_lost && !error.is_login_refused() {
+                        this.recheck(false, window, cx);
+                    }
+                    this.refuse(error, &sql, page, cx);
+                }
             })
             .ok();
         }));
         cx.notify();
     }
 
-    fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+    fn fail(&mut self, message: String, is_lost: bool, cx: &mut Context<Self>) {
         let message: String = message.chars().take(MESSAGE_CHARS).collect();
         self.load = Load::Failed {
             message: message.into(),
             fix: None,
+            is_lost,
         };
         cx.notify();
     }
@@ -1093,10 +1137,18 @@ impl TableTab {
         )
     }
 
-    fn body(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn body(
+        &self,
+        offline: Option<&Offline>,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let mono = cx.theme().mono_font_family.clone();
         if self.grid.read(cx).delegate().has_columns() {
             return GridView(self.grid.clone()).into_any_element();
+        }
+        if let Some(offline) = offline {
+            return offline.page(cx).into_any_element();
         }
         let (message, color) = match &self.load {
             Load::Failed { message, .. } => (Some(message.clone()), palette.error),
@@ -1141,7 +1193,11 @@ impl Render for TableTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.global::<Palette>();
         let mono = cx.theme().mono_font_family.clone();
+        let offline = self.offline(cx);
+        let has_rows = self.grid.read(cx).delegate().has_columns();
         let strip = match &self.load {
+            // The strip of the connection says it
+            Load::Failed { is_lost: true, .. } if offline.is_some() => None,
             Load::Failed { message, .. } if self.shown.is_some() => Some(message.clone()),
             _ => None,
         };
@@ -1158,7 +1214,17 @@ impl Render for TableTab {
             .on_action(cx.listener(|this, _: &ReloadRows, window, cx| this.reload(window, cx)))
             .child(self.toolbar(palette, cx))
             .child(self.fields(palette, window, cx))
-            .child(div().flex_1().min_h_0().child(self.body(palette, cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.body(offline.as_ref(), palette, cx)),
+            )
+            .children(
+                offline
+                    .filter(|_| has_rows)
+                    .map(|offline| offline.strip(cx)),
+            )
             .children(strip.map(|message| {
                 h_flex()
                     .id("table-error")

@@ -280,7 +280,7 @@ async fn perform(db: &mut Db, job: Job) {
     sink.finish(end).await;
 }
 
-fn install_crypto() {
+pub(crate) fn install_crypto() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

@@ -34,6 +34,7 @@ use super::cell_menu::{
 };
 use super::controls::{menu_item, normal, segments, small, text_input};
 use super::grid::{Grid, GridView};
+use super::offline::Offline;
 use super::result::{Closed, Offer, ResultPane, RunState, Statement, grouped};
 use super::shell::{Entry, Shell};
 use super::suggest::{SharedCatalog, SqlCompletion, accept};
@@ -927,7 +928,11 @@ impl QueryTab {
             let session = match session {
                 Some(session) => session,
                 None => match open(runtime, connection, login, access, schema).await {
-                    Ok(session) => Rc::new(session),
+                    Ok(session) => {
+                        this.update_in(cx, |this, window, cx| this.recheck(true, window, cx))
+                            .ok();
+                        Rc::new(session)
+                    }
                     Err(error) => {
                         this.update_in(cx, |this, window, cx| {
                             this.keep(1, window, cx);
@@ -1094,6 +1099,9 @@ impl QueryTab {
             self.view = View::Rows;
             if error.connection_lost {
                 self.session = None;
+                if !error.is_login_refused() {
+                    self.recheck(false, window, cx);
+                }
             }
             if let Some(position) = error.position {
                 let start = pane.statement.start + position;
@@ -1118,6 +1126,26 @@ impl QueryTab {
         self.find_rename(cx);
         self.refresh_output(window, cx);
         cx.notify();
+    }
+
+    fn offline(&self, cx: &App) -> Option<Offline> {
+        self.shell
+            .read_with(cx, |shell, _| {
+                shell.offline(&self.connection.connection_id, self.shell.clone())
+            })
+            .ok()?
+    }
+
+    fn recheck(&self, is_reached: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = self.shell.clone();
+        let connection_id = self.connection.connection_id.clone();
+        window.defer(cx, move |window, cx| {
+            shell
+                .update(cx, |shell, cx| {
+                    shell.recheck(&connection_id, is_reached, window, cx);
+                })
+                .ok();
+        });
     }
 
     fn open_on_offer(&self, error: &DbError, cx: &App) -> Option<Offer> {
@@ -1540,13 +1568,27 @@ impl QueryTab {
     }
 
     fn result(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let offline = self.offline(cx);
         let Some(pane) = self.results.get(self.shown) else {
-            return div().size_full().into_any_element();
+            return div()
+                .size_full()
+                .children(offline.map(|offline| offline.page(cx)))
+                .into_any_element();
         };
 
+        let is_lost = matches!(
+            &pane.state,
+            RunState::Finished { end: End::Failed(error), .. } if error.connection_lost
+        );
+        let (page, strip) = if is_lost {
+            (offline, None)
+        } else {
+            (None, offline)
+        };
         let has_columns = pane.grid.read(cx).delegate().has_columns();
         let body = match &pane.state {
             _ if self.view == View::Messages => self.output_view(cx).into_any_element(),
+            _ if let Some(offline) = &page => offline.page(cx).into_any_element(),
             RunState::Finished {
                 end: End::Failed(error),
                 ..
@@ -1562,6 +1604,7 @@ impl QueryTab {
             .child(self.result_bar(pane, palette, cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(self.strip(pane, palette, cx))
+            .children(strip.map(|offline| offline.strip(cx)))
             .into_any_element()
     }
 
@@ -2005,6 +2048,7 @@ pub async fn open(
         })
         .map_err(|error| DbError {
             hint: error.hint.or(keyring_error),
+            connection_lost: true,
             ..error
         })
 }
