@@ -87,10 +87,16 @@ fn open_queries(file: &str, queries: &[(&str, &str)], cx: &mut TestAppContext) -
     for (name, text) in queries {
         fs::write(root.path().join("queries").join(name), text).unwrap();
     }
-    let local = Local::at(data.path());
-    let known = local.opened(root.path()).unwrap();
-    let project = Project::open(root.path()).unwrap();
-    let opened = Opened {
+    let opened = opened_at(root.path(), data.path());
+
+    show(opened, root, data, runtime, cx)
+}
+
+fn opened_at(root: &Path, data: &Path) -> Opened {
+    let local = Local::at(data);
+    let known = local.opened(root).unwrap();
+    let project = Project::open(root).unwrap();
+    Opened {
         name: "test".into(),
         connections: project.connections().to_vec(),
         queries: project.queries().unwrap(),
@@ -103,13 +109,11 @@ fn open_queries(file: &str, queries: &[(&str, &str)], cx: &mut TestAppContext) -
             local,
         }),
         layout: None,
-    };
-
-    show(opened, root, data, runtime, cx)
+    }
 }
 
 fn show(
-    opened: Opened,
+    mut opened: Opened,
     root: TempDir,
     data: TempDir,
     runtime: Runtime,
@@ -123,7 +127,7 @@ fn show(
     };
     cx.update(|cx| {
         app::init(shared, cx);
-        let claim = Claim::new(&opened.scratchpad).unwrap();
+        let claim = opened.claim().unwrap();
         app::open(opened, claim, cx);
     });
     cx.run_until_parked();
@@ -156,6 +160,56 @@ impl Opening {
             let palette = window.within("palette");
             !palette.find_all_by_label(label).is_empty()
         })
+    }
+
+    // The program ends and starts again with the same folders
+    fn restart(&mut self, cx: &mut TestAppContext) {
+        self.restart_after(cx, |_| {});
+    }
+
+    fn restart_after(&mut self, cx: &mut TestAppContext, change: impl FnOnce(&Path)) {
+        self.with(cx, |window, cx| {
+            window.dispatch_action(Box::new(CloseWindow), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty(), "the window asks something");
+
+        change(self.root.path());
+        let mut opened = opened_at(self.root.path(), self.data.path());
+        cx.update(|cx| {
+            let claim = opened.claim().unwrap();
+            app::open(opened, claim, cx);
+        });
+        cx.run_until_parked();
+        self.window = cx.windows()[0];
+    }
+
+    // Leaves the list of Ctrl+P open with the table in it
+    fn wait_for_table(&self, name: &str, cx: &mut TestAppContext) {
+        // The schema crosses from another thread to the window
+        let started = Instant::now();
+        loop {
+            self.press("secondary-p", cx);
+            self.with(cx, |window, cx| window.input(name, cx));
+            if self.lists(name, cx) {
+                break;
+            }
+            assert!(started.elapsed() < PATIENCE, "the schema did not load");
+            self.press("escape", cx);
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn go_to(&self, name: &str, cx: &mut TestAppContext) {
+        self.press("secondary-p", cx);
+        self.with(cx, |window, cx| window.input(name, cx));
+        self.press("enter", cx);
+    }
+
+    fn text(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.press("secondary-a", cx);
+        self.press("secondary-c", cx);
+        cx.read_from_clipboard().and_then(|item| item.text())
     }
 
     fn press(&self, key: &str, cx: &mut TestAppContext) {
@@ -891,18 +945,7 @@ fn a_table_of_an_address_leads_to_allowing_writes(cx: &mut TestAppContext) {
     opened.scratchpad = data.path().join("scratchpad.sql");
     let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
 
-    // The schema crosses from another thread to the window
-    let started = Instant::now();
-    loop {
-        opening.press("secondary-p", cx);
-        opening.with(cx, |window, cx| window.input("items", cx));
-        if opening.lists("items", cx) {
-            break;
-        }
-        assert!(started.elapsed() < PATIENCE, "the schema did not load");
-        opening.press("escape", cx);
-        thread::sleep(Duration::from_millis(20));
-    }
+    opening.wait_for_table("items", cx);
     opening.press("enter", cx);
     assert!(!opening.sees("Allow", cx));
 
@@ -928,4 +971,98 @@ fn the_filter_shows_the_tree(cx: &mut TestAppContext) {
     assert!(has_tree(cx));
     opening.press("secondary-b", cx);
     assert!(!has_tree(cx));
+}
+
+// Nothing typed is lost between two runs, saved or not.
+// GIVEN "a.sql" changed to "select 12", and a new query "select 7" with the caret at its start
+// WHEN the program ends without a question and starts again
+// THEN the new query is on the screen, and its caret is where it was
+// AND "a.sql" has the change, still unsaved, and Ctrl+S writes it
+#[gpui_kit::test]
+fn a_restart_brings_the_tabs_back(cx: &mut TestAppContext) {
+    let (mut opening, path) = open_changed_query(cx);
+    opening.press("secondary-n", cx);
+    opening.with(cx, |window, cx| window.input("select 7", cx));
+    opening.press("home", cx);
+
+    opening.restart(cx);
+
+    opening.with(cx, |window, cx| window.input("-- ", cx));
+    assert_eq!(opening.text(cx).as_deref(), Some("-- select 7"));
+    opening.go_to("a.sql", cx);
+    assert_eq!(opening.text(cx).as_deref(), Some("select 12"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "select 1");
+    opening.press("secondary-s", cx);
+    opening.with(cx, |_, _| {});
+    assert_eq!(fs::read_to_string(&path).unwrap(), "select 12");
+}
+
+// A file deleted between two runs leaves its text in the tab.
+// GIVEN "a.sql" with "select 1", open and not changed
+// WHEN it is deleted while the program does not run
+// THEN the tab has "select 1", closing it asks to save, and Save writes the file again
+#[gpui_kit::test]
+fn a_lost_file_keeps_its_last_text(cx: &mut TestAppContext) {
+    let mut opening = open_queries(SQLITE_FILE, &[("a.sql", "select 1")], cx);
+    opening.go_to("a.sql", cx);
+
+    opening.restart_after(cx, |root| {
+        fs::remove_file(root.join("queries/a.sql")).unwrap();
+    });
+
+    assert_eq!(opening.text(cx).as_deref(), Some("select 1"));
+    opening.press("secondary-w", cx);
+    assert!(opening.is_asked(cx));
+    opening.press("enter", cx);
+    opening.with(cx, |_, _| {});
+    let path = opening.root.path().join("queries/a.sql");
+    assert_eq!(fs::read_to_string(path).unwrap(), "select 1");
+}
+
+// The layout of the window comes back, and the setting turns all of it off.
+// GIVEN a window with "a.sql" open and the tree closed
+// WHEN the program starts again, and once more with Restore tabs off
+// THEN the tree is closed and the tab is there, and then the window is as new
+#[gpui_kit::test]
+fn a_setting_turns_the_restore_off(cx: &mut TestAppContext) {
+    let mut opening = open_queries(SQLITE_FILE, &[("a.sql", "select 1")], cx);
+    opening.go_to("a.sql", cx);
+    opening.press("secondary-b", cx);
+
+    opening.restart(cx);
+    opening.with(cx, |window, _| assert!(window.try_find("filter").is_none()));
+    assert_eq!(opening.text(cx).as_deref(), Some("select 1"));
+
+    let local = Local::at(opening.data.path());
+    local
+        .update(|state| state.settings.restore_tabs = false)
+        .unwrap();
+    opening.restart(cx);
+    opening.with(cx, |window, _| assert!(window.try_find("filter").is_some()));
+    opening.with(cx, |window, cx| window.input("new", cx));
+    assert_eq!(opening.text(cx).as_deref(), Some("new"));
+}
+
+// A condition of the user is their SQL, and it does not run by itself.
+// GIVEN the table "items" open in a tab
+// WHEN the program starts again and the schema loads
+// THEN the tab waits with "Load rows", and a click on it reads the rows
+#[gpui_kit::test]
+fn a_table_waits_for_the_user_after_a_restart(cx: &mut TestAppContext) {
+    let mut opening = open(SQLITE_FILE, cx);
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute_batch("create table items (id integer)")
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("items", cx);
+    opening.press("enter", cx);
+
+    opening.restart(cx);
+    opening.wait_for_table("items", cx);
+    opening.press("escape", cx);
+
+    assert!(opening.sees("Load rows", cx));
+    opening.with(cx, |window, cx| window.click("again", cx));
+    assert!(!opening.sees("Load rows", cx));
 }
