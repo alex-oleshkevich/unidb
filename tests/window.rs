@@ -16,7 +16,7 @@ use gpui_kit::{
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
-use unidb::app::{self, Opened, OpenedProject};
+use unidb::app::{self, CloseWindow, Opened, OpenedProject};
 use unidb::db::Password;
 use unidb::local::{Claim, Local};
 use unidb::project::Project;
@@ -646,7 +646,9 @@ fn a_closing_window_writes_the_scratchpad(cx: &mut TestAppContext) {
     opening.press("enter", cx);
     opening.with(cx, |window, cx| window.input("select 1", cx));
 
-    opening.press("secondary-shift-w", cx);
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
     cx.run_until_parked();
 
     assert!(cx.windows().is_empty());
