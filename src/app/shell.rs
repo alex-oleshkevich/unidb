@@ -728,9 +728,13 @@ impl Shell {
                     }
                 }
                 let is_outdated = entry.offline.is_some() && entry.is_reached;
-                this.watch_tunnel(index, window, cx);
+                let is_loaded = matches!(entry.schema, Schema::Loaded { .. });
+                // A broken one would be looked at again and again
+                if is_loaded {
+                    this.watch_tunnel(index, window, cx);
+                }
                 let entry = &mut this.entries[index];
-                if matches!(entry.schema, Schema::Loaded { .. }) && entry.approval.is_none() {
+                if is_loaded && entry.approval.is_none() {
                     let access = entry.access;
                     this.approve(index, access, cx);
                 }

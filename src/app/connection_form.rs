@@ -34,12 +34,15 @@ use crate::ssh::{Asks, SignIn, Ssh, SshError, Step, Tunnel};
 
 const WIDTH: f32 = 680.;
 const MESSAGE_CHARS: usize = 300;
+// The warning of ssh about a changed host key is long, and its end says what to do
+const STEP_CHARS: usize = 2_000;
 const VERSION_CHARS: usize = 60;
 // Verified TLS shows the most rows; the dialog hangs from their top edge, so it keeps its place
 const MAX_ROWS: usize = 13;
 // With an error of two lines
 const MAX_HEIGHT: f32 = 590.;
 const MENU_HEIGHT: f32 = 320.;
+const STEPS_HEIGHT: f32 = 200.;
 
 const ENGINES: [Engine; 3] = [Engine::Postgres, Engine::MySql, Engine::Sqlite];
 const KINDS: [ConnectionKind; 3] = [
@@ -101,7 +104,7 @@ impl StepLine {
     fn failed(text: &str) -> Self {
         Self {
             is_passed: false,
-            text: text.chars().take(MESSAGE_CHARS).collect(),
+            text: text.chars().take(STEP_CHARS).collect(),
         }
     }
 }
@@ -995,6 +998,8 @@ impl ConnectionForm {
                 .aria_label(said.join("\n"))
                 .test_support()
                 .flex_none()
+                .max_h(px(STEPS_HEIGHT))
+                .overflow_y_scroll()
                 .px(px(16.))
                 .py(px(10.))
                 .gap(px(4.))

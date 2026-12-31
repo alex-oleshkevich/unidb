@@ -3179,8 +3179,9 @@ fn a_test_tells_the_failed_step(cx: &mut TestAppContext) {
 
     lab.know("other");
     let said = steps(cx);
-    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("failed: "), "{said:?}");
     assert!(said[0].contains("IDENTIFICATION HAS CHANGED"), "{said:?}");
+    assert!(!said.iter().any(|line| line.starts_with("passed: ")));
 }
 
 // What happens behind a question of ssh does not take the keyboard from it.
