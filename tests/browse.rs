@@ -2,7 +2,7 @@ mod common;
 
 use common::{all, server};
 use unidb::browse::{Field, Page, PageSql, Unbalanced, next_order, sorted};
-use unidb::catalog::{Catalog, ObjectKind, Table, TableColumn};
+use unidb::catalog::{Catalog, Fill, ObjectKind, Table, TableColumn};
 use unidb::completion::quoted;
 use unidb::db::{Access, Engine, Password, Session, Target};
 
@@ -23,6 +23,7 @@ fn table(key: &[(&str, u32)]) -> Table {
                 type_name: "bigint".into(),
                 nullable: false,
                 is_invisible: false,
+                fill: Fill::Anyone,
                 has_order: true,
                 key_place: key
                     .iter()

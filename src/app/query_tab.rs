@@ -29,9 +29,10 @@ use rever_ui::{
 use tokio::task::JoinSet;
 
 use super::cell_menu::{
-    CellMenu, copies, copy_items, copy_selected, focus_rows, follow, open_value,
+    CellMenu, copy_items, copy_marked, focus_rows, follow, open_value, select_clicked,
 };
 use super::controls::{menu_item, normal, segments, small, text_input};
+use super::exporter::{Asked, Exporter, Scope, Wanted};
 use super::grid::{Grid, GridView};
 use super::result::{Closed, Offer, ResultPane, RunState, Statement, grouped};
 use super::shell::{Entry, Shell};
@@ -39,7 +40,8 @@ use super::suggest::{SharedCatalog, SqlCompletion, accept};
 use super::tree::engine_badge;
 use super::{CopyCell, RunAll, RunCurrent, RunStatement, Runtime, SaveQuery};
 use crate::completion::{matched, table_fix};
-use crate::db::{Access, DbError, End, Engine, Event, Session};
+use crate::db::{Access, DbError, End, Engine, Event, LongValues, MAX_RESULT_LONG_BYTES, Session};
+use crate::export::{Format, Options};
 use crate::files::{self, OnDisk};
 use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, NewestFile, save_query};
 use crate::secrets::Login;
@@ -103,6 +105,7 @@ pub struct QueryTab {
     total: usize,
     shown: usize,
     view: View,
+    pub exporter: Entity<Exporter>,
     // What the text view and the messages view show
     output: Entity<EditorState>,
     session: Option<Rc<Session>>,
@@ -163,6 +166,13 @@ impl QueryTab {
                 .folding(false)
                 .indent_guides(false)
         });
+        let exporter = cx.new(|cx| {
+            let engine = entry.connection.target.engine();
+            let scopes = &[Scope::Loaded, Scope::Marked];
+            Exporter::new(engine, "result".to_string(), scopes, window, cx)
+        });
+        cx.subscribe(&exporter, Self::export).detach();
+        cx.observe(&exporter, |_, _, cx| cx.notify()).detach();
         let unlock_name = cx.new(|cx| InputState::new(window, cx));
         cx.observe(&unlock_name, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&unlock_name, window, |this, _, event, window, cx| {
@@ -196,6 +206,7 @@ impl QueryTab {
             total: 0,
             shown: 0,
             view: View::Rows,
+            exporter,
             output,
             session: None,
             caret: Position::default(),
@@ -472,6 +483,9 @@ impl QueryTab {
 
     pub fn connect_to(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         self.connection = entry.connection.clone();
+        let engine = self.connection.target.engine();
+        self.exporter
+            .update(cx, |exporter, _| exporter.engine = engine);
         self.access = entry.access;
         self.base_access = entry.access;
         self.login = entry.login.clone();
@@ -486,6 +500,7 @@ impl QueryTab {
     }
 
     fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.exporter.update(cx, Exporter::close);
         self.session = None;
         // Dropping the task stops its query, and a connection still opening is never stored
         self._run = None;
@@ -593,7 +608,7 @@ impl QueryTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        follow(grid, event, cx);
+        follow(grid, event, window, cx);
         if let TableEvent::RightClickedCell(row, column) = event {
             self.open_menu(*row, *column, window, cx);
         }
@@ -610,10 +625,10 @@ impl QueryTab {
             return;
         };
         let table = pane.grid.clone();
-        table.update(cx, |grid, cx| grid.set_selected_cell(row, column, cx));
-        let copies = copies(table.read(cx).delegate(), row, column);
-        let menu = PopupMenu::build(window, cx, |menu, _, _| {
-            copy_items(open_value(menu), copies)
+        select_clicked(&table, row, column, cx);
+        let exporter = self.exporter.clone();
+        let menu = PopupMenu::build(window, cx, |menu, _, cx| {
+            copy_items(open_value(menu), &table, &exporter, row, column, cx)
         });
         let focus = table.focus_handle(cx);
         let position = window.mouse_position();
@@ -629,7 +644,37 @@ impl QueryTab {
         ));
     }
 
+    // The rows on the screen; the statement never runs again
+    fn export(&mut self, exporter: Entity<Exporter>, asked: &Asked, cx: &mut Context<Self>) {
+        let Some(grid) = self.shown_grid() else {
+            return;
+        };
+        let grid = grid.read(cx).delegate();
+        let (columns, order, rows) = match asked.scope {
+            Scope::Marked => grid.marked_rows(false),
+            Scope::Loaded | Scope::Filtered => grid.snapshot(usize::MAX),
+        };
+
+        exporter.update(cx, |exporter, cx| {
+            exporter.start(asked.goal, columns, order, Wanted::Rows(rows), cx);
+        });
+    }
+
+    // The text of the view, and of the rows as a sheet takes them
+    fn copy_result(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::Rows {
+            let text = self.output.read(cx).value().to_string();
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        } else if let Some(grid) = self.shown_grid() {
+            let shown = grid.read(cx).delegate().snapshot(usize::MAX);
+            let options = Options::new(Format::Tabs);
+            self.exporter
+                .update(cx, |exporter, cx| exporter.copy(options, shown, cx));
+        }
+    }
+
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.exporter.update(cx, Exporter::close);
         if let Some(menu) = self.menu.take() {
             menu.close(window, cx);
             cx.notify();
@@ -707,7 +752,7 @@ impl QueryTab {
 
     fn copy_cell(&mut self, cx: &mut Context<Self>) {
         if let Some(pane) = self.results.get(self.shown) {
-            copy_selected(&pane.grid, cx);
+            copy_marked(&pane.grid, &self.exporter, cx);
         }
     }
 
@@ -755,6 +800,8 @@ impl QueryTab {
             return;
         }
 
+        // The form is about the rows that go away
+        self.exporter.update(cx, Exporter::close);
         if self.needs_approval {
             let shell = self.shell.clone();
             let connection_id = self.connection.connection_id.clone();
@@ -840,6 +887,7 @@ impl QueryTab {
                 return;
             }
 
+            let long = LongValues::new(MAX_RESULT_LONG_BYTES);
             for (number, statement) in queue.into_iter().enumerate() {
                 let index = number.min(MAX_RESULTS - 1);
                 let sent = this.update_in(cx, |this, window, cx| {
@@ -860,12 +908,14 @@ impl QueryTab {
                         this.dropped += 1;
                     }
                     this.begin(index, window, cx);
+                    let long = long.part();
                     let run = if number + 1 < count {
-                        session.run_closed(sql, PAGE)
+                        session.run_closed(sql, PAGE, &long)
                     } else {
-                        session.run(sql, PAGE)
+                        session.run_sharing(sql, PAGE, &long)
                     };
                     this.results[index].control = Some(run.control());
+                    this.results[index]._long = Some(long);
                     cx.notify();
                     Some(run)
                 });
@@ -1199,6 +1249,9 @@ impl QueryTab {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if !self.is_running() {
+            self.exporter.update(cx, Exporter::stop);
+        }
         let is_sent = |pane: &ResultPane| matches!(pane.state, RunState::Running { .. });
         // The running statement can finish before the server hears of it, and the next must not start
         if let Some(index) = self.results.iter().position(is_sent) {
@@ -1451,6 +1504,7 @@ impl QueryTab {
             .child(self.result_bar(pane, palette, cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(self.strip(pane, palette, cx))
+            .children(self.exporter.update(cx, |exporter, cx| exporter.strip(cx)))
             .into_any_element()
     }
 
@@ -1497,13 +1551,25 @@ impl QueryTab {
                 },
             )
         });
-        let copies = self.view != View::Rows;
+        let has_columns = self
+            .shown_grid()
+            .is_some_and(|grid| grid.read(cx).delegate().has_columns());
+        let can_export = has_columns && !is_busy(&pane.state);
+        let can_copy = self.view != View::Rows || can_export;
+        let copy = icon_button("copy-output", IconName::Copy, false, cx)
+            .tooltip("Copy")
+            .disabled(!can_copy)
+            .on_click(cx.listener(|this, _, _, cx| this.copy_result(cx)));
+        let export = self
+            .exporter
+            .update(cx, |exporter, cx| exporter.button(can_export, cx));
+        let status = self.exporter.update(cx, |exporter, cx| exporter.status(cx));
 
         h_flex()
             .h(px(36.))
             .flex_none()
             .pl(px(8.))
-            .pr(px(if copies { 6. } else { 12. }))
+            .pr(px(6.))
             .gap(px(8.))
             .border_b_1()
             .border_color(palette.line)
@@ -1536,22 +1602,14 @@ impl QueryTab {
                         )
                     }),
             )
+            .child(status)
             .child(
                 div()
                     .flex_none()
                     .text_color(palette.muted)
                     .child(pane.summary(cx)),
             )
-            .when(copies, |bar| {
-                bar.child(
-                    icon_button("copy-output", IconName::Copy, false, cx)
-                        .accessibility_label("Copy")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let text = this.output.read(cx).value().to_string();
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        })),
-                )
-            })
+            .child(h_flex().flex_none().gap(px(4.)).child(copy).child(export))
     }
 
     fn strip(&self, pane: &ResultPane, palette: Palette, cx: &mut Context<Self>) -> Option<Div> {

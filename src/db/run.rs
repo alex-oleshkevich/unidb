@@ -1,13 +1,15 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
-use super::{DbError, MAX_MESSAGE_CHARS};
+use super::{DbError, MAX_MESSAGE_CHARS, MAX_VALUE_BYTES};
 
 pub(super) const HOLD: Duration = Duration::from_secs(30);
 const BATCH_ROWS: usize = 200;
 const BATCH_AGE: Duration = Duration::from_millis(50);
+const BATCH_BYTES: usize = 1024 * 1024;
 const BATCHES_IN_FLIGHT: usize = 8;
 pub(super) const MAX_MESSAGES: usize = 200;
 
@@ -51,6 +53,14 @@ impl Cell {
         match Self::text(value, cap) {
             Self::Text(text) => Self::Number(text),
             cut => cut,
+        }
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            Self::Null => 0,
+            Self::Number(text) | Self::Text(text) | Self::CutText { head: text, .. } => text.len(),
+            Self::Bytes { head, .. } => head.len(),
         }
     }
 
@@ -116,6 +126,55 @@ impl Messages {
     }
 }
 
+// How many bytes of long values several results may keep together
+#[derive(Clone)]
+pub struct LongValues(Arc<Share>);
+
+struct Share {
+    left: Arc<AtomicUsize>,
+    taken: AtomicUsize,
+}
+
+impl LongValues {
+    pub fn new(bytes: usize) -> Self {
+        Self::of(Arc::new(AtomicUsize::new(bytes)))
+    }
+
+    fn of(left: Arc<AtomicUsize>) -> Self {
+        Self(Arc::new(Share {
+            left,
+            taken: AtomicUsize::new(0),
+        }))
+    }
+
+    // For one of the results: what it takes comes back when it is dropped
+    pub fn part(&self) -> Self {
+        Self::of(self.0.left.clone())
+    }
+
+    fn take(&self, bytes: usize) -> bool {
+        let is_taken = self
+            .0
+            .left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_ok();
+        if is_taken {
+            self.0.taken.fetch_add(bytes, Ordering::Relaxed);
+        }
+
+        is_taken
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let taken = *self.taken.get_mut();
+        self.left.fetch_add(taken, Ordering::Relaxed);
+    }
+}
+
 pub struct Run {
     events: mpsc::Receiver<Event>,
     more: mpsc::Sender<()>,
@@ -175,7 +234,8 @@ impl Run {
 }
 
 pub(super) struct Sink {
-    pub cell_bytes: usize,
+    cell_bytes: usize,
+    long: LongValues,
     events: mpsc::Sender<Event>,
     more: mpsc::Receiver<()>,
     cancelled: watch::Receiver<bool>,
@@ -183,6 +243,7 @@ pub(super) struct Sink {
     hold: Duration,
     sent: usize,
     batch: Vec<Row>,
+    batch_bytes: usize,
     flushed: Instant,
     stopped: bool,
 }
@@ -191,8 +252,15 @@ pub(super) fn channel(
     limit: usize,
     hold: Duration,
     cell_bytes: usize,
+    long: LongValues,
 ) -> (Run, Sink, watch::Receiver<bool>) {
-    let (events, receive_events) = mpsc::channel(BATCHES_IN_FLIGHT);
+    // One row of whole long values can be a batch of many megabytes
+    let batches = if cell_bytes > BATCH_BYTES {
+        1
+    } else {
+        BATCHES_IN_FLIGHT
+    };
+    let (events, receive_events) = mpsc::channel(batches);
     let (more, wait_more) = mpsc::channel(1);
     let (cancel, cancelled) = watch::channel(false);
 
@@ -204,6 +272,7 @@ pub(super) fn channel(
     };
     let sink = Sink {
         cell_bytes,
+        long,
         events,
         more: wait_more,
         cancelled: cancelled.clone(),
@@ -211,6 +280,7 @@ pub(super) fn channel(
         hold,
         sent: 0,
         batch: Vec::new(),
+        batch_bytes: 0,
         flushed: Instant::now(),
         stopped: false,
     };
@@ -226,6 +296,16 @@ impl Sink {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    // How many bytes of a value to keep
+    pub fn cap(&mut self, len: usize) -> usize {
+        let whole = len.min(MAX_VALUE_BYTES);
+        if whole <= self.cell_bytes || !self.long.take(whole) {
+            return self.cell_bytes;
+        }
+
+        whole
     }
 
     pub async fn columns(&mut self, columns: Vec<Column>) {
@@ -257,8 +337,12 @@ impl Sink {
         }
 
         self.sent += 1;
+        self.batch_bytes += row.iter().map(Cell::size).sum::<usize>();
         self.batch.push(row);
-        if self.batch.len() >= BATCH_ROWS || self.flushed.elapsed() >= BATCH_AGE {
+        if self.batch.len() >= BATCH_ROWS
+            || self.batch_bytes >= BATCH_BYTES
+            || self.flushed.elapsed() >= BATCH_AGE
+        {
             self.flush().await;
         }
 
@@ -279,6 +363,7 @@ impl Sink {
 
     async fn flush(&mut self) {
         self.flushed = Instant::now();
+        self.batch_bytes = 0;
         if !self.batch.is_empty() {
             let rows = std::mem::take(&mut self.batch);
             self.send(Event::Rows(rows)).await;

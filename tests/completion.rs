@@ -1,6 +1,6 @@
 use std::io::Write as _;
 use std::time::Instant;
-use unidb::catalog::{Catalog, ForeignKey, ObjectKind, Table, TableColumn};
+use unidb::catalog::{Catalog, Fill, ForeignKey, ObjectKind, Table, TableColumn};
 use unidb::completion::{complete, quoted, table_fix};
 use unidb::db::{DbError, Engine};
 
@@ -20,6 +20,7 @@ fn table(schema: &str, name: &str, columns: &[&str]) -> Table {
                 nullable: false,
                 key_place: (*column == "id").then_some(1),
                 is_invisible: false,
+                fill: Fill::Anyone,
                 has_order: true,
                 values: Vec::new(),
             })

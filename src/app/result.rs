@@ -6,7 +6,7 @@ use gpui_kit::{App, AppContext as _, Context, Entity, SharedString, Window};
 use super::grid::{Grid, grid_state};
 use super::query_tab::QueryTab;
 use crate::completion::TableFix;
-use crate::db::{Control, End};
+use crate::db::{Control, End, LongValues};
 pub use crate::text::grouped;
 
 const LABEL_CHARS: usize = 120;
@@ -51,6 +51,8 @@ pub struct ResultPane {
     pub loads_all: bool,
     pub messages: Vec<String>,
     pub offer: Option<Offer>,
+    // Gives its room for long values back when the result is dropped
+    pub _long: Option<LongValues>,
 }
 
 impl ResultPane {
@@ -72,6 +74,7 @@ impl ResultPane {
             grid,
             state: RunState::Waiting,
             control: None,
+            _long: None,
             loads_all: false,
             messages: Vec::new(),
             offer: None,
@@ -104,7 +107,7 @@ impl ResultPane {
     }
 }
 
-fn count(rows: usize) -> String {
+pub fn count(rows: usize) -> String {
     if rows == 1 {
         "1 row".to_string()
     } else {

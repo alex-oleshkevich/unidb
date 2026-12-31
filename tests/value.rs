@@ -2,7 +2,7 @@ mod common;
 
 use common::{all, finish, open, server};
 use unidb::browse::{Page, PageSql, identity};
-use unidb::catalog::{Catalog, ForeignKey, ObjectKind, Table, TableColumn};
+use unidb::catalog::{Catalog, Fill, ForeignKey, ObjectKind, Table, TableColumn};
 use unidb::db::{Access, Cell, Engine, MAX_CELL_BYTES, MAX_VALUE_BYTES, Row, Session, Target};
 use unidb::value::{folded, hex_row, links, pretty_json, relations, unfolded, value_sql};
 
@@ -97,6 +97,7 @@ fn table(name: &str, columns: &[(&str, &str, Option<u32>)]) -> Table {
                 nullable: true,
                 key_place: *key_place,
                 is_invisible: false,
+                fill: Fill::Anyone,
                 has_order: true,
                 values: Vec::new(),
             })
@@ -307,7 +308,7 @@ async fn cut_values_of(
         .table(engine, &catalog.current_schema, name)
         .unwrap();
     let page = PageSql::new(table, engine, &Page::default()).unwrap();
-    let seen = all(session, &page.text).await;
+    let seen = finish(&mut session.run_page(&page.text, 1_000)).await;
     assert!(seen.is_complete(), "{name}: {:?}", seen.end);
     let width = seen.columns.len() - identity(table, engine).len();
 

@@ -27,6 +27,7 @@ use super::shell::Shell;
 use super::tab::OpenTab;
 use crate::catalog::Catalog;
 use crate::db::Cell;
+use crate::export::{Format, Options};
 use crate::value::{HEX_ROW_BYTES, Related, Relations, folded, hex_row, pretty_json, unfolded};
 
 // The arrow keys pass over many cells, and only the one they stop at is worth a query
@@ -380,12 +381,20 @@ impl ValuePanel {
         cx.stop_propagation();
     }
 
-    fn copied(&self, cx: &Context<Self>) -> Option<String> {
-        if self.view == View::Row {
-            let (grid, _) = self.grid.as_ref()?;
-            return grid.read(cx).delegate().row_json(self.place?.row);
-        }
+    fn copy_row(&self, cx: &mut Context<Self>) -> Option<()> {
+        let (grid, _) = self.grid.as_ref()?;
+        let (columns, _, rows) = grid.read(cx).delegate().only_row(self.place?.row);
+        // The panel shows the hidden ones too
+        let every = (0..columns.len()).collect();
+        let exporter = self.tab.as_ref()?.exporter(cx);
+        exporter.update(cx, |exporter, cx| {
+            exporter.copy(Options::new(Format::JsonLines), (columns, every, rows), cx);
+        });
 
+        Some(())
+    }
+
+    fn copied(&self) -> Option<String> {
         // Half a value must not pass for the whole one
         match &self.content {
             Content::Null => Some(String::new()),
@@ -431,7 +440,9 @@ impl ValuePanel {
                         .tooltip("Copy")
                         .disabled(!can_copy)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(text) = this.copied(cx) {
+                            if this.view == View::Row {
+                                this.copy_row(cx);
+                            } else if let Some(text) = this.copied() {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                             }
                         })),
