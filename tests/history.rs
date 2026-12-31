@@ -261,6 +261,42 @@ fn a_command_with_a_password_is_not_stored() {
             "/*!50000 create user ann identified by 'hunter2' */",
         ),
         (Engine::MySql, "change master to master_password='hunter2'"),
+        (
+            Engine::MySql,
+            "insert into users (name, password) values ('ann', 'x')\nset password = 'hunter2'",
+        ),
+        (
+            Engine::MySql,
+            "insert into users (name, password) values ('ann', 'x')\nchange master to master_password='hunter2'",
+        ),
+        (
+            Engine::MySql,
+            "insert into users set password = 'x'\nset password = 'hunter2'",
+        ),
+        (
+            Engine::Postgres,
+            "insert into users (name, password) values ('ann', 'x')\nselect set_password(1, 'hunter2')",
+        ),
+        (
+            Engine::Postgres,
+            "insert into users (password) select 'x'\nset password = 'hunter2'",
+        ),
+        (
+            Engine::Sqlite,
+            "insert into users (name, password) values ('ann', 'x')\npragma key = 'hunter2'",
+        ),
+        (
+            Engine::Sqlite,
+            "insert into users (name, password) values ('ann', 'x')\nattach 'shop.db' as shop key 'hunter2'",
+        ),
+        (
+            Engine::Sqlite,
+            "create table t (id int)\npragma key = 'hunter2'",
+        ),
+        (
+            Engine::MySql,
+            "create table users (id int, password text)\nset password = 'hunter2'",
+        ),
         (Engine::Sqlite, "pragma key = 'hunter2'"),
         (Engine::Sqlite, "attach 'shop.db' as shop key 'hunter2'"),
         (Engine::Sqlite, "update users set password = \"hunter2\""),
@@ -300,6 +336,8 @@ fn a_password_column_alone_is_no_password() {
         "insert into users (\"password\") values (crypt('x1', gen_salt('bf')))",
         "create table users (id int, password text default 'x1')",
         "insert into users set name = 'ann', password = 'x1'",
+        "insert into users (id, password) values (1, 'x1'), (2, 'x2') on conflict do nothing",
+        "insert into users (password) values ('x1') returning id",
         "create table users (id int, password text not null, role text default 'user')",
         "-- who has no password yet\nselect * from users where password is null",
         "update orders set status = 'paid' where id = 7",

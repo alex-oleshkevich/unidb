@@ -55,6 +55,24 @@ const SECRETS: [&str; 8] = [
     "authentication_string",
 ];
 const WRITES: [&str; 5] = ["insert", "update", "delete", "merge", "replace"];
+// What may follow the brackets of "values" in the same insert
+const AFTER_VALUES: [&str; 13] = [
+    "values",
+    "value",
+    "row",
+    "as",
+    "on",
+    "conflict",
+    "do",
+    "nothing",
+    "duplicate",
+    "key",
+    "update",
+    "where",
+    "returning",
+];
+// Words that start another command, when a ";" is missing before it
+const STARTS: [&str; 6] = ["alter", "create", "grant", "change", "pragma", "attach"];
 const READS: [&str; 6] = ["select", "table", "values", "show", "describe", "desc"];
 
 // Kept on this computer and never read from a project file
@@ -463,8 +481,10 @@ struct Seen<'a> {
     writes: bool,
     inserts: bool,
     updates: bool,
-    // "alter" or "create" further on: a ";" is missing before another command
     has_second: bool,
+    depth: usize,
+    has_values: bool,
+    names_key: bool,
     // The columns of an insert stand between the first "(" and the values, or before "=" after "set"
     opened: bool,
     has_set: bool,
@@ -530,19 +550,25 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
         let after_symbol = std::mem::replace(&mut follows_symbol, false);
         let is_value = match token {
             Token::Word(word) => {
-                seen.has_second |=
-                    !seen.words.is_empty() && is_one_of(word, &["alter", "create", "grant"]);
+                let is_set = is_one_of(word, &["set"]);
+                seen.has_second |= !seen.words.is_empty() && is_one_of(word, &STARTS)
+                    || is_set && (seen.has_set || seen.past_columns)
+                    || seen.has_values && seen.depth == 0 && !is_one_of(word, &AFTER_VALUES);
+                seen.has_values |= seen.depth == 0 && is_one_of(word, &["values", "value"]);
+                // Any column name can follow
+                seen.has_values &= !is_one_of(word, &["returning"]);
+                seen.names_key |= is_one_of(word, &["pragma", "attach"]);
                 if seen.words.len() < 2 {
                     seen.words.push(word);
                 }
                 seen.inserts |= is_one_of(word, &["insert", "replace", "merge"]);
-                seen.has_set |= is_one_of(word, &["set"]);
+                seen.has_set |= is_set;
                 seen.writes |= is_one_of(word, &WRITES);
                 seen.updates |= is_one_of(word, &["update"]);
                 seen.past_columns |= is_one_of(word, &["values", "value", "select", "with"]);
                 // The bundled SQLite has no encryption, but the command can be typed
                 let is_key = engine == Engine::Sqlite
-                    && is_one_of(seen.words[0], &["pragma", "attach"])
+                    && seen.names_key
                     && is_one_of(word, &["key", "rekey", "hexkey", "hexrekey"]);
                 let is_secret = is_key || is_secret_name(word);
                 seen.has_key |= is_key;
@@ -555,6 +581,11 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
             }
             Token::Symbol(_) => {
                 seen.opened |= text == "(";
+                match text {
+                    "(" => seen.depth += 1,
+                    ")" => seen.depth = seen.depth.saturating_sub(1),
+                    _ => {}
+                }
                 seen.has_secret_column |=
                     text == "=" && after_name && seen.has_set && !seen.past_columns;
                 after_name = false;
