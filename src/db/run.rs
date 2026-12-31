@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
-use super::{DbError, MAX_MESSAGE_CHARS};
+use super::{DbError, MAX_MESSAGE_CHARS, quitting};
 
 pub(super) const HOLD: Duration = Duration::from_secs(30);
 const BATCH_ROWS: usize = 200;
@@ -247,6 +247,7 @@ impl Sink {
             let wanted = tokio::select! {
                 more = self.more.recv() => more.is_some(),
                 _ = self.cancelled.wait_for(|cancelled| *cancelled) => false,
+                _ = quitting() => false,
                 _ = tokio::time::sleep(self.hold) => false,
             };
             if !wanted {

@@ -30,7 +30,7 @@ use gpui_kit::component::input::ShowCompletions;
 use gpui_kit::{App, Global, KeyBinding, px, size};
 use rever_ui::Metrics;
 
-use crate::db::{Access, Password, Target, Tls};
+use crate::db::{Access, Password, Target, Tls, shut_down};
 use crate::local::{Approval, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
 use crate::secrets::{Keyring, Login, SecretError, SystemKeyring};
@@ -277,6 +277,8 @@ pub fn run(opened: Opened) -> Result<()> {
 
             windows::open(opened, cx);
         });
+
+    shut_down(runtime);
 
     Ok(())
 }

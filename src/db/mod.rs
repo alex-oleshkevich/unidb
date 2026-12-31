@@ -5,9 +5,10 @@ mod sqlite;
 mod target;
 mod tls;
 
-use std::sync::Once;
+use std::sync::{LazyLock, Once};
 use std::time::Duration;
 
+use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
@@ -24,7 +25,43 @@ pub const MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
 
 const MAX_MESSAGE_CHARS: usize = 2_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+
+static QUITTING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
+static BUSY: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+
+// A statement that runs, or the request to stop one
+struct Busy;
+
+impl Busy {
+    fn new() -> Self {
+        BUSY.send_modify(|count| *count += 1);
+        Self
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.send_modify(|count| *count -= 1);
+    }
+}
+
+// Only for the end of the program: the statements of every session are stopped, and later ones too
+pub fn shut_down(runtime: Runtime) {
+    QUITTING.send_replace(true);
+    runtime.block_on(async {
+        let mut busy = BUSY.subscribe();
+        let _ = tokio::time::timeout(QUIT_TIMEOUT, busy.wait_for(|count| *count == 0)).await;
+    });
+
+    // Dropping it would wait for a statement that did not stop in time
+    runtime.shutdown_background();
+}
+
+async fn quitting() {
+    let _ = QUITTING.subscribe().wait_for(|quitting| *quitting).await;
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
@@ -232,7 +269,8 @@ async fn perform(db: &mut Db, job: Job) {
         mut sink,
         mut cancelled,
     } = job;
-    if *cancelled.borrow() || cancelled.has_changed().is_err() {
+    let _busy = Busy::new();
+    if *cancelled.borrow() || cancelled.has_changed().is_err() || *QUITTING.borrow() {
         sink.finish(End::Cancelled).await;
         return;
     }
@@ -240,20 +278,24 @@ async fn perform(db: &mut Db, job: Job) {
     let canceller = db.canceller();
     let mut signal = cancelled.clone();
     let (done, finished) = oneshot::channel::<()>();
+    let busy = Busy::new();
     let watcher = tokio::spawn(async move {
+        let _busy = busy;
         tokio::select! {
             biased;
-            _ = finished => return,
+            Ok(()) = finished => return,
             // An error means the run's owner is gone, which stops the query too
             _ = signal.wait_for(|cancelled| *cancelled) => {}
+            _ = quitting() => {}
         }
         canceller.cancel().await;
     });
 
     let result = db.run(&sql, &mut sink).await;
 
-    let was_cancelled = *cancelled.borrow_and_update() || cancelled.has_changed().is_err();
-    drop(done);
+    let was_cancelled =
+        *cancelled.borrow_and_update() || cancelled.has_changed().is_err() || *QUITTING.borrow();
+    let _ = done.send(());
     // A cancel still on its way would hit the next statement
     let _ = watcher.await;
 
