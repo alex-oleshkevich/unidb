@@ -639,12 +639,16 @@ fn connection(stored: StoredConnection, root: &Path) -> Result<Connection> {
             )
         }
     };
-    if ssh.is_some() && stored.engine == "sqlite" {
-        bail!("the connection {name:?} in {FILE} opens a file through SSH, which unidb can not do");
-    }
-
     let target = match stored.engine.as_str() {
-        "sqlite" => Target::Sqlite(root.join(stored.path.with_context(|| missing("path"))?)),
+        "sqlite" => {
+            let path = stored.path.with_context(|| missing("path"))?;
+            Target::Sqlite(match &ssh {
+                Some(_) => {
+                    remote_path(&path).with_context(|| format!("the connection {name:?}"))?
+                }
+                None => root.join(path),
+            })
+        }
         engine @ ("postgres" | "mysql") => {
             let ca = stored.ca.map(|ca| CertFile::new(root.join(ca)));
             let tls = match stored.tls.as_deref() {
@@ -691,6 +695,16 @@ fn connection(stored: StoredConnection, root: &Path) -> Result<Connection> {
     })
 }
 
+// A file on a server has nothing to do with the folders of this computer
+pub fn remote_path(path: &Path) -> Result<PathBuf> {
+    let is_whole = path.is_absolute() || path.starts_with("~") && path != Path::new("~");
+    if !is_whole || path.to_str().is_none_or(|path| path.contains('\0')) {
+        bail!("the path of a file on a server starts with / or ~/");
+    }
+
+    Ok(path.to_path_buf())
+}
+
 // `ssh` knows the home folder by its sign
 pub fn ssh_key(path: &Path, root: &Path) -> PathBuf {
     if path.starts_with("~") {
@@ -719,6 +733,9 @@ fn write_connection(table: &mut Table, connection: &Connection, root: &Path) -> 
     );
 
     let (path, server) = match &connection.target {
+        Target::Sqlite(path) if connection.ssh.is_some() => {
+            (Some(path.to_str().context("the path is not UTF-8")?), None)
+        }
         Target::Sqlite(path) => (Some(relative(path, root)?), None),
         Target::Postgres(server) | Target::MySql(server) => (None, Some(server)),
     };

@@ -1,0 +1,751 @@
+mod common;
+
+use std::fs;
+use std::io::{BufRead as _, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::ssh::{self, Lab, quoted};
+use common::{Seen, all, finish, to_limit};
+use rusqlite::Connection;
+use tempfile::TempDir;
+use tokio::sync::watch;
+use unidb::catalog::Catalog;
+use unidb::db::{
+    Access, CopyProgress, DbError, End, Engine, Session, Target, copy_remote, remote_folder,
+};
+use unidb::ssh::{SignIn, Tunnel};
+
+const PATIENCE: Duration = Duration::from_secs(20);
+const SHOP: &str = "
+    create table orders (id integer primary key, total numeric, note text, scan blob);
+    insert into orders values (1, 9.5, null, x'00ff'), (2, 9223372036854775807, 'é', null);
+    create view big as select id, total from orders where total > 100;
+    create table codes (code text primary key, name varchar(20)) without rowid;
+    insert into codes values ('a', cast(x'636166e9' as text));";
+const COUNT_FOREVER: &str =
+    "with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from n";
+
+fn made(script: &str) -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("made.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(script)
+        .unwrap();
+
+    (dir, path)
+}
+
+// A folder of its own on the server, which every user there may write
+fn folder(lab: &Lab, host: &str) -> String {
+    let made = lab.there(host, "d=$(mktemp -d); chmod 777 $d; echo $d", b"");
+
+    made.trim().to_string()
+}
+
+fn put(lab: &Lab, host: &str, path: &str, bytes: &[u8]) {
+    let path = quoted(path);
+    lab.there(host, &format!("cat > {path}; chmod 666 {path}"), bytes);
+}
+
+fn put_shop(lab: &Lab, host: &str) -> String {
+    let path = format!("{}/shop.db", folder(lab, host));
+    put(lab, host, &path, &fs::read(made(SHOP).1).unwrap());
+
+    path
+}
+
+async fn reach(lab: &Lab, host: &str) -> Tunnel {
+    let link = lab.link(host, SignIn::Agent, None, None);
+
+    lab.open(&link).await.unwrap()
+}
+
+async fn open(tunnel: &Tunnel, path: &str, access: Access) -> Result<Session, DbError> {
+    let target = Target::Sqlite(path.into());
+
+    Session::open_in(target, None, access, None, Some(tunnel.clone())).await
+}
+
+fn refused(result: Result<Session, DbError>) -> DbError {
+    result.err().expect("it opened")
+}
+
+async fn copy(tunnel: &Tunnel, path: &str, to: &Path) -> Result<(), DbError> {
+    let progress = watch::Sender::new(CopyProgress::default());
+
+    copy_remote(tunnel, Path::new(path), to, &progress).await
+}
+
+fn local(path: &Path, sql: &str) -> String {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+async fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !is_done() {
+        assert!(started.elapsed() < PATIENCE, "{what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+// The processes there that have the file open
+fn holders(lab: &Lab, host: &str, path: &str) -> usize {
+    let path = quoted(path);
+    let script = format!(
+        "for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -qF -- {path} && echo; done | wc -l"
+    );
+
+    lab.there(host, &script, b"").trim().parse().unwrap()
+}
+
+// A file opens over every way to sign in, whatever the shell of the user is and says first.
+// GIVEN users with sh, fish and tcsh, where the last two greet, and a host behind a jump host
+// WHEN the file is opened with a key, a passphrase and a password
+// THEN its tables, columns and rows are there
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn opens_a_file_each_way() {
+    let lab = Lab::new();
+    let locked = SignIn::Key(lab.key("locked"));
+    for host in [&lab.bastion, &lab.inner] {
+        let path = put_shop(&lab, host);
+        for (user, sign_in, secret) in [
+            ("deploy", SignIn::Agent, None),
+            ("fish", SignIn::Agent, None),
+            ("tcsh", SignIn::Password, Some("test")),
+            ("deploy", locked.clone(), Some("locked")),
+        ] {
+            let case = format!("{user}@{host} {sign_in:?}");
+            let link = lab.link(&format!("{user}@{host}"), sign_in, secret, None);
+            let tunnel = lab.open(&link).await.unwrap();
+            let session = open(&tunnel, &path, Access::ReadOnly).await.expect(&case);
+
+            let catalog = Catalog::load(&session, Engine::Sqlite).await.unwrap();
+            let names: Vec<_> = catalog.tables.iter().map(|table| &table.name).collect();
+            assert_eq!(names, ["big", "codes", "orders"], "{case}");
+            let seen = all(&session, "select count(*) from orders").await;
+            assert_eq!(seen.texts(), [["2"]], "{case}");
+        }
+    }
+}
+
+// The file looks the same from here and from there.
+// GIVEN one database opened as a local file and on the server
+// WHEN reads, writes and mistakes run on both
+// THEN the columns, their types, the cells, the counts and the errors with their place are equal
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn answers_like_a_local_file() {
+    let lab = Lab::new();
+    let (_dir, here) = made(SHOP);
+    let there = format!("{}/shop.db", folder(&lab, &lab.bastion));
+    put(&lab, &lab.bastion, &there, &fs::read(&here).unwrap());
+    let tunnel = reach(&lab, &lab.bastion).await;
+    let there = open(&tunnel, &there, Access::Write).await.unwrap();
+    let here = Session::open(Target::Sqlite(here), None, Access::Write)
+        .await
+        .unwrap();
+
+    let mut others = Vec::new();
+    for sql in [
+        "select * from orders order by id",
+        "select * from big",
+        "select * from codes",
+        "select 9223372036854775807, -9223372036854775808, 0.1, 1e16, 1e300, -0.0, 9e999, null",
+        "select '', x'', cast(x'00' as text), 'a' || char(0) || 'b', '🦀'",
+        "select printf('%.100000c', 'x'), zeroblob(100000), replace(hex(zeroblob(9000)), '0', 'é')",
+        "select cast(zeroblob(100000) || x'ff' as text)",
+        "select id from orders where 0",
+        "select totl from orders",
+        "select * from orders whre id = 1",
+        "select * from nowhere",
+        "create table more (day date, sum decimal(10, 2))",
+        "insert into more values ('2026-12-31', 1.50), ('2027-01-01', 2)",
+        "select * from more",
+        "update more set sum = 3 where day > '2027'",
+        "insert into more values ('x', 1) returning *",
+        "insert into codes values ('a', 'again')",
+        "delete from more",
+        "pragma table_info(orders)",
+        "explain query plan select * from orders",
+        "alter table more add column extra text",
+        "select * from more",
+        "drop table more",
+        "begin",
+        "delete from orders",
+        "rollback",
+        "select count(*) from orders",
+    ] {
+        let (here, there) = (all(&here, sql).await, all(&there, sql).await);
+        if format!("{there:?}") != format!("{here:?}") {
+            others.push((sql, there, here));
+        }
+    }
+
+    assert!(others.is_empty(), "{others:#?}");
+    // Each says it in the words of its library
+    for session in [&here, &there] {
+        assert!(
+            !all(session, "select 1; select 2")
+                .await
+                .error()
+                .connection_lost
+        );
+    }
+    let here = Catalog::load(&here, Engine::Sqlite).await.unwrap();
+    let there = Catalog::load(&there, Engine::Sqlite).await.unwrap();
+    assert_eq!(format!("{there:?}"), format!("{here:?}"));
+}
+
+// Nothing typed on a read-only connection changes a file of the server.
+// GIVEN a file that the user there may write, opened read-only
+// WHEN each statement that writes, attaches a file or lifts the mode is run
+// THEN every one is refused, the file has the same bytes and nothing new is beside it
+// AND the same delete works when writing is allowed
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn read_only_refuses_every_way_to_write() {
+    let lab = Lab::new();
+    let host = &lab.bastion;
+    let path = put_shop(&lab, host);
+    let other = path.replace("shop.db", "other.db");
+    let state = format!("cd {}; ls; cksum shop.db", path.replace("/shop.db", ""));
+    let before = lab.there(host, &state, b"");
+    let tunnel = reach(&lab, host).await;
+    let session = open(&tunnel, &path, Access::ReadOnly).await.unwrap();
+
+    for sql in [
+        "delete from orders",
+        "/* select */ delete from orders",
+        "with gone as (select 1) delete from orders",
+        "delete from orders returning id",
+        "drop table orders",
+        "create table t (a)",
+        &format!("attach '{other}' as other"),
+        &format!("attach '{other}' || '' as other"),
+        &format!("attach 'file:{path}?mode=rwc' as other"),
+        &format!("vacuum into '{other}'"),
+        "vacuum",
+        "pragma query_only = off",
+        "pragma journal_mode = wal",
+        "pragma user_version = 7",
+        "pragma writable_schema(1)",
+        "select 1; delete from orders",
+        &format!("select writefile('{other}', 'x')"),
+        "select load_extension('/tmp/x')",
+        "select fts3_tokenizer('x', x'00')",
+    ] {
+        // Twice, for Python keeps what it has prepared
+        for _ in 0..2 {
+            let seen = all(&session, sql).await;
+            assert!(matches!(seen.end, Some(End::Failed(_))), "{sql}: {seen:?}");
+        }
+    }
+    assert_eq!(lab.there(host, &state, b""), before);
+    drop(session);
+
+    let session = open(&tunnel, &path, Access::Write).await.unwrap();
+    let seen = all(&session, "delete from orders").await;
+    assert_eq!(seen.end, Some(End::Complete { affected: Some(2) }));
+}
+
+// Stop reaches a query that says nothing, and only that one.
+// GIVEN a count that never ends, and a list that never ends
+// WHEN each is stopped
+// THEN each ends as cancelled within two seconds, and the same session runs the next query
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn stop_reaches_the_server() {
+    let lab = Lab::new();
+    let path = put_shop(&lab, &lab.bastion);
+    let tunnel = reach(&lab, &lab.bastion).await;
+    let session = open(&tunnel, &path, Access::ReadOnly).await.unwrap();
+
+    let mut run = session.run(COUNT_FOREVER, 10);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stopped = Instant::now();
+    run.cancel();
+    assert_eq!(finish(&mut run).await.end, Some(End::Cancelled));
+    assert!(stopped.elapsed() < Duration::from_secs(2));
+
+    let list = COUNT_FOREVER.replace("count(*)", "i");
+    let mut run = session.run(&list, 500);
+    assert_eq!(to_limit(&mut run).await, 500);
+    run.more(70);
+    assert_eq!(to_limit(&mut run).await, 70);
+    run.cancel();
+    assert_eq!(finish(&mut run).await.end, Some(End::Cancelled));
+
+    for _ in 0..200 {
+        let seen = all(&session, "select count(*) from orders").await;
+        assert_eq!(seen.texts(), [["2"]]);
+    }
+}
+
+// A path is a name and never a command, a pattern or an address of SQLite.
+// GIVEN files whose names hold quotes, spaces, a line break and the signs of a shell
+// WHEN each is opened, and copied from a host without python3, with fish as the shell too
+// THEN each is the right file, and nothing in its name has run
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_path_runs_nothing() {
+    let lab = Lab::new();
+    let names = [
+        "it's a \"shop\".db",
+        "$(touch pwned) `touch pwned`.db",
+        "a; touch pwned; & touch pwned | touch pwned.db",
+        "-rf.db",
+        "*.db",
+        "two\nlines\n",
+        "file?mode=rwc&vfs=x#y%41%00.db",
+        "\\back\\slash\\.db",
+        "~",
+        "é 🦀 !!.db",
+    ];
+    let out = tempfile::tempdir().unwrap();
+    for host in [&lab.bastion, &lab.plain] {
+        let dir = folder(&lab, host);
+        for (number, name) in names.iter().enumerate() {
+            let script = format!("create table t (a); insert into t values ('{number}')");
+            let bytes = fs::read(made(&script).1).unwrap();
+            put(&lab, host, &format!("{dir}/{name}"), &bytes);
+        }
+        for user in ["deploy", "fish"] {
+            let tunnel = reach(&lab, &format!("{user}@{host}")).await;
+            for (number, name) in names.iter().enumerate() {
+                let path = format!("{dir}/{name}");
+                if host == &lab.bastion {
+                    let session = open(&tunnel, &path, Access::ReadOnly).await.unwrap();
+                    let seen = all(&session, "select a from t").await;
+                    assert_eq!(seen.texts(), [[number.to_string()]], "{path:?}");
+                }
+                let to = out.path().join("copy.db");
+                copy(&tunnel, &path, &to).await.unwrap();
+                assert_eq!(local(&to, "select a from t"), number.to_string());
+            }
+        }
+        let found = lab.there(
+            host,
+            "find / -name '*pwned' -type f 2>/dev/null || true",
+            b"",
+        );
+        assert_eq!(found, "");
+    }
+}
+
+// A server can answer anything.
+// GIVEN a user whose python3 is a script of somebody else
+// WHEN it greets without end, sends lengths, texts and names that are not true, or is silent
+// THEN each is an error in time, short and without control characters
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_hostile_server_gets_an_error() {
+    let lab = Lab::new();
+    let host = format!("liar@{}", lab.bastion);
+    let tunnel = reach(&lab, &host).await;
+    let is = |script: &str| {
+        let script = format!("#!/bin/sh\n{script}\n");
+        let place = "cat > bin/new; chmod +x bin/new; mv bin/new bin/python3";
+        lab.there(&host, place, script.as_bytes());
+    };
+    let message = |json: &str| {
+        let len: String = (json.len() as u32)
+            .to_be_bytes()
+            .iter()
+            .map(|byte| format!("\\{byte:03o}"))
+            .collect();
+        format!("printf 'J{len}%s' {}", quoted(json))
+    };
+    let columns = message(r#"{"columns": {"names": ["a"], "writes": false, "schema": null}}"#);
+    let opened = format!("echo unidb-ready; {}", message(r#""opened""#));
+
+    for script in [
+        "yes",
+        "echo hello",
+        "printf '\\033[31mred\\007' >&2; exit 1",
+        "echo unidb-ready; yes",
+        "echo unidb-ready; printf 'J\\377\\377\\377\\377'; yes",
+        "echo unidb-ready; printf 'J\\000\\000\\000\\004nope'; sleep 60",
+        &format!(
+            "echo unidb-ready; {}",
+            message(&format!(
+                r#"{{"failed": {{"message": "\u001b[31m{}", "code": "1"}}}}"#,
+                "x".repeat(100_000)
+            ))
+        ),
+        &format!("echo unidb-ready; {}", message(r#"{"size": 1}"#)),
+    ] {
+        is(script);
+        let started = Instant::now();
+        let error = refused(open(&tunnel, "/x", Access::ReadOnly).await);
+        assert!(started.elapsed() < PATIENCE, "{script}");
+        assert!(error.message.chars().count() <= 2_000, "{script}");
+        assert!(!error.message.contains('\u{1b}'), "{script}: {error}");
+    }
+
+    for answer in [
+        "yes".to_string(),
+        "printf 'Rn'; sleep 60".to_string(),
+        format!(
+            "{columns}; printf 'Rt\\377\\377\\377\\377\\377\\377\\377\\377\\377\\377\\377\\377'"
+        ),
+        format!(
+            "{columns}; printf 'Rt\\000\\000\\000\\000\\000\\000\\000\\001\\000\\000\\000\\002ab'"
+        ),
+        format!("{columns}; printf 'Rx'; yes"),
+        format!("{columns}; {columns}; yes"),
+        message(r#"{"columns": {"names": [], "writes": false, "schema": null}}"#),
+        format!("{columns}; exit"),
+        message(r#""pong""#),
+    ] {
+        is(&format!("{opened}; {answer}"));
+        let session = open(&tunnel, "/x", Access::ReadOnly).await.unwrap();
+        let seen = tokio::time::timeout(PATIENCE, all(&session, "select 1")).await;
+        let seen: Seen = seen.expect(&answer);
+        assert!(seen.error().connection_lost, "{answer}: {seen:?}");
+    }
+
+    // A schema of the server builds nothing here but tables
+    let target = lab.dir.path().join("made");
+    let evil = format!(
+        r#"{{"columns": {{"names": ["a"], "writes": false, "schema": [
+            "create table t (a cake)", "attach '{0}' as x", "create table x as select 1",
+            "vacuum into '{0}'", "create table é", "create view v as select load_extension('x')"
+        ]}}}}"#,
+        target.display()
+    );
+    is(&format!(
+        "{opened}; {}; printf 'Rn'; {}",
+        message(&evil),
+        message(r#"{"end": {"affected": null}}"#)
+    ));
+    let session = open(&tunnel, "/x", Access::ReadOnly).await.unwrap();
+    let seen = all(&session, "select a from t").await;
+    assert_eq!(seen.columns[0].type_name, "cake", "{seen:?}");
+    assert!(!target.exists());
+
+    let mut files: Vec<_> = ["../up", "a/b", "..", "", "red\u{1b}", "good.db"]
+        .map(|name| serde_json::json!([true, name]))
+        .into();
+    files.extend((0..3_000).map(|number| serde_json::json!([true, format!("f{number}")])));
+    let list = serde_json::json!({"files": {"dir": "/", "found": files, "is_cut": false}});
+    is(&format!("echo unidb-ready; {}", message(&list.to_string())));
+    let found = remote_folder(&tunnel, "/").await.unwrap();
+    assert_eq!(found.files[0].name, "good.db");
+    assert!(found.files.len() < 1_000 && found.is_cut);
+}
+
+// Without python3 the file can not be opened, and says so; a copy can be had.
+// GIVEN a host without python3, and a file whose last rows are only in its WAL
+// WHEN it is opened, and then copied
+// THEN the error names what is missing and is no lost connection to retry
+// AND the copy is one file with every row, and what was asked for is not there does not appear
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn without_python_there_is_a_copy() {
+    let lab = Lab::new();
+    let (_dir, live) = made("pragma journal_mode = wal");
+    let conn = Connection::open(&live).unwrap();
+    conn.execute_batch("create table t (a); insert into t values ('in the wal')")
+        .unwrap();
+    let path = format!("{}/shop.db", folder(&lab, &lab.plain));
+    put(&lab, &lab.plain, &path, &fs::read(&live).unwrap());
+    let wal = fs::read(live.with_file_name("made.db-wal")).unwrap();
+    assert!(!wal.is_empty());
+    put(&lab, &lab.plain, &format!("{path}-wal"), &wal);
+    let tunnel = reach(&lab, &lab.plain).await;
+
+    let error = refused(open(&tunnel, &path, Access::ReadOnly).await);
+    assert!(error.is_without_python(), "{error:?}");
+    assert_eq!(error.message, format!("No python3 on {}", lab.plain));
+    assert!(
+        remote_folder(&tunnel, "/")
+            .await
+            .err()
+            .unwrap()
+            .is_without_python()
+    );
+
+    let out = tempfile::tempdir().unwrap();
+    let to = out.path().join("shop copy.db");
+    copy(&tunnel, &path, &to).await.unwrap();
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
+    assert_eq!(local(&to, "select a from t"), "in the wal");
+    assert_eq!(local(&to, "pragma journal_mode"), "delete");
+
+    let missing = out.path().join("missing.db");
+    let error = copy(&tunnel, "/nowhere.db", &missing).await.unwrap_err();
+    assert!(error.message.contains("no file at"), "{error}");
+    assert!(!missing.exists());
+}
+
+const FILL: &str = "
+    create table t (a integer, b text);
+    with recursive n(i) as (select 1 union all select i + 1 from n where i < 20000)
+    insert into t select 0, printf('%.200c', 'x') from n;";
+const IS_WHOLE: &str = "select min(a) = max(a) and count(*) = 20000 from t";
+
+// A copy is the database at one moment, whoever writes to it meanwhile.
+// GIVEN a program there that changes every row in one transaction after another, in both journals
+// WHEN the file is copied several times, with python3 and without it
+// THEN in every copy all rows are of the same transaction
+// AND without python3 a file that never stands still gives an honest error and no copy
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_copy_is_of_one_moment() {
+    let lab = Lab::new();
+    let out = tempfile::tempdir().unwrap();
+    let to = out.path().join("copy.db");
+    // The pause is only for the host where nobody can hold the file still
+    for (host, pause, is_possible) in [
+        (&lab.bastion, "0", true),
+        (&lab.plain, "4", true),
+        (&lab.plain, "0", false),
+    ] {
+        for journal in ["delete", "wal"] {
+            let case = format!("{host} {journal} {pause}");
+            let path = format!("{}/busy.db", folder(&lab, host));
+            let script = format!("pragma journal_mode = {journal}; {FILL}");
+            put(&lab, host, &path, &fs::read(made(&script).1).unwrap());
+            // Ends by itself, whatever happens to the test
+            let writer = format!(
+                "while :; do \
+                 echo 'pragma busy_timeout = 5000; pragma synchronous = off; update t set a = a + 1;'; \
+                 [ {pause} = 0 ] || sleep {pause}; done | timeout 60 sqlite3 {path}"
+            );
+            let start = format!(
+                "nohup sh -c {} </dev/null >/dev/null 2>&1 &",
+                quoted(&writer)
+            );
+            lab.there(host, &start, b"");
+            let tunnel = reach(&lab, host).await;
+
+            if is_possible {
+                let mut last = String::new();
+                for _ in 0..3 {
+                    copy(&tunnel, &path, &to).await.expect(&case);
+                    assert_eq!(
+                        local(&to, &format!("select ({IS_WHOLE}) || ''")),
+                        "1",
+                        "{case}"
+                    );
+                    last = local(&to, "select max(a) || '' from t");
+                }
+                assert_ne!(last, "0", "{case}: nobody wrote");
+            } else {
+                let error = copy(&tunnel, &path, &to).await.unwrap_err();
+                assert!(
+                    error.message.starts_with("No whole copy"),
+                    "{case}: {error}"
+                );
+                assert!(!to.exists());
+            }
+            lab.there(host, "pkill -x sqlite3 || true", b"");
+            let _ = fs::remove_file(&to);
+            assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0, "{case}");
+        }
+    }
+}
+
+// A copy that is cut off leaves nothing here or there, and what was at the place stays.
+// GIVEN a large file, and an older copy at the chosen place
+// WHEN ssh is killed in the middle, and when the user gives up in the middle
+// THEN the older copy is as it was, with nothing beside it, and no file is left there
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_cut_copy_leaves_nothing() {
+    let lab = Lab::new();
+    for host in [&lab.bastion, &lab.plain] {
+        let path = format!("{}/large.db", folder(&lab, host));
+        let large = "create table t (a); insert into t values (zeroblob(40000000)),
+            (zeroblob(40000000)), (zeroblob(40000000))";
+        put(&lab, host, &path, &fs::read(made(large).1).unwrap());
+        let out = tempfile::tempdir().unwrap();
+        let to = out.path().join("copy.db");
+        fs::write(&to, "older").unwrap();
+        for is_killed in [true, false] {
+            let tunnel = reach(&lab, host).await;
+            let (progress, mut seen) = watch::channel(CopyProgress::default());
+            let copying = tokio::spawn({
+                let (path, to) = (PathBuf::from(&path), to.clone());
+                async move { copy_remote(&tunnel, &path, &to, &progress).await }
+            });
+            seen.wait_for(|progress| progress.done > 0).await.unwrap();
+            if is_killed {
+                lab.kill(host);
+                assert!(copying.await.unwrap().is_err());
+            } else {
+                copying.abort();
+                assert!(copying.await.is_err());
+            }
+            assert_eq!(fs::read_to_string(&to).unwrap(), "older");
+            assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
+            wait_until("the file is still read", || holders(&lab, host, &path) == 0).await;
+            let left = lab.there(host, "find /var/tmp /tmp -name 'unidb-*' || true", b"");
+            assert_eq!(left, "");
+        }
+    }
+}
+
+const HOLD: &str = "UNIDB_TEST_HOLD";
+
+fn write_forever() -> String {
+    format!("update orders set note = ({COUNT_FOREVER})")
+}
+
+fn can_write(lab: &Lab, host: &str, path: &str) -> bool {
+    let program = "import sqlite3, sys; db = sqlite3.connect(sys.argv[1], timeout=0); \
+                   db.execute('begin immediate'); print('yes')";
+    let script = format!(
+        "python3 -c {} {} 2>/dev/null || true",
+        quoted(program),
+        quoted(path)
+    );
+
+    lab.there(host, &script, b"") == "yes\n"
+}
+
+// Whatever ends the session, nothing there holds the file.
+// GIVEN a write that never ends, so that the database is locked
+// WHEN the tab is closed, ssh is killed, or the whole program is killed with SIGKILL
+// THEN the program there is gone, the rows are as they were and another one can write
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn nothing_holds_the_file_afterwards() {
+    if let Ok(what) = std::env::var(HOLD) {
+        hold(&what).await;
+    }
+
+    let lab = Lab::new();
+    let host = &lab.inner;
+    let path = put_shop(&lab, host);
+    let locked = "nothing is locked";
+    let is_free = || holders(&lab, host, &path) == 0;
+
+    // The tree uses the same tunnel on
+    let tunnel = reach(&lab, host).await;
+    let session = open(&tunnel, &path, Access::Write).await.unwrap();
+    let run = session.run(write_forever(), 10);
+    wait_until(locked, || !can_write(&lab, host, &path)).await;
+    assert_eq!(holders(&lab, host, &path), 1);
+    drop((session, run));
+    wait_until("held after the tab", is_free).await;
+    assert!(can_write(&lab, host, &path));
+
+    let session = open(&tunnel, &path, Access::Write).await.unwrap();
+    let mut run = session.run(write_forever(), 10);
+    wait_until(locked, || !can_write(&lab, host, &path)).await;
+    lab.kill(host);
+    let seen = finish(&mut run).await;
+    assert!(seen.error().connection_lost, "{seen:?}");
+    wait_until("held after ssh", is_free).await;
+    assert!(can_write(&lab, host, &path));
+
+    let mut program = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "nothing_holds_the_file_afterwards"])
+        .args(["--include-ignored", "--nocapture"])
+        .env(HOLD, format!("{host} {} {path}", lab.config().display()))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(program.stdout.take().unwrap()).lines();
+    let is_ready = lines
+        .map_while(Result::ok)
+        .any(|line| line.contains("READY"));
+    assert!(is_ready);
+    wait_until(locked, || !can_write(&lab, host, &path)).await;
+    program.kill().unwrap();
+    program.wait().unwrap();
+    wait_until("held after the program", is_free).await;
+    assert!(can_write(&lab, host, &path));
+
+    let session = open(&reach(&lab, host).await, &path, Access::ReadOnly).await;
+    let seen = all(&session.unwrap(), "select count(note) from orders").await;
+    assert_eq!(seen.texts(), [["1"]]);
+}
+
+async fn hold(what: &str) -> ! {
+    let parts: Vec<&str> = what.splitn(3, ' ').collect();
+    let link = ssh::link_to(parts[0], SignIn::Agent, None, None);
+    let keyring: Arc<dyn unidb::secrets::Keyring> = Arc::new(ssh::NoKeyring);
+    let tool = ssh::tool_at(parts[1].into());
+    let tunnel = link.tunnel(&tool, &keyring).await.unwrap();
+    let session = open(&tunnel, parts[2], Access::Write).await.unwrap();
+    let _run = session.run(write_forever(), 10);
+    println!("READY");
+    std::future::pending().await
+}
+
+// A server that allows one session says so, and the first tab goes on.
+// GIVEN a user with "MaxSessions 1"
+// WHEN a second tab opens the file
+// THEN its error names the limit, and the first tab still answers
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn names_the_limit_of_sessions() {
+    let lab = Lab::new();
+    let path = put_shop(&lab, &lab.bastion);
+    let tunnel = reach(&lab, &format!("few@{}", lab.bastion)).await;
+    let first = open(&tunnel, &path, Access::ReadOnly).await.unwrap();
+
+    let error = refused(open(&tunnel, &path, Access::ReadOnly).await);
+
+    assert!(
+        error.message.contains("allows no more SSH sessions"),
+        "{error}"
+    );
+    assert_eq!(all(&first, "select 1").await.texts(), [["1"]]);
+}
+
+// The files of the server are looked through, and only so many of them.
+// GIVEN a folder with a folder, files with odd names, and one with 1,500 files
+// WHEN each is listed
+// THEN folders come first, a name with a line break is left out, and 1,000 of the many are shown
+// AND a folder that is not there is an error
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn lists_a_folder() {
+    let lab = Lab::new();
+    let host = &lab.bastion;
+    let dir = folder(&lab, host);
+    let script = format!(
+        "cd {dir}; mkdir z many; touch a.db \"it's \\$(x).db\" .hidden \"$(printf 'a\\nb')\"; \
+         cd many; seq 1500 | xargs touch"
+    );
+    lab.there(host, &script, b"");
+    let tunnel = reach(&lab, host).await;
+
+    let found = remote_folder(&tunnel, &dir).await.unwrap();
+    let names: Vec<_> = found
+        .files
+        .iter()
+        .map(|file| (file.is_folder, file.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (true, "many"),
+            (true, "z"),
+            (false, ".hidden"),
+            (false, "a.db"),
+            (false, "it's $(x).db"),
+        ]
+    );
+    assert!(!found.is_cut);
+
+    let many = remote_folder(&tunnel, &format!("{dir}/many"))
+        .await
+        .unwrap();
+    assert_eq!((many.files.len(), many.is_cut), (1_000, true));
+    assert_eq!(
+        remote_folder(&tunnel, "").await.unwrap().path,
+        "/home/deploy/"
+    );
+    let error = remote_folder(&tunnel, "/nowhere").await.err().unwrap();
+    assert!(!error.connection_lost, "{error:?}");
+}

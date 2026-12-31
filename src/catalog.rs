@@ -422,20 +422,24 @@ const SQLITE: Queries = Queries {
     current_schema: "select 'main'",
     columns: "select 'main', t.name, t.type, null, c.name, lower(c.type),
        case when c.\"notnull\" = 0 and c.pk = 0 then 1 else 0 end,
-       nullif(c.pk, 0), null, (select l.wr = 0 and l.type <> 'view' from pragma_table_list(t.name) l), null,
+       nullif(c.pk, 0), null, -- Older SQLite has no pragma_table_list. Only a table without a rowid has a primary key
+       -- whose index does not lead to one
+       t.type = 'table' and not exists (select 1 from pragma_index_list(t.name) i
+         where i.origin = 'pk' and not exists (
+           select 1 from pragma_index_xinfo(i.name) x where x.cid = -1)), null,
        case when c.hidden in (2, 3) then 'computed' end, null,
        exists (select 1 from pragma_table_xinfo(t.name) h where h.hidden = 1)
-from sqlite_schema t left join pragma_table_xinfo(t.name) c on c.hidden <> 1
+from sqlite_master t left join pragma_table_xinfo(t.name) c on c.hidden <> 1
 where t.type in ('table', 'view') and t.name not like 'sqlite\\_%' escape '\\'
 order by t.name, c.cid",
     // A foreign key without a column list points at the target's primary key.
     // No pragma tells the collation of a column
     foreign_keys: "select k.id, 'main', k.name, k.own, 'main', k.target, k.target_column,
-       (select max(instr(lower(s.sql), 'collate') > 0) from sqlite_schema s
+       (select max(instr(lower(s.sql), 'collate') > 0) from sqlite_master s
          where s.type = 'table' and s.name collate nocase in (k.name, k.target))
 from (select f.id, f.seq, t.name, f.\"from\" as own, f.\"table\" as target,
         coalesce(f.\"to\", (select p.name from pragma_table_info(f.\"table\") p where p.pk = f.seq + 1), '') as target_column
-      from sqlite_schema t join pragma_foreign_key_list(t.name) f
+      from sqlite_master t join pragma_foreign_key_list(t.name) f
       where t.type = 'table') k
 order by k.name, k.id, k.seq",
     functions: None,

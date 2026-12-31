@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -53,6 +54,8 @@ pub struct Lab {
     pub dir: TempDir,
     pub bastion: String,
     pub inner: String,
+    // Has no python3
+    pub plain: String,
     // Asks for a passphrase in the words of the ssh of the user
     pub liar: String,
     agent: Child,
@@ -72,7 +75,7 @@ impl Lab {
             LABS.fetch_add(1, Ordering::SeqCst)
         );
         let (bastion, inner) = (format!("bastion-{id}"), format!("inner-{id}"));
-        let liar = format!("liar-{id}");
+        let (plain, liar) = (format!("plain-{id}"), format!("liar-{id}"));
         let address = server("UNIDB_TEST_SSH");
         let (host, port) = address.rsplit_once(':').unwrap();
         for name in ["open", "locked"] {
@@ -85,6 +88,7 @@ impl Lab {
             format!(
                 "{extra}\nHost {bastion}\n  HostName {host}\n  Port {port}\n\
                  Host {inner}\n  HostName inner\n  ProxyJump {bastion}\n\
+                 Host {plain}\n  HostName plain\n  ProxyJump {bastion}\n\
                  Host {liar}\n  HostName 127.0.0.1\n  Port 2200\n  ProxyJump {bastion}\n\
                  Host *\n  User deploy\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile none\n  \
                  IdentityFile none\n  IdentityAgent {}\n",
@@ -117,6 +121,7 @@ impl Lab {
             dir,
             bastion,
             inner,
+            plain,
             liar,
             agent: running,
         };
@@ -144,7 +149,7 @@ impl Lab {
         let (host, port) = address.rsplit_once(':').unwrap();
         fs::write(
             self.known(),
-            format!("[{host}]:{port} {key}inner {key}[127.0.0.1]:2200 {key}"),
+            format!("[{host}]:{port} {key}inner {key}plain {key}[127.0.0.1]:2200 {key}"),
         )
         .unwrap();
     }
@@ -176,6 +181,24 @@ impl Lab {
     pub async fn open(&self, link: &Link) -> Result<Tunnel, SshError> {
         let keyring: Arc<dyn Keyring> = Arc::new(NoKeyring);
         link.tunnel(&self.tool(), &keyring).await
+    }
+
+    // What `sh` says there, apart from the ssh that is tested
+    pub fn there(&self, host: &str, script: &str, input: &[u8]) -> String {
+        let mut child = Command::new("ssh")
+            .arg("-F")
+            .arg(self.config())
+            .args([host, "exec /bin/sh -c"])
+            .arg(quoted(script))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{script}");
+
+        String::from_utf8(output.stdout).unwrap()
     }
 
     pub fn processes(&self, name: &str) -> Vec<String> {
@@ -223,6 +246,10 @@ impl Drop for Lab {
         let _ = self.agent.kill();
         let _ = self.agent.wait();
     }
+}
+
+pub fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 fn certs() -> PathBuf {

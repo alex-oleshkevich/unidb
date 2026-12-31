@@ -164,6 +164,10 @@ impl Builder<'_> {
         let engine = entry.connection.target.engine();
         if let Some(row) = self.rows.get_mut(&row_id) {
             row.engine = Some(engine);
+            let ssh = entry.connection.ssh.as_ref();
+            row.detail = ssh
+                .filter(|_| engine == Engine::Sqlite)
+                .map(|ssh| ssh.host().into());
             row.is_production = entry.connection.kind == ConnectionKind::Production;
             // A server that answers with a refusal is not offline
             row.is_offline = entry

@@ -367,6 +367,11 @@ impl Sink {
         *self.cancel_sent.borrow() || self.leaving.is_set()
     }
 
+    // The cap of a cell, and what is left for those that are longer
+    pub fn room(&self) -> (usize, usize) {
+        (self.cell_bytes, self.long.0.left.load(Ordering::Relaxed))
+    }
+
     // How many bytes of a value to keep
     pub fn cap(&mut self, len: usize) -> usize {
         let whole = len.min(MAX_VALUE_BYTES);

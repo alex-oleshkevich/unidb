@@ -8,6 +8,7 @@ use std::fmt;
 use std::net::Ipv6Addr;
 use std::path::PathBuf;
 
+pub(crate) use askpass::plain;
 pub use askpass::{Asks, Question, QuestionKind, SOCKET, ask_program};
 pub use hosts::hosts;
 pub use link::Link;

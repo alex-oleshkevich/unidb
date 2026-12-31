@@ -4,7 +4,7 @@ set -euo pipefail
 # In the repository, where the container of scripts/cargo.sh finds them too
 mkdir -p target
 certs=$(mktemp -d "$PWD/target/certs-XXXXXX")
-sshd=(unidb-test-bastion unidb-test-inner)
+sshd=(unidb-test-bastion unidb-test-inner unidb-test-plain)
 cleanup() {
     docker rm -f unidb-test-postgres unidb-test-mysql "${sshd[@]}" >/dev/null 2>&1 || true
     docker network rm unidb-test >/dev/null 2>&1 || true
@@ -33,11 +33,13 @@ for name in unidb-test-postgres unidb-test-mysql; do
     docker start "$name" >/dev/null
 done
 
-# "inner" is reached only through "bastion"
+# "inner" and "plain", which has no python3, are reached only through "bastion"
 docker create --name unidb-test-bastion --memory 128m --network unidb-test --network-alias bastion \
     -p 127.0.0.1::22 unidb-test-sshd >/dev/null
 docker create --name unidb-test-inner --memory 128m --network unidb-test --network-alias inner \
     unidb-test-sshd >/dev/null
+docker create --name unidb-test-plain --memory 128m --network unidb-test --network-alias plain \
+    -e WITHOUT_PYTHON=1 unidb-test-sshd >/dev/null
 for name in "${sshd[@]}"; do
     docker cp -q "$certs/sshd" "$name:/keys"
     docker start "$name" >/dev/null

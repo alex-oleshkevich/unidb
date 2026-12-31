@@ -38,6 +38,10 @@ pub struct Tunnel(Arc<Inner>);
 
 struct Inner {
     dir: PathBuf,
+    // As the user calls it
+    host: String,
+    // Of the processes that end with the tunnel
+    group: i32,
     destination: Destination,
     host_key: Option<String>,
     signed_in_after: Duration,
@@ -265,6 +269,7 @@ impl Tunnel {
         };
         let host_key = log.said().known.take().map(|(_, kind)| kind);
         let in_use = watch::Sender::new(());
+        let group = watchdog.group;
         let (told, broken) = watch::channel(None);
         tokio::spawn(watch_over(
             child,
@@ -277,6 +282,8 @@ impl Tunnel {
 
         let tunnel = Self(Arc::new(Inner {
             dir: path,
+            host: ssh.host(),
+            group,
             destination: resolved.destination,
             host_key,
             signed_in_after: started.elapsed().saturating_sub(waited),
@@ -292,6 +299,10 @@ impl Tunnel {
 
     pub fn destination(&self) -> &Destination {
         &self.0.destination
+    }
+
+    pub fn host(&self) -> &str {
+        &self.0.host
     }
 
     // ED25519, when `ssh` named it
@@ -374,13 +385,39 @@ impl Tunnel {
         Ok(socket)
     }
 
+    // `ssh` hands the command to a shell on the server, so it is a constant of this program, and
+    // what the user or a file names goes through the input
+    pub(crate) fn run(&self, command: &'static str) -> Result<Child, SshError> {
+        let failed = |text: String| SshError {
+            step: Step::Database,
+            text,
+        };
+        if let Some(reason) = self.broken() {
+            return Err(failed(reason));
+        }
+
+        Command::new("ssh")
+            .args(["-F", "none", "-S"])
+            .arg(self.0.dir.join("control"))
+            // Without the control socket it would look for a host of the name below
+            .args(["-T", "-o", "ControlMaster=no", "-o", "ProxyCommand=false"])
+            .args(["-o", "BatchMode=yes", "tunnel", command])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(self.0.group)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| failed(format!("cannot start ssh: {error}")))
+    }
+
     // To tell a refusal that comes later from the ones before
     pub(crate) fn refusals(&self) -> u64 {
         self.0.log.refused.borrow().0
     }
 
     // The database only sees a closed connection; why it closed, `ssh` knows
-    pub(crate) async fn reason(&self, refusals: u64, place: &str) -> Option<String> {
+    pub(crate) async fn reason(&self, refusals: u64, place: Option<&str>) -> Option<String> {
         let mut refused = self.0.log.refused.subscribe();
         let refused = async {
             let last = refused
@@ -388,8 +425,8 @@ impl Tunnel {
                 .await
                 .ok()
                 .map(|last| last.1.clone());
-            match last {
-                Some(last) => format!("{place} {last}"),
+            match last.zip(place) {
+                Some((last, place)) => format!("{place} {last}"),
                 None => std::future::pending().await,
             }
         };

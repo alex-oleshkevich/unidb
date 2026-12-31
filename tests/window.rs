@@ -3018,7 +3018,6 @@ fn only_the_palette_shows_past_commands(cx: &mut TestAppContext) {
 // GIVEN an SSH config with the host "bastion", and the form of a new connection to a server
 // WHEN "bastion" is picked from the hosts, a jump host is typed, and the connection is saved
 // THEN the project has both
-// AND a file has no such page
 #[gpui_kit::test]
 fn the_form_takes_an_ssh_host(cx: &mut TestAppContext) {
     let (root, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -3058,12 +3057,6 @@ fn the_form_takes_an_ssh_host(cx: &mut TestAppContext) {
     assert_eq!((ssh.host().as_str(), ssh.jump()), ("bastion", Some("gate")));
     // Its localhost is not this computer
     assert_eq!(connection.kind, ConnectionKind::Production);
-
-    opening.with(cx, |window, cx| window.click("new-connection", cx));
-    opening.paste("sqlite:///a.db", cx);
-    opening.with(cx, |window, _| {
-        assert!(window.try_find(("page", 1_usize)).is_none());
-    });
 }
 
 fn open_through(lab: &Lab, cx: &mut TestAppContext) -> Opening {
@@ -3254,6 +3247,93 @@ fn a_saved_connection_signs_in_again(cx: &mut TestAppContext) {
     opening.restart(cx);
 
     wait_until("not reached again", || is_reached(&opening, cx));
+}
+
+// A file on a server is picked, opened and copied without leaving the form.
+// GIVEN a file on a host with python3 and one on a host without it
+// WHEN the first is found by looking through its folder, and the connection is saved
+// THEN the tree shows the host beside it, and its table is there
+// AND for the second the test names what is missing, Save is off, and the downloaded copy becomes a
+// local connection whose name says that it is a copy
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_file_on_a_server_opens_or_is_copied(cx: &mut TestAppContext) {
+    let lab = Lab::new();
+    let file = tempfile::tempdir().unwrap().path().with_extension("db");
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.execute_batch("create table orders (id integer)")
+        .unwrap();
+    drop(conn);
+    let bytes = fs::read(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    let folders = [&lab.bastion, &lab.plain].map(|host| {
+        let folder = lab.there(host, "mktemp -d", b"").trim().to_string();
+        lab.there(host, &format!("cat > {folder}/shop.db"), &bytes);
+        folder
+    });
+    let (root, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    fs::create_dir(root.path().join("queries")).unwrap();
+    let opened = opened_at(root.path(), data.path());
+    let runtime = Runtime::new().unwrap();
+    let opening = show_through(lab.tool(), opened, root, data, runtime, cx);
+    let connections = || {
+        let project = Project::open(opening.root.path()).unwrap();
+        project.connections().to_vec()
+    };
+
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    opening.paste(&format!("sqlite://{}/none.db", folders[0]), cx);
+    opening.with(cx, |window, cx| window.click(("place", 1_usize), cx));
+    opening.type_into("SSH host", &lab.bastion, cx);
+    opening.with(cx, |window, cx| window.click("choose-file", cx));
+    wait_until("no files", || opening.sees("shop.db", cx));
+    // Up and back, by a click and by the search: the keyboard stays in the search
+    opening.with(cx, |window, cx| {
+        let up = window.find_by_label("..").bounds().center();
+        click_at(window, up, MouseButton::Left, cx);
+    });
+    let name = folders[0].trim_start_matches("/tmp/");
+    wait_until("no folder", || opening.sees(name, cx));
+    opening.with(cx, |window, cx| window.input(name, cx));
+    opening.press("enter", cx);
+    wait_until("not back", || opening.sees("shop.db", cx));
+    opening.with(cx, |window, cx| window.input("shop", cx));
+    opening.press("enter", cx);
+    assert_eq!(opening.value("File", cx), format!("{}/shop.db", folders[0]));
+    opening.with(cx, |window, cx| window.click("save", cx));
+    wait_until("not saved", || {
+        cx.run_until_parked();
+        connections().len() == 1
+    });
+    assert_eq!(connections()[0].kind, ConnectionKind::Production);
+    assert!(opening.sees(&lab.bastion, cx));
+    opening.wait_for_table("orders", cx);
+    opening.press("escape", cx);
+
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    opening.paste(&format!("sqlite://{}/shop.db", folders[1]), cx);
+    opening.with(cx, |window, cx| window.click(("place", 1_usize), cx));
+    opening.type_into("SSH host", &lab.plain, cx);
+    opening.with(cx, |window, cx| window.click("test", cx));
+    let said = steps_shown(&opening, cx);
+    assert_eq!(said[2], format!("failed: No python3 on {}", lab.plain));
+    opening.with(cx, |window, cx| window.click("save", cx));
+    cx.run_until_parked();
+    assert_eq!(connections().len(), 1);
+
+    let to = opening.data.path().join("shop copy.db");
+    opening.with(cx, |window, cx| window.click("copy-file", cx));
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| Some(to.clone()));
+    wait_until("no copy", || {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        connections().len() == 2
+    });
+    let copy = &connections()[1];
+    assert!(copy.name.ends_with(" copy"), "{}", copy.name);
+    assert!(copy.ssh.is_none());
+    assert!(to.exists());
 }
 
 // What happens behind a question of ssh does not take the keyboard from it, and what was meant for
