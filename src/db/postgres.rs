@@ -359,5 +359,6 @@ fn db_error(error: &Error, sql: &str) -> DbError {
             server.parsed_severity(),
             Some(Severity::Fatal | Severity::Panic)
         ),
+        ..DbError::default()
     }
 }
