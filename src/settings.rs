@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-const MAX_TEXT_CHARS: usize = 200;
+pub const MAX_TEXT_CHARS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -12,6 +12,8 @@ pub enum Page {
     Editor,
     Tables,
     Queries,
+    Keys,
+    Passwords,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,13 +299,17 @@ impl Setting {
             (Control::Choice(choices), Value::Text(text)) => {
                 choices.iter().any(|(name, _)| name == text)
             }
-            (Control::Text(_) | Control::Font, Value::Text(text)) => {
-                text.chars().count() <= MAX_TEXT_CHARS && !text.contains(char::is_control)
-            }
+            // Nothing in place of NULL would look like an empty text
+            (Control::Text(_), Value::Text(text)) => !text.trim().is_empty() && is_short_line(text),
+            (Control::Font, Value::Text(text)) => is_short_line(text),
             (Control::Folder, Value::Text(text)) => !text.contains('\0'),
             _ => false,
         }
     }
+}
+
+fn is_short_line(text: &str) -> bool {
+    text.chars().count() <= MAX_TEXT_CHARS && !text.contains(char::is_control)
 }
 
 // The values one file gives. Names of a newer version stay in it
@@ -384,15 +390,18 @@ impl Settings {
     }
 }
 
-// Every word of the search is in the label, whatever page it is on
 pub fn search(text: &str) -> Vec<&'static Spec> {
-    let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
-
     SPECS
         .iter()
-        .filter(|spec| {
-            let label = spec.label.to_lowercase();
-            words.iter().all(|word| label.contains(word))
-        })
+        .filter(|spec| matches(spec.label, text))
         .collect()
+}
+
+// Every word of the search is in the label
+pub fn matches(label: &str, text: &str) -> bool {
+    let label = label.to_lowercase();
+
+    text.to_lowercase()
+        .split_whitespace()
+        .all(|word| label.contains(word))
 }

@@ -64,6 +64,10 @@ impl Keyring for Memory {
         self.0.lock().unwrap().remove(account);
         Ok(())
     }
+
+    fn accounts(&self) -> Result<Vec<String>, SecretError> {
+        Ok(self.0.lock().unwrap().keys().cloned().collect())
+    }
 }
 
 struct Opening {
@@ -143,7 +147,33 @@ fn show(
     }
 }
 
+struct SettingsView(AnyWindowHandle);
+
+impl SettingsView {
+    fn with<T>(&self, cx: &mut TestAppContext, act: impl FnOnce(&mut Window, &mut App) -> T) -> T {
+        cx.run_until_parked();
+        cx.update_window(self.0, |_, window, cx| {
+            window.render_frame(cx);
+            act(window, cx)
+        })
+        .unwrap()
+    }
+
+    fn click(&self, id: impl Into<ElementId>, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| window.click(id, cx));
+        cx.run_until_parked();
+    }
+}
+
 impl Opening {
+    fn settings(&self, cx: &mut TestAppContext) -> SettingsView {
+        self.press("secondary-,", cx);
+        cx.run_until_parked();
+        let window = cx.windows().into_iter().find(|it| *it != self.window);
+
+        SettingsView(window.unwrap())
+    }
+
     fn with<T>(&self, cx: &mut TestAppContext, act: impl FnOnce(&mut Window, &mut App) -> T) -> T {
         cx.run_until_parked();
         cx.update_window(self.window, |_, window, cx| {
@@ -1124,17 +1154,10 @@ fn two_presses_open_one_scratchpad(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_setting_applies_and_stays(cx: &mut TestAppContext) {
     let opening = open(SQLITE_FILE, cx);
-    opening.press("secondary-,", cx);
-    let settings = cx.windows()[1];
-    let click = |id: ElementId, cx: &mut TestAppContext| {
-        settings
-            .update(cx, |_, window, cx| window.click(id, cx))
-            .unwrap();
-        cx.run_until_parked();
-    };
+    let settings = opening.settings(cx);
 
-    click("Appearance".into(), cx);
-    click(("theme", 2usize).into(), cx);
+    settings.click("Appearance", cx);
+    settings.click(("theme", 2usize), cx);
 
     assert!(cx.update(|cx| Theme::global(cx).mode.is_dark()));
     let user = Local::at(opening.data.path()).read().unwrap().settings;
@@ -1144,4 +1167,46 @@ fn a_setting_applies_and_stays(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.windows().is_empty());
+}
+
+// A command answers to its new key, and no more to the old one.
+// GIVEN the page Keys
+// WHEN New query is given F9, and F9 and Ctrl+T are pressed in the project window
+// THEN one query opens, and local.json has the key
+#[gpui_kit::test]
+fn a_command_moves_to_another_key(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click("Keys", cx);
+    settings.click("new_query", cx);
+    settings.with(cx, |window, cx| window.press("f9", cx));
+    cx.run_until_parked();
+
+    let state = Local::at(opening.data.path()).read().unwrap();
+    assert_eq!(state.keys.get("new_query").unwrap(), "f9");
+    opening.press("secondary-t", cx);
+    assert!(!opening.sees("Query 1", cx));
+    opening.press("f9", cx);
+    assert!(opening.sees("Query 1", cx));
+}
+
+// A saved password is listed by the name of its connection and goes away by one click.
+// GIVEN a keyring with the password of a connection
+// WHEN Forget is clicked on the page Passwords
+// THEN the keyring has none
+#[gpui_kit::test]
+fn forgets_a_password(cx: &mut TestAppContext) {
+    let opening = open(KEY_FILE, cx);
+    let connection = Project::open(opening.root.path()).unwrap().connections()[0].clone();
+    let account = connection.keyring_account();
+    opening
+        .keyring
+        .set(&account, &Password::from("secret".to_string()))
+        .unwrap();
+    let settings = opening.settings(cx);
+
+    settings.click("Passwords", cx);
+    settings.click(("forget", 0usize), cx);
+
+    assert_eq!(opening.keyring.accounts().unwrap(), Vec::<String>::new());
 }

@@ -37,6 +37,10 @@ pub struct Colors {
 
 impl Global for Colors {}
 
+pub struct RowHeight(pub f32);
+
+impl Global for RowHeight {}
+
 impl Colors {
     fn of(mode: ThemeMode) -> Self {
         if mode.is_dark() {
@@ -180,6 +184,12 @@ fn apply(mode: ThemeMode, cx: &mut App) {
         }
     });
     cx.set_global(colors);
+    cx.set_global(RowHeight(
+        match settings.text(Setting::TableRows).as_str() {
+            "normal" => 30.,
+            _ => 24.,
+        },
+    ));
 }
 
 fn syntax_style(color: Hsla, italic: bool) -> Option<ThemeStyle> {

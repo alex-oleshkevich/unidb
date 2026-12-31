@@ -152,6 +152,14 @@ impl QueryTab {
                 editor.set_soft_wrap(wraps, window, cx);
                 editor.set_tab_size(tab, cx);
             });
+            let style = CellStyle::of(this.settings.read(cx));
+            for pane in &this.results {
+                pane.grid.update(cx, |grid, cx| {
+                    if grid.delegate_mut().set_style(style.clone()) {
+                        grid.refresh(cx);
+                    }
+                });
+            }
         })
         .detach();
         cx.observe(&editor, |this, editor, cx| {
@@ -862,9 +870,15 @@ impl QueryTab {
         let is_cut = queue.len() > MAX_RESULTS;
         queue.truncate(MAX_RESULTS);
         let count = queue.len();
+        let style = CellStyle::of(self.settings.read(cx));
         self.results = queue
             .iter()
-            .map(|statement| ResultPane::new(statement.clone(), window, cx))
+            .map(|statement| {
+                let pane = ResultPane::new(statement.clone(), window, cx);
+                pane.grid
+                    .update(cx, |grid, _| grid.delegate_mut().set_style(style.clone()));
+                pane
+            })
             .collect();
         self.shown = 0;
         self.menu = None;

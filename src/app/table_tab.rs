@@ -42,6 +42,7 @@ use crate::layout::SavedTable;
 use crate::project::Connection;
 use crate::secrets::Login;
 use crate::settings::{Setting, Settings};
+use crate::text::CellStyle;
 use crate::value::{Link, Relations, links, relations, value_sql};
 
 const MESSAGE_CHARS: usize = 2_000;
@@ -129,6 +130,18 @@ impl TableTab {
             field
         });
         let [filter, order] = fields;
+        let settings = entry.settings.clone();
+        let style = CellStyle::of(settings.read(cx));
+        grid.update(cx, |grid, _| grid.delegate_mut().set_style(style));
+        cx.observe(&settings, |this, settings, cx| {
+            let style = CellStyle::of(settings.read(cx));
+            this.grid.update(cx, |grid, cx| {
+                if grid.delegate_mut().set_style(style) {
+                    grid.refresh(cx);
+                }
+            });
+        })
+        .detach();
 
         Self {
             table,
@@ -138,7 +151,7 @@ impl TableTab {
             needs_approval: entry.is_changed(),
             catalog: entry.shared.clone(),
             reader: entry.reader.clone(),
-            settings: entry.settings.clone(),
+            settings,
             shell,
             grid,
             links: None,

@@ -1,47 +1,47 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, IconName, IndexPath, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
-    FontWeight, Global, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
-    WindowBounds, div, px, size,
+    FontWeight, Global, Hsla, InteractiveElement as _, IntoElement, KeystrokeEvent, MouseDownEvent,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, WeakEntity, Window, WindowBounds, div, px, size,
 };
 use rever_ui::{Palette, icon_button, title_bar};
 
 use super::controls::{segments, small, text_input};
+use super::grid::short;
+use super::keys::{self, COMMANDS, Command};
 use super::preferences::{self, Preferences};
 use super::window_controls::window_controls;
-use super::{APP_ID, CloseWindow, theme};
+use super::{APP_ID, CloseWindow, Runtime, theme};
+use crate::db::Target;
 use crate::project::Project;
+use crate::secrets::{Keyring, SecretError};
 use crate::settings::{
-    Control, Layer, Origin, Page, SPECS, Setting, Settings, Spec, Value, search,
+    Control, Layer, MAX_TEXT_CHARS, Origin, Page, SPECS, Setting, Settings, Spec, Value, matches,
+    search,
 };
 
 const WIDTH: f32 = 860.;
 const HEIGHT: f32 = 560.;
 const PAGES_WIDTH: f32 = 148.;
 const CONTROL_WIDTH: f32 = 220.;
+const MAX_PROJECTS: usize = 100;
 const FIRST_FONT: &str = "Default";
 
 // Until each of them does something, the window does not show it
-const NOT_READY: [Setting; 8] = [
-    Setting::ExportFolder,
-    Setting::TableRows,
-    Setting::RowCounts,
-    Setting::LongValues,
-    Setting::FormatDocuments,
-    Setting::NullText,
-    Setting::Dates,
-    Setting::ThousandsSeparator,
-];
+const NOT_READY: [Setting; 3] = [Setting::ExportFolder, Setting::LongValues, Setting::Dates];
 
 #[derive(Clone)]
 pub struct OpenProject {
@@ -61,6 +61,25 @@ enum Scope {
     Project,
 }
 
+// A password in the keyring, without the password
+struct Stored {
+    account: String,
+    name: String,
+    detail: String,
+}
+
+enum Passwords {
+    Unread,
+    Reading,
+    Known(Vec<Stored>),
+    Failed(SharedString),
+}
+
+struct Recording {
+    command: &'static Command,
+    _keys: Subscription,
+}
+
 enum Field {
     Text(Entity<InputState>),
     Font(Entity<SelectState<SearchableVec<SharedString>>>),
@@ -74,9 +93,14 @@ pub struct SettingsWindow {
     fields: HashMap<&'static str, Field>,
     mistake: Option<(Setting, String)>,
     error: Option<SharedString>,
+    recording: Option<Recording>,
+    // The key of a command that was not taken, and why
+    refused: Option<(&'static str, String)>,
+    passwords: Passwords,
     focus: FocusHandle,
     _fields: Vec<Subscription>,
     _project: Option<Subscription>,
+    _passwords: Option<Task<()>>,
 }
 
 // One for the program. From another project it shows that one
@@ -148,9 +172,13 @@ impl SettingsWindow {
             fields: HashMap::new(),
             mistake: None,
             error: None,
+            recording: None,
+            refused: None,
+            passwords: Passwords::Unread,
             focus: cx.focus_handle(),
             _fields: Vec::new(),
             _project: None,
+            _passwords: None,
         };
         this.build_fields(window, cx);
         this.bind(project, window, cx);
@@ -309,7 +337,7 @@ impl SettingsWindow {
             None => {
                 let message = match setting.spec().control {
                     Control::Number { min, max, .. } => format!("From {min} to {max}"),
-                    _ => "This text is too long".to_string(),
+                    _ => format!("From 1 to {MAX_TEXT_CHARS} characters"),
                 };
                 self.mistake = Some((setting, message));
                 cx.notify();
@@ -355,12 +383,258 @@ impl SettingsWindow {
         self.set(setting, None, cx);
     }
 
+    fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        self.recording = None;
+        self.refused = None;
+        // The keyring may ask to be unlocked, so it is read only when it is looked at
+        if page == Page::Passwords {
+            self.read_passwords(cx);
+        }
+        cx.notify();
+    }
+
+    fn record(&mut self, command: &'static Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.refused = None;
+        let own_window = window.window_handle();
+        let view = cx.weak_entity();
+        // It sees a key before any command does
+        let keys = cx.intercept_keystrokes(move |event: &KeystrokeEvent, window, cx| {
+            if window.window_handle() != own_window || event.keystroke.is_modifier_key() {
+                return;
+            }
+
+            cx.stop_propagation();
+            let key = event.keystroke.clone();
+            view.update(cx, |this, cx| {
+                this.recording = None;
+                let is_escape = key.key == "escape" && !key.modifiers.modified();
+                if !is_escape {
+                    let chosen = &cx.global::<Preferences>().keys;
+                    match keys::problem(command, &key, chosen, cx) {
+                        Some(problem) => this.refused = Some((command.name, problem)),
+                        None => {
+                            let key = keys::written(&key, cx);
+                            preferences::set_key(command, Some(key), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.recording = Some(Recording {
+            command,
+            _keys: keys,
+        });
+        cx.notify();
+    }
+
+    fn key_row(&self, command: &'static Command, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *cx.global::<Palette>();
+        let chosen = &cx.global::<Preferences>().keys;
+        let is_own = chosen.contains_key(command.name);
+        let shown: Vec<Kbd> = command.keys(chosen, cx).into_iter().map(Kbd::new).collect();
+        let is_recording = self
+            .recording
+            .as_ref()
+            .is_some_and(|recording| recording.command.name == command.name);
+        let refused = self
+            .refused
+            .as_ref()
+            .filter(|(name, _)| *name == command.name)
+            .map(|(_, problem)| problem.clone());
+
+        let button = small(rever_ui::text_button(
+            command.name,
+            if is_recording { "Press keys…" } else { "" },
+            cx,
+        ))
+        .accessibility_label(format!("Change the key of {}", command.label))
+        .when(is_recording, |button| {
+            button.border_1().border_color(palette.accent)
+        })
+        .when(!is_recording && shown.is_empty(), |button| {
+            button.label("Set")
+        })
+        .when(!is_recording, |button| {
+            button.child(h_flex().gap(px(6.)).children(shown))
+        })
+        .on_click(cx.listener(move |this, _, window, cx| this.record(command, window, cx)));
+
+        h_flex()
+            .id(("key", keys_place(command)))
+            .min_h(px(44.))
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(palette.line)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(command.label)
+                    .children(refused.map(|problem| {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.error)
+                            .child(problem)
+                    })),
+            )
+            .when(is_own, |row| {
+                row.child(
+                    icon_button(
+                        ("reset-key", keys_place(command)),
+                        IconName::Undo2,
+                        false,
+                        cx,
+                    )
+                    .tooltip("Reset")
+                    .accessibility_label(format!("Reset {}", command.label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.refused = None;
+                        this.reset_key(command, cx);
+                    })),
+                )
+            })
+            .child(
+                div()
+                    .when(is_recording, |field| {
+                        field.on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.recording = None;
+                            cx.notify();
+                        }))
+                    })
+                    .child(button),
+            )
+            .into_any_element()
+    }
+
+    // Another command may have taken the key in the meantime
+    fn reset_key(&mut self, command: &'static Command, cx: &mut Context<Self>) {
+        let mut chosen = cx.global::<Preferences>().keys.clone();
+        chosen.remove(command.name);
+        let problem = command
+            .keys(&chosen, cx)
+            .iter()
+            .find_map(|key| keys::problem(command, key, &chosen, cx));
+        match problem {
+            Some(problem) => self.refused = Some((command.name, problem)),
+            None => preferences::set_key(command, None, cx),
+        }
+        cx.notify();
+    }
+
+    fn read_passwords(&mut self, cx: &mut Context<Self>) {
+        self.passwords = Passwords::Reading;
+        let keyring = cx.global::<Runtime>().keyring.clone();
+        let local = cx.global::<Preferences>().local();
+        let work = cx.background_spawn(async move {
+            let roots = local
+                .and_then(|local| local.read().ok())
+                .map(|state| state.projects.into_iter().map(|known| known.root));
+            stored(&*keyring, roots.into_iter().flatten().take(MAX_PROJECTS))
+        });
+        self._passwords = Some(cx.spawn(async move |this, cx| {
+            let found = work.await;
+            this.update(cx, |this, cx| {
+                this.passwords = match found {
+                    Ok(stored) => Passwords::Known(stored),
+                    Err(error) => Passwords::Failed(error.to_string().into()),
+                };
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn forget(&mut self, account: String, cx: &mut Context<Self>) {
+        let keyring = cx.global::<Runtime>().keyring.clone();
+        let deleted = account.clone();
+        let work = cx.background_spawn(async move { keyring.delete(&deleted) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                this.error = result.err().map(|error| error.to_string().into());
+                if this.error.is_none()
+                    && let Passwords::Known(known) = &mut this.passwords
+                {
+                    known.retain(|stored| stored.account != account);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn password_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let palette = *cx.global::<Palette>();
+        let line = |text: SharedString, color: Hsla| {
+            vec![
+                div()
+                    .py(px(12.))
+                    .text_color(color)
+                    .child(text)
+                    .into_any_element(),
+            ]
+        };
+        let known = match &self.passwords {
+            Passwords::Unread | Passwords::Reading => {
+                return line("Reading the keyring…".into(), palette.muted);
+            }
+            Passwords::Failed(error) => return line(error.clone(), palette.error),
+            Passwords::Known(known) if known.is_empty() => {
+                return line("No saved passwords".into(), palette.muted);
+            }
+            Passwords::Known(known) => known,
+        };
+
+        known
+            .iter()
+            .enumerate()
+            .map(|(index, stored)| {
+                let account = stored.account.clone();
+                h_flex()
+                    .id(("password", index))
+                    .min_h(px(44.))
+                    .gap(px(12.))
+                    .border_b_1()
+                    .border_color(palette.line)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(stored.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(12.))
+                            .text_color(palette.muted)
+                            .child(stored.detail.clone()),
+                    )
+                    .child(
+                        icon_button(("forget", index), Lucide::Trash2, false, cx)
+                            .tooltip("Forget")
+                            .accessibility_label(format!("Forget the password of {}", stored.name))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.forget(account.clone(), cx);
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     fn choose_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         self.save_fields(window, cx);
         self.mistake = None;
         self.scope = scope;
         if !self.pages().contains(&self.page) {
-            self.page = self.pages()[0];
+            self.show_page(self.pages()[0], cx);
         }
         self.show_values(window, cx);
     }
@@ -371,6 +645,9 @@ impl SettingsWindow {
             if !pages.contains(&spec.page) {
                 pages.push(spec.page);
             }
+        }
+        if self.scope == Scope::User {
+            pages.extend([Page::Keys, Page::Passwords]);
         }
 
         pages
@@ -507,6 +784,47 @@ impl SettingsWindow {
     }
 }
 
+fn keys_place(command: &Command) -> usize {
+    COMMANDS
+        .iter()
+        .position(|known| known.name == command.name)
+        .unwrap_or_default()
+}
+
+// An entry is named after the connection that uses it; one of a gone project by itself
+fn stored(
+    keyring: &dyn Keyring,
+    roots: impl Iterator<Item = PathBuf>,
+) -> Result<Vec<Stored>, SecretError> {
+    let accounts = keyring.accounts()?;
+    let mut names: HashMap<String, (String, String)> = HashMap::new();
+    for project in roots.filter_map(|root| Project::open(&root).ok()) {
+        for connection in project.connections() {
+            let (Target::Postgres(server) | Target::MySql(server)) = &connection.target else {
+                continue;
+            };
+            let detail = format!("{}@{}:{}", server.user, server.host, server.port);
+            names
+                .entry(connection.keyring_account())
+                .or_insert_with(|| (short(&connection.name), short(&detail)));
+        }
+    }
+
+    Ok(accounts
+        .into_iter()
+        .map(|account| {
+            let (name, detail) = names
+                .remove(&account)
+                .unwrap_or_else(|| (short(&account), String::new()));
+            Stored {
+                account,
+                name,
+                detail,
+            }
+        })
+        .collect())
+}
+
 fn ready() -> impl Iterator<Item = &'static Spec> {
     SPECS
         .iter()
@@ -534,6 +852,8 @@ fn page_name(page: Page) -> &'static str {
         Page::Editor => "Editor",
         Page::Tables => "Tables",
         Page::Queries => "Queries",
+        Page::Keys => "Keys",
+        Page::Passwords => "Passwords",
     }
 }
 
@@ -548,11 +868,22 @@ impl Render for SettingsWindow {
         } else {
             SPECS.iter().filter(|spec| spec.page == self.page).collect()
         };
-        let rows: Vec<AnyElement> = found
+        let mut rows: Vec<AnyElement> = found
             .into_iter()
             .filter(|spec| !NOT_READY.contains(&spec.setting) && self.is_in_scope(spec))
             .map(|spec| self.row(spec, &settings, cx))
             .collect();
+        if self.scope == Scope::User && (is_searching || self.page == Page::Keys) {
+            rows.extend(
+                COMMANDS
+                    .iter()
+                    .filter(|command| !is_searching || matches(command.label, &words))
+                    .map(|command| self.key_row(command, cx)),
+            );
+        }
+        if self.page == Page::Passwords && !is_searching {
+            rows = self.password_rows(cx);
+        }
 
         let scopes = self.project.as_ref().map(|project| {
             segments(
@@ -577,7 +908,7 @@ impl Render for SettingsWindow {
                     .when(is_shown, |button| button.bg(palette.active))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.save_fields(window, cx);
-                        this.page = page;
+                        this.show_page(page, cx);
                         this.search
                             .update(cx, |search, cx| search.set_value("", window, cx));
                         cx.notify();

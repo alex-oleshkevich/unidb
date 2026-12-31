@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use unidb::db::{Cell, Column, Row};
-use unidb::text::table;
+use unidb::settings::{Layer, Setting, Settings, Value};
+use unidb::text::{CellStyle, table};
 
 fn column(name: &str, type_name: &str) -> Column {
     Column {
@@ -82,4 +83,29 @@ fn counts_bytes_not_screen_width() {
         table(&columns, &order, &rows, 100, 1_000),
         "(first 0 of 100 rows)"
     );
+}
+
+// The settings change how a cell is written, not what is copied.
+// GIVEN a style with another text for NULL and with separated thousands
+// WHEN cells are written
+// THEN NULL has the text, plain numbers have commas, and other numbers stay
+#[test]
+fn a_style_writes_the_cells() {
+    let mut user = Layer::default();
+    user.set(Setting::NullText, Some(Value::Text("none".into())));
+    user.set(Setting::ThousandsSeparator, Some(Value::Switch(true)));
+    let style = CellStyle::of(&Settings {
+        user,
+        project: Layer::default(),
+    });
+
+    assert_eq!(style.shown(&Cell::Null), "none");
+    for (number, written) in [
+        ("999", "999"),
+        ("-1234567.8901", "-1,234,567.8901"),
+        ("1e9", "1e9"),
+        ("NaN", "NaN"),
+    ] {
+        assert_eq!(style.shown(&Cell::Number(number.into())), written);
+    }
 }

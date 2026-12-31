@@ -4,7 +4,9 @@ use common::{all, finish, open, server};
 use unidb::browse::{Page, PageSql, identity};
 use unidb::catalog::{Catalog, ForeignKey, ObjectKind, Table, TableColumn};
 use unidb::db::{Access, Cell, Engine, MAX_CELL_BYTES, MAX_VALUE_BYTES, Row, Session, Target};
-use unidb::value::{folded, hex_row, links, pretty_json, relations, unfolded, value_sql};
+use unidb::value::{
+    folded, hex_row, links, pretty_json, pretty_xml, relations, unfolded, value_sql,
+};
 
 // JSON is laid out without a change to what it says.
 // GIVEN an object with a number no float holds, an escaped quote, an empty list and a short object
@@ -646,4 +648,19 @@ async fn reads_a_cut_value_on_mysql() {
     let seen = all(&session, &page.text).await;
     let names: Vec<_> = seen.columns.iter().map(|column| &column.name).collect();
     assert_eq!(names, ["body", "id", "parent", "id"]);
+}
+
+// A document is laid out, and what only looks like one stays as it is.
+// GIVEN a document with entities, a text of its own between tags, and texts that are no document
+// WHEN each is laid out
+// THEN the document has a line for every element and keeps its texts, and the others have no layout
+#[test]
+fn lays_out_xml() {
+    assert_eq!(
+        pretty_xml("<a><b x=\"1\">you &amp; me</b> <c/></a>").unwrap(),
+        "<a>\n  <b x=\"1\">you &amp; me</b>\n  <c/>\n</a>"
+    );
+    for text in ["", "a < b", "<a>", "<a></b>", "<a/><b/>", "<a/> tail", "<"] {
+        assert_eq!(pretty_xml(text), None, "{text}");
+    }
 }

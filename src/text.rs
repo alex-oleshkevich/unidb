@@ -3,6 +3,7 @@ use std::sync::Arc;
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::db::{Cell, Column, Row};
+use crate::settings::{Setting, Settings};
 use crate::value::is_number;
 
 const SHOWN_CHARS: usize = 300;
@@ -29,8 +30,58 @@ pub fn shown(cell: &Cell) -> String {
     }
 }
 
+// How the cells of a table are written, by the settings
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellStyle {
+    null: String,
+    is_grouped: bool,
+}
+
+impl Default for CellStyle {
+    fn default() -> Self {
+        Self::of(&Settings::default())
+    }
+}
+
+impl CellStyle {
+    pub fn of(settings: &Settings) -> Self {
+        Self {
+            null: settings.text(Setting::NullText),
+            is_grouped: settings.is_on(Setting::ThousandsSeparator),
+        }
+    }
+
+    pub fn shown(&self, cell: &Cell) -> String {
+        match cell {
+            Cell::Null => self.null.clone(),
+            Cell::Number(text) if self.is_grouped => grouped_number(&line(text)),
+            cell => shown(cell),
+        }
+    }
+}
+
+// 1e9, NaN and the like stay as they are
+fn grouped_number(text: &str) -> String {
+    let (sign, rest) = text
+        .strip_prefix('-')
+        .map_or(("", text), |rest| ("-", rest));
+    let whole = rest.split('.').next().unwrap_or(rest);
+    let is_plain = |text: &str| {
+        text.bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    };
+    if whole.is_empty() || !is_plain(rest) {
+        return text.to_string();
+    }
+
+    format!("{sign}{}{}", grouped_digits(whole), &rest[whole.len()..])
+}
+
 pub fn grouped(number: usize) -> String {
-    let digits = number.to_string();
+    grouped_digits(&number.to_string())
+}
+
+fn grouped_digits(digits: &str) -> String {
     let mut text = String::new();
     for (index, digit) in digits.chars().enumerate() {
         if index > 0 && (digits.len() - index).is_multiple_of(3) {

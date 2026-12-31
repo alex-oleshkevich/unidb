@@ -91,6 +91,8 @@ pub struct State {
     // The one opened last comes first. None is dropped: its id names its scratchpad
     pub projects: Vec<KnownProject>,
     pub settings: Layer,
+    // The key a command has in place of its own, by the name of the command
+    pub keys: BTreeMap<String, String>,
     approvals: BTreeMap<String, Approval>,
 }
 

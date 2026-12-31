@@ -58,7 +58,7 @@ use crate::layout::{Layout, LayoutFile, SavedPanel, SavedTab};
 use crate::local::{Approval, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, Project};
 use crate::secrets::Login;
-use crate::settings::Settings;
+use crate::settings::{Setting, Settings};
 use crate::value::Related;
 
 const MESSAGE_CHARS: usize = 500;
@@ -220,6 +220,8 @@ impl Shell {
             });
         })
         .detach();
+        cx.observe(&settings, |this, _, cx| this.build_tree(cx))
+            .detach();
         let (layout_file, layout, problem) = match opened.layout {
             Some((file, Ok(layout))) => (Some(file), layout, None),
             // The file may hold text the user never saved, so nothing is written over it
@@ -319,7 +321,7 @@ impl Shell {
 
         let mut this = Self {
             name: opened.name.into(),
-            settings,
+            settings: settings.clone(),
             entries,
             queries: opened.queries,
             home,
@@ -349,7 +351,7 @@ impl Shell {
             unplaced: Vec::new(),
             value_panel: {
                 let shell = cx.entity();
-                cx.new(|cx| ValuePanel::new(&shell, window, cx))
+                cx.new(|cx| ValuePanel::new(&shell, &settings, window, cx))
             },
             focus,
             tree_focus: cx.focus_handle(),
@@ -1271,7 +1273,8 @@ impl Shell {
             .as_ref()
             .map(|filter| filter.read(cx).value())
             .unwrap_or_default();
-        let (items, rows) = tree::build(&self.entries, &filter, &self.open);
+        let has_counts = self.settings.read(cx).is_on(Setting::RowCounts);
+        let (items, rows) = tree::build(&self.entries, &filter, &self.open, has_counts);
         self.rows = rows;
         self.tree.update(cx, |tree, cx| {
             let selected = tree.selected_item().map(|item| item.id.clone());

@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use quick_xml::events::{BytesText, Event};
+use quick_xml::{Reader, Writer};
 use serde::de::IgnoredAny;
 
 use crate::browse::identity;
@@ -13,6 +15,68 @@ const INLINE_CHARS: usize = 60;
 // Indents grow with the depth, so a small hostile text could take all the memory
 const MAX_PRETTY_BYTES: usize = 4 * MAX_VALUE_BYTES;
 pub const HEX_ROW_BYTES: usize = 8;
+
+pub fn pretty(text: &str) -> Option<String> {
+    pretty_json(text).or_else(|| pretty_xml(text))
+}
+
+// None for anything but one well-formed document
+pub fn pretty_xml(text: &str) -> Option<String> {
+    if !text.trim_start().starts_with('<') {
+        return None;
+    }
+
+    let mut reader = Reader::from_str(text);
+    let mut writer = Writer::new_with_indent(Vec::new(), b' ', INDENT);
+    let mut depth = 0;
+    let mut roots = 0;
+    // The reader cuts a text at every &name;
+    let mut words = String::new();
+    loop {
+        let event = reader.read_event().ok()?;
+        match &event {
+            Event::Text(text) => {
+                words.push_str(std::str::from_utf8(text).ok()?);
+                continue;
+            }
+            Event::GeneralRef(name) => {
+                words.push('&');
+                words.push_str(std::str::from_utf8(name).ok()?);
+                words.push(';');
+                continue;
+            }
+            _ => {}
+        }
+
+        if !words.trim().is_empty() {
+            if depth == 0 {
+                return None;
+            }
+            let text = BytesText::from_escaped(words.as_str());
+            writer.write_event(Event::Text(text)).ok()?;
+        }
+        words.clear();
+        match &event {
+            Event::Start(_) => {
+                roots += usize::from(depth == 0);
+                depth += 1;
+            }
+            Event::Empty(_) => roots += usize::from(depth == 0),
+            Event::End(_) => depth -= 1,
+            Event::Eof => break,
+            _ => {}
+        }
+        writer.write_event(event).ok()?;
+        if writer.get_ref().len() > MAX_PRETTY_BYTES {
+            return None;
+        }
+    }
+    if depth != 0 || roots != 1 {
+        return None;
+    }
+
+    String::from_utf8(writer.into_inner()).ok()
+}
 
 // None for anything but a JSON object or list; keys, numbers and strings stay as they are written
 pub fn pretty_json(text: &str) -> Option<String> {

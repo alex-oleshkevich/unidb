@@ -52,6 +52,7 @@ struct Builder<'a> {
     open: &'a HashSet<SharedString>,
     // Lower case; every row that holds a match is shown open
     filter: String,
+    has_counts: bool,
     rows: TreeRows,
 }
 
@@ -59,10 +60,12 @@ pub fn build(
     entries: &[Entry],
     filter: &str,
     open: &HashSet<SharedString>,
+    has_counts: bool,
 ) -> (Vec<TreeItem>, Rc<TreeRows>) {
     let mut builder = Builder {
         open,
         filter: filter.trim().to_lowercase(),
+        has_counts,
         rows: TreeRows::new(),
     };
     let items = entries
@@ -78,6 +81,7 @@ pub fn build_queries(queries: &[PathBuf]) -> (Vec<TreeItem>, Rc<TreeRows>) {
     let mut builder = Builder {
         open: &HashSet::new(),
         filter: String::new(),
+        has_counts: false,
         rows: TreeRows::new(),
     };
     let mut items =
@@ -274,7 +278,7 @@ impl Builder<'_> {
             table: place,
         };
         let item = self.item(row_id.clone(), &table.name, node, icon);
-        if let Some(rows) = table.estimated_rows {
+        if let Some(rows) = table.estimated_rows.filter(|_| self.has_counts) {
             self.detail(&row_id, short(rows));
         }
 
@@ -295,7 +299,9 @@ impl Builder<'_> {
 
         let row_id = group_row(index, schema, name);
         let item = self.item(row_id.clone(), name, Node::Group, icon);
-        self.detail(&row_id, grouped(rows.len()));
+        if self.has_counts {
+            self.detail(&row_id, grouped(rows.len()));
+        }
 
         Some(item.children(rows))
     }

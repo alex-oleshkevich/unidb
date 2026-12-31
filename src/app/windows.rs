@@ -29,7 +29,7 @@ pub fn open(opened: Opened, claim: Claim, cx: &mut App) {
     }
 
     if let Some(project) = &opened.project {
-        preferences::start(project.local.clone(), project.state.settings.clone(), cx);
+        preferences::start(project.local.clone(), &project.state, cx);
     }
     let options = rever_ui::window_options(APP_ID, &opened.name, cx);
     gpui_kit::open_window(options, cx, move |window, cx| {

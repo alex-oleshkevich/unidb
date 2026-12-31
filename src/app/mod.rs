@@ -7,6 +7,7 @@ mod finder;
 mod fragment;
 mod frame_stats;
 mod grid;
+pub mod keys;
 mod preferences;
 mod project_menu;
 mod prompt;
@@ -28,8 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use gpui_kit::component::input::ShowCompletions;
-use gpui_kit::{App, Global, KeyBinding, px, size};
+use gpui_kit::{App, Global, px, size};
 use rever_ui::Metrics;
 
 use crate::db::{Access, Password, Target, Tls};
@@ -311,7 +311,7 @@ pub fn run(mut opened: Opened) -> Result<()> {
     };
     // A database opened by its address has no project to read them with
     let user = Local::system()
-        .and_then(|local| local.read().map(|state| (local, state.settings)))
+        .and_then(|local| local.read().map(|state| (local, state)))
         .ok();
 
     gpui_kit::application()
@@ -322,8 +322,8 @@ pub fn run(mut opened: Opened) -> Result<()> {
                 keyring: Arc::new(SystemKeyring),
             };
             init(runtime, cx);
-            if let Some((local, user)) = user {
-                preferences::start(local, user, cx);
+            if let Some((local, state)) = user {
+                preferences::start(local, &state, cx);
             }
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -346,63 +346,10 @@ pub fn init(runtime: Runtime, cx: &mut App) {
     rever_ui::init(METRICS, cx);
     cx.set_global(Preferences::default());
     cx.set_global(runtime);
-    cx.bind_keys(key_bindings());
+    keys::start(cx);
     cx.set_global(Windows::default());
     cx.on_window_closed(windows::forget).detach();
     cx.set_prompt_builder(prompt::themed_prompt);
     cx.on_action(|_: &Quit, cx| cx.defer(windows::quit));
     cx.on_action(|_: &ToggleTheme, cx| theme::toggle(cx));
-}
-
-// KeyBinding::new panics on GPUI's own "secondary-" alias
-#[cfg(target_os = "macos")]
-macro_rules! main_key {
-    ($rest:literal) => {
-        concat!("cmd-", $rest)
-    };
-}
-#[cfg(not(target_os = "macos"))]
-macro_rules! main_key {
-    ($rest:literal) => {
-        concat!("ctrl-", $rest)
-    };
-}
-
-pub fn key_bindings() -> Vec<KeyBinding> {
-    vec![
-        KeyBinding::new(main_key!("enter"), RunStatement, Some("Query")),
-        // The editor binds the same chord to a new line, so its own context has to win
-        KeyBinding::new(main_key!("enter"), RunStatement, Some("Query > Input")),
-        KeyBinding::new(main_key!("shift-enter"), RunAll, Some("Query")),
-        KeyBinding::new(main_key!("shift-enter"), RunAll, Some("Query > Input")),
-        // Ctrl on macOS too: Cmd+Space opens Spotlight
-        KeyBinding::new("ctrl-space", ShowCompletions, Some("Query > Input")),
-        KeyBinding::new("ctrl-space", ShowCompletions, Some("Table > Input")),
-        KeyBinding::new(main_key!("c"), CopyCell, Some("Query > DataTable")),
-        KeyBinding::new(main_key!("c"), CopyCell, Some("Table > DataTable")),
-        KeyBinding::new("alt-pagedown", NextPage, Some("Table")),
-        KeyBinding::new("alt-pageup", PreviousPage, Some("Table")),
-        KeyBinding::new("f5", ReloadRows, Some("Table")),
-        KeyBinding::new("enter", OpenRow, Some("Tree")),
-        KeyBinding::new(main_key!("shift-f"), FilterTree, None),
-        KeyBinding::new("escape", FilterTree, Some("TreeFilter")),
-        KeyBinding::new("escape", CloseForm, Some("ConnectionForm")),
-        KeyBinding::new(main_key!("."), StopStatement, None),
-        KeyBinding::new(main_key!("s"), SaveQuery, None),
-        KeyBinding::new(main_key!("shift-s"), OpenScratchpad, None),
-        KeyBinding::new(main_key!("p"), GoToObject, None),
-        // The palette shows the last of the two
-        KeyBinding::new(main_key!("k"), OpenFinder, None),
-        KeyBinding::new(main_key!("shift-p"), OpenFinder, None),
-        KeyBinding::new(main_key!("o"), OpenFolder, None),
-        KeyBinding::new(main_key!("t"), NewQuery, None),
-        KeyBinding::new(main_key!("w"), CloseTab, None),
-        KeyBinding::new(main_key!("b"), ToggleTree, None),
-        KeyBinding::new(main_key!("alt-b"), ToggleValue, None),
-        KeyBinding::new("f6", NextPane, None),
-        KeyBinding::new(main_key!(","), OpenSettings, None),
-        KeyBinding::new("escape", CloseWindow, Some("Settings")),
-        KeyBinding::new(main_key!("w"), CloseWindow, Some("Settings")),
-        KeyBinding::new(main_key!("q"), Quit, None),
-    ]
 }
