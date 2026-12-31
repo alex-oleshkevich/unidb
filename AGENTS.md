@@ -20,8 +20,9 @@ workers, `live-run` for running and dogfooding the app, `tokio-patterns` for asy
 `rust-review` and `sharp-edges` for security reviews.
 
 **Load the `karpathy-guidelines` and `code-style` skills before any code change, and follow the
-`work-loop` skill for every task.** UI work also loads `ui-rules`, `gpui-kit` and
-`gpui-kit-design-guides`.
+`work-loop` skill for every task**, also to brief a review, to review and to fix a finding: a fix
+removes the cause and every neighbour of the finding, not the one case in it. UI work also loads
+`ui-rules`, `gpui-kit` and `gpui-kit-design-guides`.
 
 ## Task tracking
 
