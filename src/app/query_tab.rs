@@ -48,6 +48,7 @@ use crate::secrets::Login;
 use crate::settings::{Setting, Settings};
 use crate::split::{statement_at, statements};
 use crate::text;
+use crate::text::CellStyle;
 
 const ALL_ROWS: usize = 100_000;
 const MAX_RESULTS: usize = 50;

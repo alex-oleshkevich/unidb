@@ -617,7 +617,7 @@ impl SettingsWindow {
                             .child(stored.detail.clone()),
                     )
                     .child(
-                        icon_button(("forget", index), Lucide::Trash2, false, cx)
+                        icon_button(("forget", index), Lucide::Trash, false, cx)
                             .tooltip("Forget")
                             .accessibility_label(format!("Forget the password of {}", stored.name))
                             .on_click(cx.listener(move |this, _, _, cx| {
