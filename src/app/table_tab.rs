@@ -61,6 +61,7 @@ enum Reach {
     Unsent,
     // The connection was lost, and the page may be what took the server down
     Sent,
+    // Or stopped by the timeout
     Answered,
 }
 
@@ -812,10 +813,9 @@ impl TableTab {
                 }
                 Err(error) => {
                     this.recheck(Heard::of(&error), window, cx);
-                    let reach = if error.connection_lost {
-                        reach.get()
-                    } else {
-                        Reach::Answered
+                    let reach = match reach.get() {
+                        Reach::Sent if !error.connection_lost => Reach::Answered,
+                        reach => reach,
                     };
                     this.refuse(error, reach, &sql, page, cx);
                 }
