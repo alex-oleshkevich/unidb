@@ -754,6 +754,33 @@ fn an_edit_stops_a_running_test(cx: &mut TestAppContext) {
     assert_eq!(opening.check(cx), "");
 }
 
+// Escape closes the form, also when what had the focus is gone.
+// GIVEN a form with the focus in a field, and another one whose test is running
+// WHEN its other page is opened, or its Test button is off, and Escape is pressed
+// THEN the form is closed
+#[gpui_kit::test]
+fn a_form_without_its_focus_closes(cx: &mut TestAppContext) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let opening = open("", cx);
+    let is_open =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("save").is_some());
+
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    opening.type_into("Host", "db", cx);
+    opening.with(cx, |window, cx| window.click(("page", 1_usize), cx));
+    assert!(is_open(cx));
+    opening.press("escape", cx);
+    assert!(!is_open(cx));
+
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    opening.paste(&format!("postgres://ann@127.0.0.1:{port}/shop"), cx);
+    opening.with(cx, |window, cx| window.click("test", cx));
+    assert_eq!(opening.check(cx), "Connecting…");
+    opening.press("escape", cx);
+    assert!(!is_open(cx));
+}
+
 // Certificates named for one server are not shown to the next one.
 // GIVEN a new form with an address that names a CA, a certificate and a key
 // WHEN an address of another server without them is pasted

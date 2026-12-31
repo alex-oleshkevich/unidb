@@ -172,6 +172,7 @@ pub struct ConnectionForm {
     check: Check,
     scroll: ScrollHandle,
     rows: Vec<FocusHandle>,
+    focus: FocusHandle,
     _task: Option<Task<()>>,
 }
 
@@ -238,6 +239,10 @@ impl ConnectionForm {
             .detach();
         }
 
+        // The other page hides the field in focus, and a running test turns its button off
+        cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx))
+            .detach();
+
         let tool = cx.global::<Runtime>().ssh.clone();
         let hosts = cx.background_spawn(async move { tool.hosts() });
         cx.spawn(async move |this, cx| {
@@ -296,6 +301,7 @@ impl ConnectionForm {
             check: Check::None,
             scroll: ScrollHandle::new(),
             rows,
+            focus: cx.focus_handle(),
             _task: None,
         };
         set(&this.inputs.name, name, window, cx);
@@ -1088,6 +1094,7 @@ impl Render for ConnectionForm {
         let dialog = dialog_frame(WIDTH, cx)
             .max_h_full()
             .key_context("ConnectionForm")
+            .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(FormEvent::Closed)))
             .child(
                 dialog_head(palette)
