@@ -11,14 +11,15 @@ use gpui_kit::component::Theme;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ClipboardItem, ElementId, InputEvent as _, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, Window, point, px,
-    size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, TestAppContext,
+    Window, point, px, size,
 };
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use unidb::app::{self, CloseWindow, Opened, OpenedProject, ShowValue, updates};
 use unidb::db::Password;
+use unidb::layout::SavedTab;
 use unidb::local::{Claim, Local};
 use unidb::project::{ConnectionKind, Project};
 use unidb::secrets::{Keyring, SecretError};
@@ -240,6 +241,56 @@ impl Opening {
         }
     }
 
+    // Another project in a window of its own
+    fn open_other(&self, cx: &mut TestAppContext) -> TempDir {
+        let other = tempfile::tempdir().unwrap();
+        fs::create_dir(other.path().join("queries")).unwrap();
+        fs::write(other.path().join("unidb.toml"), SQLITE_FILE).unwrap();
+        let mut second = opened_at(other.path(), self.data.path());
+        cx.update(|cx| {
+            let claim = second.claim().unwrap();
+            app::open(second, claim, cx);
+        });
+
+        other
+    }
+
+    // The program starts again, and the connection leads to another file
+    fn move_file(&mut self, cx: &mut TestAppContext) {
+        self.restart_after(cx, |root| {
+            let file = SQLITE_FILE.replace("till.db", "other.db");
+            fs::write(root.join("unidb.toml"), file).unwrap();
+        });
+    }
+
+    fn filter(&self, condition: &str, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| {
+            let field = window.find_by_label("WHERE").bounds().center();
+            click_at(window, field, MouseButton::Left, cx);
+        });
+        self.press("secondary-a", cx);
+        self.paste(condition, cx);
+        self.press("enter", cx);
+    }
+
+    // What the open table would send after a restart
+    fn saved_filter(&self, cx: &mut TestAppContext) -> String {
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        let local = Local::at(self.data.path());
+        let known = local.opened(self.root.path()).unwrap();
+        let layout = local
+            .layout(&known.project_id)
+            .read(&local.scratchpad(&known.project_id))
+            .unwrap();
+        let tables = layout.tabs.into_iter().filter_map(|tab| match tab {
+            SavedTab::Table(table) => Some(table.filter),
+            SavedTab::Query(_) => None,
+        });
+
+        tables.last().unwrap()
+    }
+
     fn go_to(&self, name: &str, cx: &mut TestAppContext) {
         self.press("secondary-p", cx);
         self.with(cx, |window, cx| window.input(name, cx));
@@ -302,6 +353,22 @@ impl Opening {
         cx.write_to_clipboard(ClipboardItem::new_string(address.to_string()));
         self.with(cx, |window, cx| window.press("secondary-v", cx));
     }
+}
+
+// The table "items" in a tab; the project has the query "a.sql"
+fn open_table(cx: &mut TestAppContext) -> Opening {
+    let opening = open_queries(SQLITE_FILE, &[("a.sql", "select 1")], cx);
+    for file in ["till.db", "other.db"] {
+        rusqlite::Connection::open(opening.root.path().join(file))
+            .unwrap()
+            .execute_batch("create table items (id integer)")
+            .unwrap();
+    }
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("items", cx);
+    opening.press("enter", cx);
+
+    opening
 }
 
 fn sqlite_address(root: &Path) -> String {
@@ -464,7 +531,10 @@ fn hidden_rows_are_shown_before_they_are_approved(cx: &mut TestAppContext) {
 }
 
 fn click(window: &mut Window, y: f32, button: MouseButton, cx: &mut App) {
-    let position = point(px(70.), px(y));
+    click_at(window, point(px(70.), px(y)), button, cx);
+}
+
+fn click_at(window: &mut Window, position: Point<Pixels>, button: MouseButton, cx: &mut App) {
     let moved = MouseMoveEvent {
         position,
         ..Default::default()
@@ -1072,14 +1142,7 @@ fn a_setting_turns_the_restore_off(cx: &mut TestAppContext) {
     opening.with(cx, |window, _| assert!(window.try_find("filter").is_none()));
     assert_eq!(opening.text(cx).as_deref(), Some("select 1"));
 
-    let local = Local::at(opening.data.path());
-    local
-        .update(|state| {
-            state
-                .settings
-                .set(Setting::RestoreTabs, Some(Value::Switch(false)));
-        })
-        .unwrap();
+    opening.settings(cx).click(("restore_tabs", 0usize), cx);
     opening.restart(cx);
     opening.with(cx, |window, _| assert!(window.try_find("filter").is_some()));
     opening.with(cx, |window, cx| window.input("new", cx));
@@ -1113,6 +1176,50 @@ fn a_table_waits_for_the_user_after_a_restart(cx: &mut TestAppContext) {
     assert!(opening.sees("Load rows", cx));
     opening.with(cx, |window, cx| window.click("again", cx));
     assert!(!opening.sees("Load rows", cx));
+}
+
+// The condition the user typed is the one that is sent, not that of the last run.
+// GIVEN a table left open with "id = 1", whose connection has another file since
+// WHEN "id = 2" is sent from the waiting tab, and the connection is approved
+// THEN the rows of "id = 2" are asked for
+#[gpui_kit::test]
+fn an_approval_sends_what_was_asked_last(cx: &mut TestAppContext) {
+    let mut opening = open_table(cx);
+    opening.filter("id = 1", cx);
+    assert_eq!(opening.saved_filter(cx), "id = 1");
+
+    opening.move_file(cx);
+    opening.press("escape", cx);
+    opening.filter("id = 2", cx);
+    opening.with(cx, |window, cx| window.click("approve", cx));
+    opening.wait_for_table("items", cx);
+    opening.press("escape", cx);
+
+    assert!(!opening.sees("Load rows", cx));
+    assert_eq!(opening.saved_filter(cx), "id = 2");
+}
+
+// A refused approval takes the request for the rows back.
+// GIVEN a waiting table whose connection has another file since
+// WHEN "Load rows" is pressed and the approval cancelled, and a query has the connection approved
+// THEN the table goes on waiting, also when the query is closed over it
+#[gpui_kit::test]
+fn a_cancelled_approval_sends_nothing_later(cx: &mut TestAppContext) {
+    let mut opening = open_table(cx);
+    opening.move_file(cx);
+    opening.press("escape", cx);
+    opening.with(cx, |window, cx| window.click("again", cx));
+    opening.press("escape", cx);
+    assert!(opening.sees("Load rows", cx));
+
+    opening.go_to("a.sql", cx);
+    opening.press("secondary-enter", cx);
+    opening.with(cx, |window, cx| window.click("approve", cx));
+    opening.wait_for_table("items", cx);
+    opening.press("escape", cx);
+    opening.press("secondary-w", cx);
+
+    assert!(opening.sees("Load rows", cx));
 }
 
 // A question that closes gives the focus to something on the screen.
@@ -1532,6 +1639,58 @@ fn turning_the_restore_on_keeps_the_tabs(cx: &mut TestAppContext) {
     assert_eq!(opening.text(cx).as_deref(), Some("select 7"));
 }
 
+// Text that is only in the file of the tabs is not written over.
+// GIVEN "select 7" never saved, and Restore tabs turned off with the project closed
+// WHEN the project opens without its tabs, and the setting is turned on again
+// THEN the text is back in a tab of its own, and the tab the user works in stays in front
+#[gpui_kit::test]
+fn turning_the_restore_on_brings_unsaved_text_back(cx: &mut TestAppContext) {
+    let mut opening = open_queries(SQLITE_FILE, &[("a.sql", "select 1")], cx);
+    opening.with(cx, |window, cx| window.input("select 7", cx));
+    let settings = opening.settings(cx);
+    // The settings stay open as long as one project does
+    let _other = opening.open_other(cx);
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    settings.click(("restore_tabs", 0usize), cx);
+
+    let before = cx.windows();
+    let mut opened = opened_at(opening.root.path(), opening.data.path());
+    cx.update(|cx| {
+        let claim = opened.claim().unwrap();
+        app::open(opened, claim, cx);
+    });
+    cx.run_until_parked();
+    let is_new = |window: &AnyWindowHandle| !before.contains(window);
+    opening.window = cx.windows().into_iter().find(is_new).unwrap();
+    opening.go_to("a.sql", cx);
+
+    settings.click(("restore_tabs", 0usize), cx);
+    assert_eq!(opening.text(cx).as_deref(), Some("select 1"));
+    opening.press("secondary-w", cx);
+    assert_eq!(opening.text(cx).as_deref(), Some("select 7"));
+}
+
+// A field takes its own keys first, so a command of the window would seem dead there.
+// GIVEN the page Keys
+// WHEN New query is given Ctrl+], which indents in the editor
+// THEN it is refused with the reason, and Ctrl+T still opens a query
+#[gpui_kit::test]
+fn a_key_of_the_editor_is_refused(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click("Keys", cx);
+    settings.click("new_query", cx);
+    settings.with(cx, |window, cx| window.press("ctrl-]", cx));
+    cx.run_until_parked();
+
+    let state = Local::at(opening.data.path()).read().unwrap();
+    assert_eq!(state.keys.get("new_query"), None);
+    opening.press("secondary-t", cx);
+    assert!(opening.sees("Query 2", cx));
+}
+
 // The settings let go of a project whose window is closed.
 // GIVEN two projects, and the settings opened from the first one on its own side
 // WHEN the window of the first one closes
@@ -1545,14 +1704,7 @@ fn the_settings_leave_a_closed_project(cx: &mut TestAppContext) {
         settings.with(cx, |window, _| window.try_find(("scope", 1usize)).is_some())
     };
     assert!(has_sides(cx));
-    let other = tempfile::tempdir().unwrap();
-    fs::create_dir(other.path().join("queries")).unwrap();
-    fs::write(other.path().join("unidb.toml"), SQLITE_FILE).unwrap();
-    let mut second = opened_at(other.path(), opening.data.path());
-    cx.update(|cx| {
-        let claim = second.claim().unwrap();
-        app::open(second, claim, cx);
-    });
+    let _other = opening.open_other(cx);
 
     opening.with(cx, |window, cx| {
         window.dispatch_action(Box::new(CloseWindow), cx);

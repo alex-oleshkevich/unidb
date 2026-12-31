@@ -238,10 +238,33 @@ pub fn problem(
                 .any(|taken| is_same(taken, key))
         })
         .map(|other| other.label);
+    let is_own = command
+        .keys(&ChosenKeys::new(), cx)
+        .iter()
+        .any(|own| is_same(own, key));
+    let wins = command
+        .contexts
+        .iter()
+        .flatten()
+        .any(|context| context.ends_with("Input"));
+    let editor = (!is_own && !wins && is_in_editor(key, cx)).then_some("The text editor");
 
     fixed(key, cx)
         .or(other)
+        .or(editor)
         .map(|label| format!("{label} has this key"))
+}
+
+// The field with the focus answers first, so a command of the window would not get the key
+fn is_in_editor(key: &Keystroke, cx: &App) -> bool {
+    let input = KeyBindingContextPredicate::Identifier("Input".into());
+
+    cx.try_global::<KitKeys>().is_some_and(|kit| {
+        kit.0.iter().any(|binding| {
+            binding.predicate().as_deref() == Some(&input)
+                && matches!(binding.keystrokes(), [taken] if is_same(taken.inner(), key))
+        })
+    })
 }
 
 fn bindings(chosen: &ChosenKeys, cx: &App) -> Vec<KeyBinding> {
