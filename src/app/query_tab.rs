@@ -1854,7 +1854,7 @@ impl Render for QueryTab {
                                                 Editor::new(&self.editor)
                                                     .appearance(false)
                                                     .h(relative(1.))
-                                                    .line_height(px(22.)),
+                                                    .line_height(relative(1.7)),
                                                 cx,
                                             ),
                                         ),

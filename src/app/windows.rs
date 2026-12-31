@@ -2,19 +2,21 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Global, IntoElement, PromptButton, PromptLevel,
-    Render, Styled as _, WeakEntity, Window, WindowId, div,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, Global, IntoElement, PromptButton,
+    PromptLevel, Render, Styled as _, WeakEntity, Window, WindowId, div,
 };
 use rever_ui::Palette;
 
 use super::shell::Shell;
 use super::{APP_ID, Opened, preferences, settings_window, theme};
 use crate::local::{AlreadyOpen, Claim};
+use crate::settings::Settings;
 
 struct Open {
     root: Option<PathBuf>,
     window: AnyWindowHandle,
     shell: WeakEntity<Shell>,
+    settings: Entity<Settings>,
     _claim: Claim,
 }
 
@@ -40,6 +42,7 @@ pub fn open(opened: Opened, claim: Claim, cx: &mut App) {
             root,
             window: window.window_handle(),
             shell: shell.downgrade(),
+            settings: shell.read(cx).settings.clone(),
             _claim: claim,
         });
         shell
@@ -67,9 +70,14 @@ fn activate(root: &Option<PathBuf>, cx: &mut App) -> bool {
 }
 
 pub fn forget(cx: &mut App, window_id: WindowId) {
-    cx.global_mut::<Windows>()
-        .0
-        .retain(|open| open.window.window_id() != window_id);
+    let windows = &mut cx.global_mut::<Windows>().0;
+    let place = windows
+        .iter()
+        .position(|open| open.window.window_id() == window_id);
+    let Some(closed) = place.map(|place| windows.remove(place)) else {
+        return;
+    };
+    settings_window::leave(&closed.settings, cx);
     if cx.global::<Windows>().0.is_empty() {
         settings_window::close(cx);
     }

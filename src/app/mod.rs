@@ -106,7 +106,7 @@ pub struct Opened {
     pub scratchpad: PathBuf,
     // None for a database opened by its address
     pub project: Option<OpenedProject>,
-    // None when nothing is to be restored, or kept for the next time
+    // None when nothing can be kept for the next time
     pub layout: Option<(LayoutFile, Result<Layout>)>,
 }
 
@@ -151,12 +151,15 @@ impl Opened {
     pub fn claim(&mut self) -> Result<Claim> {
         let claim = Claim::new(&self.scratchpad)?;
         let settings = self.settings();
-        if let Some(opened) = &self.project
-            && settings.is_on(Setting::RestoreTabs)
-        {
+        if let Some(opened) = &self.project {
             let file = opened.local.layout(&opened.known.project_id);
             let layout = file.read(&self.scratchpad);
-            self.layout = Some((file, layout));
+            self.layout = match layout {
+                layout if settings.is_on(Setting::RestoreTabs) => Some((file, layout)),
+                // The setting can be turned on while the window is open
+                Ok(_) => Some((file, Ok(Layout::default()))),
+                Err(_) => None,
+            };
         }
 
         Ok(claim)
