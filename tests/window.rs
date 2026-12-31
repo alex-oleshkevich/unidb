@@ -2347,6 +2347,7 @@ fn a_long_value_outlives_an_idle_session(cx: &mut TestAppContext) {
     });
     opening.press("right", cx);
     served.end_sessions();
+    cx.simulate_window_resize(opening.window, size(px(1280.), px(800.)));
 
     opening.with(cx, |window, cx| {
         window.dispatch_action(Box::new(ShowValue), cx);
