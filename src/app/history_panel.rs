@@ -102,10 +102,6 @@ impl HistoryPanel {
         }
     }
 
-    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.focus.contains_focused(window, cx)
-    }
-
     pub fn list(&self) -> &Entity<TreeState> {
         &self.list
     }

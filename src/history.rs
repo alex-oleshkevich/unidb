@@ -1,6 +1,5 @@
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::ErrorKind;
-use std::ops::Range;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,9 +8,7 @@ use anyhow::{Context as _, Result};
 use rusqlite::{OptionalExtension as _, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::db::Engine;
 use crate::local::Local;
-use crate::split::{Scan, Token};
 
 const FILE: &str = "history.db";
 const MAX_SQL_BYTES: usize = 1024 * 1024;
@@ -20,7 +17,6 @@ const MAX_TOTAL_BYTES: i64 = 50 * 1024 * 1024;
 const MAX_RECENT: i64 = 1_000;
 const MAX_WAITING: usize = 1_000;
 const MAX_NAME_CHARS: usize = 200;
-const COMMENT_DEPTH: usize = 3;
 const HEAD_CHARS: i64 = 300;
 const DAY: i64 = 24 * 60 * 60 * 1_000;
 // How long another window or program may hold the file
@@ -43,37 +39,6 @@ create table if not exists clears (
     project_id text primary key,
     at integer not null
 )";
-
-const SECRETS: [&str; 8] = [
-    "crypt",
-    "password",
-    "passwd",
-    "pwd",
-    "passphrase",
-    "secret",
-    "identified",
-    "authentication_string",
-];
-const WRITES: [&str; 5] = ["insert", "update", "delete", "merge", "replace"];
-// What may follow the brackets of "values" in the same insert
-const AFTER_VALUES: [&str; 13] = [
-    "values",
-    "value",
-    "row",
-    "as",
-    "on",
-    "conflict",
-    "do",
-    "nothing",
-    "duplicate",
-    "key",
-    "update",
-    "where",
-    "returning",
-];
-// Words that start another command, when a ";" is missing before it
-const STARTS: [&str; 6] = ["alter", "create", "grant", "change", "pragma", "attach"];
-const READS: [&str; 6] = ["select", "table", "values", "show", "describe", "desc"];
 
 // Kept on this computer and never read from a project file
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,12 +82,11 @@ impl Outcome {
     }
 }
 
-// No Debug: the SQL can hold a password until it is checked
+// No Debug: the SQL can hold a password
 #[derive(Clone)]
 pub struct Command {
     pub connection_id: String,
     pub connection_name: String,
-    pub engine: Engine,
     pub is_production: bool,
     // Milliseconds since 1970
     pub at: i64,
@@ -178,12 +142,7 @@ impl History {
     // False when there was nothing to store
     pub fn flush(&self) -> Result<bool> {
         let _writer = lock(&self.writer);
-        // The queue is free again before the texts are checked: push runs on the main thread
-        let waiting = std::mem::take(&mut *lock(&self.queue));
-        let commands: Vec<(i64, Command)> = waiting
-            .into_iter()
-            .filter(|(_, command)| !sets_password(&command.sql, command.engine))
-            .collect();
+        let commands = std::mem::take(&mut *lock(&self.queue));
         if commands.is_empty() {
             return Ok(false);
         }
@@ -467,239 +426,4 @@ fn prune(db: &Transaction, settings: Settings) -> rusqlite::Result<usize> {
     }
 
     Ok(removed)
-}
-
-// Errs on the side of true: a command that is missed costs less than a password on the disk
-pub fn sets_password(sql: &str, engine: Engine) -> bool {
-    has_password(sql, engine, COMMENT_DEPTH)
-}
-
-// What one statement holds
-#[derive(Default)]
-struct Seen<'a> {
-    words: Vec<&'a str>,
-    writes: bool,
-    inserts: bool,
-    updates: bool,
-    has_second: bool,
-    depth: usize,
-    has_values: bool,
-    names_key: bool,
-    // The columns of an insert stand between the first "(" and the values, or before "=" after "set"
-    opened: bool,
-    has_set: bool,
-    past_columns: bool,
-    has_secret_column: bool,
-    sets_secret: bool,
-    has_secret: bool,
-    has_key: bool,
-    has_string: bool,
-    has_number: bool,
-}
-
-impl Seen<'_> {
-    fn secret_name(&mut self) {
-        self.has_secret = true;
-        self.has_secret_column |= self.opened && !self.has_set && !self.past_columns;
-    }
-
-    fn sets_password(&self) -> bool {
-        let is = |place: usize, all: &[&str]| {
-            self.words
-                .get(place)
-                .is_some_and(|word| is_one_of(word, all))
-        };
-        // The owner's decision: an insert into a password column is kept with its values
-        if is(0, &["insert", "replace"])
-            && self.has_secret_column
-            && !self.updates
-            && !self.has_second
-        {
-            return false;
-        }
-        if self.sets_secret {
-            return true;
-        }
-
-        let only_reads = is(0, &READS) || (is(0, &["with", "explain"]) && !self.writes);
-        // Here a password without quotes is a typo, and it is still a password
-        let is_account = self.has_key
-            || is(0, &["set"])
-            || (is(0, &["create", "alter"]) && is(1, &["user", "role"]));
-        // The text there is the default of some column
-        let is_table = is(0, &["create"])
-            && is(1, &["table", "temp", "temporary", "unlogged"])
-            && !self.past_columns
-            && !self.has_second;
-        let has_value = self.has_string || (self.has_number && self.inserts);
-
-        self.has_secret && (is_account || (has_value && !only_reads && !is_table))
-    }
-}
-
-fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
-    let mut scan = Scan::new(sql, engine);
-    let mut seen = Seen::default();
-    // Up to the first plain word: in "password = crypt(" a function name comes after a symbol
-    let mut follows_secret = false;
-    let mut follows_symbol = false;
-    let mut after_name = false;
-
-    while let Some(token) = scan.next() {
-        let text = &sql[scan.start..scan.offset];
-        let after_symbol = std::mem::replace(&mut follows_symbol, false);
-        let is_value = match token {
-            Token::Word(word) => {
-                let is_set = is_one_of(word, &["set"]);
-                seen.has_second |= !seen.words.is_empty() && is_one_of(word, &STARTS)
-                    || is_set && (seen.has_set || seen.past_columns)
-                    || seen.has_values && seen.depth == 0 && !is_one_of(word, &AFTER_VALUES);
-                seen.has_values |= seen.depth == 0 && is_one_of(word, &["values", "value"]);
-                // Any column name can follow
-                seen.has_values &= !is_one_of(word, &["returning"]);
-                seen.names_key |= is_one_of(word, &["pragma", "attach"]);
-                if seen.words.len() < 2 {
-                    seen.words.push(word);
-                }
-                seen.inserts |= is_one_of(word, &["insert", "replace", "merge"]);
-                seen.has_set |= is_set;
-                seen.writes |= is_one_of(word, &WRITES);
-                seen.updates |= is_one_of(word, &["update"]);
-                seen.past_columns |= is_one_of(word, &["values", "value", "select", "with"]);
-                // The bundled SQLite has no encryption, but the command can be typed
-                let is_key = engine == Engine::Sqlite
-                    && seen.names_key
-                    && is_one_of(word, &["key", "rekey", "hexkey", "hexrekey"]);
-                let is_secret = is_key || is_secret_name(word);
-                seen.has_key |= is_key;
-                if is_secret {
-                    seen.secret_name();
-                }
-                after_name = is_secret;
-                follows_secret = is_secret || (follows_secret && after_symbol);
-                continue;
-            }
-            Token::Symbol(_) => {
-                seen.opened |= text == "(";
-                match text {
-                    "(" => seen.depth += 1,
-                    ")" => seen.depth = seen.depth.saturating_sub(1),
-                    _ => {}
-                }
-                seen.has_secret_column |=
-                    text == "=" && after_name && seen.has_set && !seen.past_columns;
-                after_name = false;
-                follows_symbol = true;
-                continue;
-            }
-            Token::End => {
-                if seen.sets_password() {
-                    return true;
-                }
-                seen = Seen::default();
-                follows_secret = false;
-                continue;
-            }
-            // SQLite reads "text" as a string when there is no such column
-            Token::Name => engine == Engine::Sqlite && text.starts_with('"'),
-            Token::Literal => text != "''",
-        };
-
-        if holds_secret(text) {
-            return true;
-        }
-        seen.sets_secret |= is_value && follows_secret;
-        let is_secret = match token {
-            Token::Name => is_secret_name(text),
-            _ => names_secret(text),
-        };
-        let is_number = text.starts_with(|first: char| first.is_ascii_digit());
-        if is_secret {
-            seen.secret_name();
-        }
-        after_name = is_secret && matches!(token, Token::Name);
-        seen.has_string |= is_value && !is_number;
-        seen.has_number |= is_value && is_number;
-        follows_secret = is_secret || (follows_secret && after_symbol);
-    }
-    if seen.sets_password() {
-        return true;
-    }
-
-    // A command that is commented out is stored along with the next one
-    depth > 0
-        && commented_out(sql, scan.comments.iter().map(|(range, _)| range.clone()))
-            .iter()
-            .any(|comment| has_password(comment, engine, depth - 1))
-}
-
-// Each comment alone, and the line comments that follow one another also as one text
-fn commented_out(sql: &str, comments: impl Iterator<Item = Range<usize>>) -> Vec<String> {
-    let mut texts = Vec::new();
-    let mut block = String::new();
-    let mut lines = 0;
-    let mut end = 0;
-
-    for range in comments {
-        let comment = &sql[range.clone()];
-        let text = comment.trim_matches(['-', '#', '/', '*', '!', ' ', '\n', '\r']);
-        texts.push(text.to_string());
-
-        if comment.starts_with("/*") || !sql[end..range.start].trim().is_empty() {
-            if lines > 1 {
-                texts.push(std::mem::take(&mut block));
-            }
-            block.clear();
-            lines = 0;
-        }
-        if !comment.starts_with("/*") {
-            block.push_str(text);
-            block.push('\n');
-            lines += 1;
-        }
-        end = range.end;
-    }
-    if lines > 1 {
-        texts.push(block);
-    }
-
-    texts
-}
-
-fn is_one_of(word: &str, all: &[&str]) -> bool {
-    all.iter().any(|other| word.eq_ignore_ascii_case(other))
-}
-
-fn names_secret(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-
-    SECRETS.iter().any(|secret| text.contains(secret))
-}
-
-// "user_pass" is a secret and "passenger" is not
-fn is_secret_name(name: &str) -> bool {
-    names_secret(name)
-        || name
-            .split(|next: char| !next.is_alphanumeric())
-            .any(|part| is_one_of(part, &["pass", "pw", "userpass"]))
-}
-
-// A string that holds a secret itself: 'password=x', '{"password": "x"}', 'postgres://ann:x@host'
-fn holds_secret(text: &str) -> bool {
-    let inside = text.trim_matches(['\'', '"', '`', '$', '[', ']']);
-    let has_login = inside.split("://").skip(1).any(|address| {
-        address
-            .split_once('@')
-            .is_some_and(|(login, _)| login.contains(':'))
-    });
-    if has_login {
-        return true;
-    }
-
-    let lower = inside.to_ascii_lowercase();
-    SECRETS.iter().any(|secret| {
-        lower
-            .split_once(secret)
-            .is_some_and(|(_, rest)| rest.contains(['=', ':', '\'', '"']))
-    })
 }

@@ -553,7 +553,7 @@ impl QueryTab {
         self.focus(window, cx);
     }
 
-    fn open_unlock(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_unlock(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.unlock_open = open;
         let label = format!("Type {}", self.connection.name);
         self.unlock_name.update(cx, |input, cx| {
@@ -957,7 +957,6 @@ impl QueryTab {
         self.sent = Some(Command {
             connection_id: self.connection.connection_id.clone(),
             connection_name: self.connection.name.clone(),
-            engine: self.connection.target.engine(),
             is_production: self.connection.kind == ConnectionKind::Production,
             at: now(),
             millis: 0,
