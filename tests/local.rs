@@ -158,3 +158,24 @@ fn a_project_keeps_its_id_after_many_others() {
 
     assert_eq!(local.opened("/work/shop".as_ref()).unwrap(), shop);
 }
+
+// A project first opened through a link keeps its scratchpad under its real path.
+// GIVEN a project known by a link to its folder
+// WHEN it is opened by the folder itself
+// THEN it has the same id, and is known by the folder
+#[test]
+fn a_link_and_its_folder_are_one_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (folder, link) = (base.join("shop"), base.join("link"));
+    std::fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    let local = Local::at(base.join("data"));
+
+    let by_link = local.opened(&link).unwrap();
+    let by_folder = local.opened(&folder).unwrap();
+
+    assert_eq!(by_link.project_id, by_folder.project_id);
+    assert_eq!(by_folder.root, folder);
+    assert_eq!(local.read().unwrap().projects.len(), 1);
+}

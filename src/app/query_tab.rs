@@ -91,9 +91,10 @@ pub struct QueryTab {
     saved: SharedString,
     is_dirty: bool,
     scratchpad: Option<NewestFile>,
-    // Writes of the scratchpad: started, on their way, and the newest one in the file
-    writes: u64,
+    // Writes on their way: the file can still change under a tab that matches it
     in_flight: usize,
+    // Of the scratchpad: writes started, and the newest one in the file
+    writes: u64,
     landed: u64,
     needs_approval: bool,
     notice: Option<SharedString>,
@@ -259,7 +260,7 @@ impl QueryTab {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.is_dirty && !matches!(self.source, Source::Scratchpad(_))
+        (self.is_dirty || self.in_flight > 0) && !matches!(self.source, Source::Scratchpad(_))
     }
 
     fn notify_error(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -328,20 +329,24 @@ impl QueryTab {
         let written = text.clone();
         let work = cx
             .background_spawn(async move { save_query(&path, &written, &before, agreed.as_ref()) });
+        self.in_flight += 1;
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(Some(disk)) => this.ask_overwrite(disk, closes, window, cx),
-                Ok(None) => {
-                    this.is_dirty = this.editor.read(cx).value() != text;
-                    this.saved = text;
-                    this.notice = None;
-                    if closes && !this.is_dirty {
-                        this.close(window, cx);
+            this.update_in(cx, |this, window, cx| {
+                this.in_flight -= 1;
+                match result {
+                    Ok(Some(disk)) => this.ask_overwrite(disk, closes, window, cx),
+                    Ok(None) => {
+                        this.is_dirty = this.editor.read(cx).value() != text;
+                        this.saved = text;
+                        this.notice = None;
+                        if closes && !this.is_dirty() {
+                            this.close(window, cx);
+                        }
                     }
-                    cx.notify();
+                    Err(error) => this.notify_error(format!("{error:#}"), cx),
                 }
-                Err(error) => this.notify_error(format!("{error:#}"), cx),
+                cx.notify();
             })
             .ok();
         })
@@ -461,6 +466,8 @@ impl QueryTab {
             .scratchpad
             .get_or_insert_with(|| NewestFile::new(path.clone()))
             .clone();
+        // This write has all the text a waiting autosave would bring
+        self._autosave = None;
         self.writes += 1;
         self.in_flight += 1;
         let number = self.writes;

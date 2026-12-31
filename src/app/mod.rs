@@ -113,6 +113,10 @@ pub struct OpenedProject {
 
 impl Opened {
     pub fn project(root: PathBuf) -> Result<Self> {
+        // A project has one id, whatever link leads to it
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("cannot open {}", root.display()))?;
         let project = Project::open(&root)?;
         let name = root.file_name().map_or_else(
             || "unidb".into(),

@@ -169,6 +169,8 @@ pub struct Shell {
     focus_before: Option<FocusHandle>,
     // The login was refused while something else had the window
     waits_to_ask: bool,
+    // The window closes once its scratchpad is written
+    is_closing: bool,
     message: Option<SharedString>,
     open: HashSet<SharedString>,
     rows: Rc<TreeRows>,
@@ -299,6 +301,7 @@ impl Shell {
             overlay: None,
             focus_before: None,
             waits_to_ask: false,
+            is_closing: false,
             message: None,
             open: HashSet::new(),
             rows: Rc::default(),
@@ -1651,6 +1654,10 @@ impl Shell {
     }
 
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.is_closing {
+            return false;
+        }
+
         let tabs = self.tabs.clone();
         let scratchpad = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
         let layout = self.write_layout(cx);
@@ -1658,6 +1665,7 @@ impl Shell {
             return self.ask_unsaved(true, window, cx);
         }
 
+        self.is_closing = true;
         cx.spawn_in(window, async move |this, cx| {
             let has_scratchpad = match scratchpad {
                 Some(written) => written.await,
@@ -1668,6 +1676,7 @@ impl Shell {
                 None => true,
             };
             this.update_in(cx, |this, window, cx| {
+                this.is_closing = false;
                 let closes = if has_scratchpad && has_layout {
                     this.may_close(window, cx)
                 } else {
