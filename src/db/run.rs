@@ -233,7 +233,12 @@ impl Sink {
 
     // Cancelled, and nobody is left to read the rest
     pub fn is_left(&self) -> bool {
-        self.leaving.is_set() && *self.cancel_sent.borrow()
+        *self.cancel_sent.borrow() && self.leaving.is_set()
+    }
+
+    // A statement that was not sent yet must not start any more
+    pub fn is_unwanted(&self) -> bool {
+        *self.cancel_sent.borrow() || self.leaving.is_set()
     }
 
     pub async fn columns(&mut self, columns: Vec<Column>) {

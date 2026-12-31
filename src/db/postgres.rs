@@ -16,7 +16,7 @@ use super::run::{Cell, Column, Kind, Messages, Sink};
 use super::{Access, CANCEL_TIMEOUT, DbError, Password, Server, Tls, only_reads, tls};
 
 // The server takes a cancel without an answer, so this is the time to act on it
-const CANCEL_LANDS: Duration = Duration::from_millis(100);
+const CANCEL_LANDS: Duration = Duration::from_millis(500);
 
 pub struct Postgres {
     client: Client,
@@ -110,6 +110,11 @@ impl Postgres {
         }
     }
 
+    // Nothing more is read, not even the rest of an answer
+    pub fn hang_up(&self) {
+        self.connection.abort();
+    }
+
     pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
         if self.access == Access::Write {
             return self.statement(sql, sink).await;
@@ -168,6 +173,11 @@ impl Postgres {
         kinds: &[Kind],
         sink: &mut Sink,
     ) -> Result<Option<u64>, DbError> {
+        if sink.is_unwanted() {
+            return Err(DbError::new("cancelled"));
+        }
+
+        let droppable = self.access == Access::ReadOnly || only_reads(sql);
         let stream = self
             .client
             .simple_query_raw(sql)
@@ -175,7 +185,6 @@ impl Postgres {
             .map_err(|error| db_error(&error, sql))?;
         let mut stream = pin!(stream);
         let mut affected = None;
-        let droppable = self.access == Access::ReadOnly || only_reads(sql);
         while let Some(message) = stream.next().await {
             match message {
                 Ok(SimpleQueryMessage::Row(row)) => {
@@ -190,8 +199,10 @@ impl Postgres {
                     let wanted = sink.row(cells).await;
                     if sink.is_left() {
                         // Read to its end, a cancelled write that returns rows still commits
-                        sleep(CANCEL_LANDS).await;
-                        self.connection.abort();
+                        if !droppable {
+                            sleep(CANCEL_LANDS).await;
+                        }
+                        self.hang_up();
                         return Err(DbError::lost("the connection is closed"));
                     }
                     let is_cancelled = *sink.cancel_sent.borrow();

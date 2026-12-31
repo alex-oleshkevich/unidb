@@ -26,6 +26,7 @@ const MAX_MESSAGE_CHARS: usize = 2_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_AGAIN: Duration = Duration::from_millis(50);
+const MAX_CANCEL_AGAIN: Duration = Duration::from_secs(1);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 
 static QUITTING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
@@ -253,9 +254,15 @@ impl Session {
                     leaving.wait().await;
                     tokio::time::sleep(CANCEL_TIMEOUT).await;
                 };
-                tokio::select! {
-                    () = perform(&mut db, job) => {}
-                    () = too_long => return,
+                let is_stuck = tokio::select! {
+                    () = perform(&mut db, job) => false,
+                    () = too_long => true,
+                };
+                if is_stuck {
+                    if let Db::Postgres(db) = &db {
+                        db.hang_up();
+                    }
+                    return;
                 }
             }
         });
@@ -326,24 +333,19 @@ async fn perform(db: &mut Db, job: Job) {
         }
 
         let started = Instant::now();
+        let mut pause = CANCEL_AGAIN;
         loop {
             // A server that takes no cancel must not hold the statement for good
             if canceller.cancel().await || started.elapsed() >= CANCEL_TIMEOUT {
                 cancel_sent.send_replace(true);
-                if !leaving.is_set() {
-                    tokio::select! {
-                        biased;
-                        _ = &mut finished => return,
-                        () = leaving.wait() => continue,
-                    }
-                }
             }
             // One that came before the statement had started is lost
             tokio::select! {
                 biased;
                 _ = &mut finished => return,
-                () = tokio::time::sleep(CANCEL_AGAIN) => {}
+                () = tokio::time::sleep(pause) => {}
             }
+            pause = (pause * 2).min(MAX_CANCEL_AGAIN);
         }
     });
 
