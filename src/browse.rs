@@ -123,6 +123,13 @@ impl PageSql {
         })
     }
 
+    pub fn position(&self, field: Field, offset: usize) -> usize {
+        match field {
+            Field::Filter => self.filter.start + offset,
+            Field::Order => self.order.start + offset,
+        }
+    }
+
     // Where a position in the whole statement falls in what the user typed
     pub fn field_at(&self, position: usize) -> Option<(Field, usize)> {
         [(Field::Filter, &self.filter), (Field::Order, &self.order)]

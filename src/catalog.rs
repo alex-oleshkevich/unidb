@@ -33,6 +33,8 @@ pub struct TableColumn {
     // MySQL leaves it out of *
     pub is_invisible: bool,
     pub fill: Fill,
+    // PostgreSQL refuses to sort by json, xml, point and some other types
+    pub has_order: bool,
     // What an enum allows, empty for any other type
     pub values: Vec<String>,
 }
@@ -45,6 +47,8 @@ pub struct Table {
     pub estimated_rows: Option<u64>,
     // Only SQLite has it, and not in every table
     pub has_rowid: bool,
+    // Columns of a virtual table that a condition can name and * leaves out
+    pub has_hidden_columns: bool,
     pub columns: Vec<TableColumn>,
 }
 
@@ -140,6 +144,8 @@ impl Catalog {
             has_rowid,
             is_invisible,
             fill,
+            has_order,
+            has_hidden_columns,
         ] in read(session, queries.columns).await?
         {
             let is_same = tables
@@ -156,6 +162,7 @@ impl Catalog {
                     },
                     estimated_rows: rows.parse().ok(),
                     has_rowid: has_rowid == "1",
+                    has_hidden_columns: has_hidden_columns == "1",
                     columns: Vec::new(),
                 });
             }
@@ -180,6 +187,7 @@ impl Catalog {
                         "identity" => Fill::Identity,
                         _ => Fill::Anyone,
                     },
+                    has_order: has_order != "0",
                 });
             }
         }
@@ -306,7 +314,23 @@ fn queries(engine: Engine) -> Queries {
 
 const POSTGRES: Queries = Queries {
     current_schema: "select coalesce(pg_catalog.current_schema(), 'public')",
-    columns: "select n.nspname, c.relname,
+    // An array and a domain sort when what they are made of does
+    columns: "with recursive parts(type_id, part_id) as (
+  select distinct a.atttypid, a.atttypid from pg_catalog.pg_attribute a where a.attnum > 0
+  union all
+  select p.type_id, case t.typtype when 'd' then t.typbasetype else t.typelem end
+  from parts p join pg_catalog.pg_type t on t.oid = p.part_id
+  where t.typtype = 'd' or t.typcategory = 'A' and t.typelem <> 0
+), sortable(type_id) as (
+  select p.type_id from parts p join pg_catalog.pg_type t on t.oid = p.part_id
+  where t.typtype in ('e', 'r', 'm') or exists (
+    select from pg_catalog.pg_opclass o join pg_catalog.pg_am m on m.oid = o.opcmethod
+    where m.amname = 'btree' and o.opcdefault and (o.opcintype = t.oid or exists (
+      select from pg_catalog.pg_cast s
+      where s.castsource = t.oid and s.casttarget = o.opcintype
+        and s.castmethod = 'b' and s.castcontext = 'i')))
+)
+select n.nspname, c.relname,
        case when c.relkind in ('v', 'm') then 'view' else 'table' end,
        case when c.relkind in ('v', 'f') or c.reltuples < 0 then null else c.reltuples::bigint end,
        a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),
@@ -320,7 +344,8 @@ const POSTGRES: Queries = Queries {
        null, null,
        -- PostgreSQL 11 has no attgenerated
        case when a.attidentity = 'a' then 'identity'
-            when a.atthasdef and pg_catalog.to_jsonb(a) ->> 'attgenerated' <> '' then 'computed' end
+            when a.atthasdef and pg_catalog.to_jsonb(a) ->> 'attgenerated' <> '' then 'computed' end,
+       case when a.atttypid in (select s.type_id from sortable s) then 1 else 0 end, null
 from pg_catalog.pg_class c
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
 left join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
@@ -366,7 +391,8 @@ const MYSQL: Queries = Queries {
        case when c.is_nullable = 'YES' then 1 else 0 end,
        k.ordinal_position, null, null, c.extra like '%INVISIBLE%',
        case when c.extra like '%VIRTUAL GENERATED%' or c.extra like '%STORED GENERATED%'
-            then 'computed' end
+            then 'computed' end,
+       null, null
 from information_schema.tables t
 left join information_schema.columns c
   on c.table_schema = t.table_schema and c.table_name = t.table_name
@@ -392,8 +418,9 @@ const SQLITE: Queries = Queries {
     current_schema: "select 'main'",
     columns: "select 'main', t.name, t.type, null, c.name, lower(c.type),
        case when c.\"notnull\" = 0 and c.pk = 0 then 1 else 0 end,
-       nullif(c.pk, 0), null, (select 1 - l.wr from pragma_table_list(t.name) l), null,
-       case when c.hidden in (2, 3) then 'computed' end
+       nullif(c.pk, 0), null, (select l.wr = 0 and l.type <> 'view' from pragma_table_list(t.name) l), null,
+       case when c.hidden in (2, 3) then 'computed' end, null,
+       exists (select 1 from pragma_table_xinfo(t.name) h where h.hidden = 1)
 from sqlite_schema t left join pragma_table_xinfo(t.name) c on c.hidden <> 1
 where t.type in ('table', 'view') and t.name not like 'sqlite\\_%' escape '\\'
 order by t.name, c.cid",

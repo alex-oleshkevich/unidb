@@ -321,6 +321,31 @@ impl Grid {
         });
     }
 
+    // The columns on the screen with their names, a pinned one with true
+    pub fn shown_columns(&self) -> Vec<(String, bool)> {
+        self.order
+            .iter()
+            .enumerate()
+            .map(|(place, column)| (self.columns[*column].name.clone(), place < self.pinned))
+            .collect()
+    }
+
+    // Pinned columns stay before the others, so nothing moves across that line
+    pub fn can_shift(&self, place: usize, is_down: bool) -> bool {
+        if is_down {
+            place + 1 < self.order.len() && place + 1 != self.pinned
+        } else {
+            place > 0 && place != self.pinned
+        }
+    }
+
+    pub fn shift(&mut self, place: usize, is_down: bool) {
+        if self.can_shift(place, is_down) {
+            let other = if is_down { place + 1 } else { place - 1 };
+            self.reorder(|this| this.order.swap(place, other));
+        }
+    }
+
     // True when a column became wider
     pub fn push(&mut self, rows: Vec<Row>) -> bool {
         let measured = if self.is_measured {
