@@ -548,12 +548,15 @@ fn only_the_palette_shows_commands(cx: &mut TestAppContext) {
 }
 
 // A query is found by what it says when its name says nothing.
-// GIVEN the queries "a.sql" with "FROM shipments" in it and "b.sql" without
+// GIVEN the queries "a.sql" with "FROM" and "shipments" on two lines and "b.sql" without
 // WHEN "from ship" is typed after Ctrl+P
 // THEN "a.sql" is the only one left
 #[gpui_kit::test]
 fn finds_a_query_by_its_text(cx: &mut TestAppContext) {
-    let queries = [("a.sql", "select *\nFROM shipments"), ("b.sql", "select 1")];
+    let queries = [
+        ("a.sql", "select *\nFROM\n  shipments"),
+        ("b.sql", "select 1"),
+    ];
     let opening = open_queries(SQLITE_FILE, &queries, cx);
 
     opening.press("secondary-p", cx);
@@ -640,4 +643,104 @@ fn a_tree_closed_by_hand_stays_closed(cx: &mut TestAppContext) {
     opening.press("secondary-alt-b", cx);
 
     assert!(!has_tree(cx));
+}
+
+// Keys still work after the place that had the focus is hidden.
+// GIVEN an 800 px wide window with the focus in the filter of the tree
+// WHEN Ctrl+Alt+B is pressed, and then once more
+// THEN the tree is hidden, and then it is back
+#[gpui_kit::test]
+fn keys_work_after_the_tree_is_hidden(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let has_tree =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("filter").is_some());
+    cx.simulate_window_resize(opening.window, size(px(800.), px(600.)));
+    opening.press("secondary-shift-f", cx);
+
+    opening.press("secondary-alt-b", cx);
+    assert!(!has_tree(cx));
+    opening.press("secondary-alt-b", cx);
+    assert!(has_tree(cx));
+}
+
+// A closed palette does not give the focus to a tree that is hidden by now.
+// GIVEN a 1280 px wide window with the value panel open and the focus in the filter of the tree
+// WHEN the palette opens, the window becomes 800 px wide, and Escape closes the palette
+// THEN the tree is hidden, and Ctrl+B still shows it
+#[gpui_kit::test]
+fn the_palette_gives_no_focus_to_a_hidden_tree(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let has_tree =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("filter").is_some());
+    cx.simulate_window_resize(opening.window, size(px(1280.), px(800.)));
+    opening.press("secondary-alt-b", cx);
+    opening.press("secondary-shift-f", cx);
+
+    opening.press("secondary-k", cx);
+    cx.simulate_window_resize(opening.window, size(px(800.), px(600.)));
+    opening.press("escape", cx);
+    assert!(!has_tree(cx));
+    opening.press("secondary-b", cx);
+    assert!(has_tree(cx));
+}
+
+// The palette opens the query it shows, though the list has changed under it.
+// GIVEN the queries "a.sql" and "b.sql", and "a.sql" deleted by another program
+// WHEN Refresh is clicked, the palette opens before the answer, and "b.sql" is picked after it
+// THEN "b.sql" is open
+#[gpui_kit::test]
+fn the_palette_opens_the_query_it_shows(cx: &mut TestAppContext) {
+    let queries = [("a.sql", "select 1"), ("b.sql", "select 2")];
+    let opening = open_queries(SQLITE_FILE, &queries, cx);
+    let shown = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| window.find_all_by_label("b.sql").len())
+    };
+    let before = shown(cx);
+    fs::remove_file(opening.root.path().join("queries/a.sql")).unwrap();
+
+    opening.with(cx, |window, cx| {
+        window.click("refresh", cx);
+        window.press("secondary-p", cx);
+    });
+    opening.with(cx, |window, cx| window.input("b.sql", cx));
+    opening.press("enter", cx);
+
+    assert!(shown(cx) > before);
+}
+
+// A database opened by its address has no form to allow writes in, so a query asks.
+// GIVEN a SQLite file opened by its path, with its table "items" in a tab
+// WHEN "Read-only" in the status bar is clicked
+// THEN a query tab asks whether to allow writes
+#[gpui_kit::test]
+fn a_table_of_an_address_leads_to_allowing_writes(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let path = root.path().join("till.db");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("create table items (id integer)")
+        .unwrap();
+    let mut opened = Opened::quick(path.to_str().unwrap()).unwrap();
+    opened.scratchpad = data.path().join("scratchpad.sql");
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+
+    // The schema crosses from another thread to the window
+    let started = Instant::now();
+    loop {
+        opening.press("secondary-p", cx);
+        opening.with(cx, |window, cx| window.input("items", cx));
+        if opening.lists("items", cx) {
+            break;
+        }
+        assert!(started.elapsed() < PATIENCE, "the schema did not load");
+        opening.press("escape", cx);
+        thread::sleep(Duration::from_millis(20));
+    }
+    opening.press("enter", cx);
+    assert!(!opening.sees("Allow", cx));
+
+    opening.with(cx, |window, cx| window.click("status-read-only", cx));
+
+    assert!(opening.sees("Allow", cx));
 }

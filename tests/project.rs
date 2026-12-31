@@ -346,3 +346,23 @@ fn reads_the_start_of_every_query() {
     assert_eq!(texts[1], None);
     assert!(texts[2].as_ref().unwrap().starts_with("select 'caf"));
 }
+
+// A folder full of long queries does not fill the memory.
+// GIVEN 70 queries of 64 KB each
+// WHEN their texts are read for the palette
+// THEN 4 MB of them are read, and the rest have no text
+#[test]
+fn reads_no_more_than_the_palette_may_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<PathBuf> = (0..70)
+        .map(|number| dir.path().join(format!("{number}.sql")))
+        .collect();
+    for path in &paths {
+        fs::write(path, "x".repeat(64 * 1024)).unwrap();
+    }
+
+    let texts = query_texts(&paths);
+
+    assert_eq!(texts.iter().flatten().count(), 64);
+    assert_eq!(texts[64], None);
+}

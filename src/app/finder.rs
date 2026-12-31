@@ -1,4 +1,5 @@
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -27,7 +28,7 @@ const DETAIL_CHARS: usize = 80;
 
 pub enum Pick {
     Table { entry: usize, table: usize },
-    Query(usize),
+    Query(PathBuf),
     Scratchpad,
     Command(Box<dyn Action>),
 }
@@ -53,7 +54,7 @@ pub enum FinderEvent {
 
 pub struct Finder {
     pub all: Rc<Vec<Found>>,
-    texts: Vec<Option<QueryText>>,
+    texts: HashMap<PathBuf, QueryText>,
     shown: Vec<usize>,
     query: String,
     placeholder: &'static str,
@@ -74,7 +75,7 @@ impl Finder {
         command.read(cx).focus_handle(cx).focus(window, cx);
         let mut this = Self {
             all: Rc::new(all),
-            texts: Vec::new(),
+            texts: HashMap::new(),
             shown: Vec::new(),
             query: String::new(),
             placeholder,
@@ -89,15 +90,19 @@ impl Finder {
     // The palette opens at once, and the texts join it when they are read
     fn read(&self, queries: Vec<PathBuf>, cx: &mut Context<Self>) {
         let work = cx.background_spawn(async move {
-            query_texts(&queries)
+            let texts = query_texts(&queries);
+            queries
                 .into_iter()
-                .map(|text| {
-                    text.map(|text| QueryText {
+                .zip(texts)
+                .filter_map(|(path, text)| {
+                    let text = text?;
+                    let text = QueryText {
                         start: first_words(&text).into(),
-                        lowercase: text.to_lowercase(),
-                    })
+                        lowercase: one_line(&text).to_lowercase(),
+                    };
+                    Some((path, text))
                 })
-                .collect::<Vec<_>>()
+                .collect::<HashMap<_, _>>()
         });
         cx.spawn(async move |this, cx| {
             let texts = work.await;
@@ -112,15 +117,15 @@ impl Finder {
     }
 
     fn text(&self, found: &Found) -> Option<&QueryText> {
-        match found.pick {
-            Pick::Query(index) => self.texts.get(index)?.as_ref(),
+        match &found.pick {
+            Pick::Query(path) => self.texts.get(path),
             Pick::Table { .. } | Pick::Scratchpad | Pick::Command(_) => None,
         }
     }
 
     fn search(&mut self, query: &str, cx: &mut Context<Self>) {
         let mut score = fuzzy(query);
-        let words = query.trim().to_lowercase();
+        let words = one_line(query).to_lowercase();
         let mut scored: Vec<(u32, usize)> = self
             .all
             .iter()
@@ -248,6 +253,10 @@ impl Render for Finder {
                 cx,
             ))
     }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn first_words(text: &str) -> String {

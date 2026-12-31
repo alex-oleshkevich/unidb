@@ -35,7 +35,7 @@ use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popove
 use super::query_tab::{QueryTab, Source, file_title};
 use super::reader::SharedReader;
 use super::suggest::SharedCatalog;
-use super::tab::OpenTab;
+use super::tab::{OpenTab, table_icon};
 use super::table_tab::TableTab;
 use super::tree::{self, Node, TreeRows, connection_row, group_row, schema_row};
 use super::value_panel::ValuePanel;
@@ -178,6 +178,7 @@ pub struct Shell {
     tight: Option<Tight>,
     value_panel: Entity<ValuePanel>,
     focus: FocusHandle,
+    tree_focus: FocusHandle,
     frame_stats: Option<Rc<RefCell<FrameStats>>>,
 }
 
@@ -281,6 +282,7 @@ impl Shell {
                 cx.new(|cx| ValuePanel::new(&shell, window, cx))
             },
             focus,
+            tree_focus: cx.focus_handle(),
             frame_stats: std::env::var_os("UNIDB_FRAME_STATS").map(|_| Rc::default()),
         };
         if this.entries.len() == 1 {
@@ -1237,7 +1239,12 @@ impl Shell {
     }
 
     fn switch_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let has_focus = self.in_tree(window, cx);
+        // Behind a dialog, it is where the focus goes when the dialog closes
+        let focused = match &self.overlay {
+            Some(_) => self.focus_before.clone(),
+            None => window.focused(cx),
+        };
+        let has_focus = focused.is_some_and(|focused| self.tree_focus.contains(&focused, window));
         self.workbench
             .update(cx, |state, cx| state.toggle(Side::Left, window, cx));
         if !has_focus {
@@ -1245,16 +1252,12 @@ impl Shell {
         }
 
         // Keys do not reach the window from a hidden row
-        match self.tabs.get(self.active) {
-            Some(tab) => tab.focus(window, cx),
-            None => self.focus.focus(window, cx),
-        }
-    }
-
-    fn in_tree(&self, window: &Window, cx: &App) -> bool {
-        [&self.tree, &self.query_tree]
-            .iter()
-            .any(|tree| tree.focus_handle(cx).contains_focused(window, cx))
+        self.focus_behind(window, cx, |this, window, cx| {
+            match this.tabs.get(this.active) {
+                Some(tab) => tab.focus(window, cx),
+                None => this.focus.focus(window, cx),
+            }
+        });
     }
 
     fn fit_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1505,7 +1508,7 @@ impl Shell {
                     .iter()
                     .enumerate()
                     .map(|(place, table)| Found {
-                        icon: Lucide::Table2,
+                        icon: table_icon(table.kind),
                         label: table.name.clone().into(),
                         detail: if table.schema == catalog.current_schema {
                             entry.connection.name.clone().into()
@@ -1527,12 +1530,13 @@ impl Shell {
             is_production: false,
             pick,
         };
-        all.extend(
-            self.queries
-                .iter()
-                .enumerate()
-                .map(|(index, path)| plain(Lucide::FileCode, file_title(path), Pick::Query(index))),
-        );
+        all.extend(self.queries.iter().map(|path| {
+            plain(
+                Lucide::FileCode,
+                file_title(path),
+                Pick::Query(path.clone()),
+            )
+        }));
         if with_commands {
             all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
         }
@@ -1592,7 +1596,7 @@ impl Shell {
                     };
                     this.pick(node, window, cx);
                 }
-                Pick::Query(index) => this.pick(Node::Query(*index), window, cx),
+                Pick::Query(path) => this.open_file(Source::File(path.clone()), window, cx),
                 Pick::Scratchpad => this.open_scratchpad(window, cx),
                 Pick::Command(action) => window.dispatch_action(action.boxed_clone(), cx),
             }
@@ -1607,7 +1611,7 @@ impl Shell {
         }
 
         let tab = self.tabs.get(self.active).cloned();
-        let in_tree = self.in_tree(window, cx);
+        let in_tree = self.tree_focus.contains_focused(window, cx);
         let tree_open = self.workbench.read(cx).panels().left.open;
         match tab {
             Some(tab) if in_tree || !tree_open => {
@@ -1911,7 +1915,11 @@ impl Shell {
                 )
         });
 
-        v_flex().size_full().child(databases).children(queries)
+        v_flex()
+            .track_focus(&self.tree_focus)
+            .size_full()
+            .child(databases)
+            .children(queries)
     }
 
     fn refresh_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2158,7 +2166,6 @@ impl Shell {
     fn status(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tree_open = self.workbench.read(cx).panels().left.open;
         let active = self.tabs.get(self.active);
-        let is_table = matches!(active, Some(OpenTab::Table(_)));
         let has_session = self
             .entries
             .iter()
@@ -2197,7 +2204,6 @@ impl Shell {
                                     .child(Icon::new(Lucide::Lock).size(px(14.)))
                                     .child("Read-only"),
                             )
-                            .disabled(is_table && self.home.is_none())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_write_access(window, cx);
                             }))
@@ -2221,8 +2227,13 @@ impl Shell {
             Some(OpenTab::Query(tab)) => {
                 tab.update(cx, |tab, cx| tab.open_unlock(true, window, cx));
             }
-            Some(OpenTab::Table(_)) => {
+            Some(OpenTab::Table(_)) if self.home.is_some() => {
                 self.open_form(Some(self.current_entry(cx)), window, cx);
+            }
+            // A database opened by its address has no form, and only a query can write to it
+            Some(OpenTab::Table(_)) => {
+                self.new_query(self.current_entry(cx), window, cx);
+                self.open_write_access(window, cx);
             }
             None => {}
         }
