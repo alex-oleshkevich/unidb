@@ -96,7 +96,10 @@ async fn csv_reads_back() {
         ..Options::new(Format::Csv)
     };
     let bare = written(export(options, &["id", "note", "more"], notes())).await;
-    assert!(bare.starts_with("1,\"a, \"\"b\"\"\nc|d*e\",\n2,=1+1,\"\"\n"), "{bare}");
+    assert!(
+        bare.starts_with("1,\"a, \"\"b\"\"\nc|d*e\",\n2,=1+1,\"\"\n"),
+        "{bare}"
+    );
 }
 
 // A text that reads like the NULL text is told from it, and a row of one NULL is not lost.
@@ -128,10 +131,24 @@ async fn csv_keeps_a_null_apart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn json_reads_back() {
     let mut rows = notes();
-    rows.push(vec![number("0.12345678901234567890"), text("t"), number("9.50")]);
+    rows.push(vec![
+        number("0.12345678901234567890"),
+        text("t"),
+        number("9.50"),
+    ]);
 
-    let json = written(export(Options::new(Format::Json), &["id", "note", "note"], rows.clone())).await;
-    let lines = written(export(Options::new(Format::JsonLines), &["id", "note", "note"], rows)).await;
+    let json = written(export(
+        Options::new(Format::Json),
+        &["id", "note", "note"],
+        rows.clone(),
+    ))
+    .await;
+    let lines = written(export(
+        Options::new(Format::JsonLines),
+        &["id", "note", "note"],
+        rows,
+    ))
+    .await;
 
     let objects: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
     let by_line: Vec<serde_json::Value> = lines
@@ -156,7 +173,10 @@ async fn json_reads_back() {
 async fn no_rows_are_an_empty_list() {
     let json = written(export(Options::new(Format::Json), &["id"], Vec::new())).await;
 
-    assert_eq!(serde_json::from_str::<Vec<i32>>(&json).unwrap(), Vec::<i32>::new());
+    assert_eq!(
+        serde_json::from_str::<Vec<i32>>(&json).unwrap(),
+        Vec::<i32>::new()
+    );
 }
 
 // A sheet program shows the same rows, and no text becomes a formula.
@@ -175,9 +195,12 @@ async fn xlsx_reads_back() {
         ..Options::new(Format::Xlsx)
     };
 
-    saved(export(Options::new(Format::Xlsx), &["id", "note", "more"], notes()), &path)
-        .await
-        .unwrap();
+    saved(
+        export(Options::new(Format::Xlsx), &["id", "note", "more"], notes()),
+        &path,
+    )
+    .await
+    .unwrap();
     saved(export(bare, &["id", "note", "more"], notes()), &bare_path)
         .await
         .unwrap();
@@ -195,7 +218,11 @@ async fn xlsx_reads_back() {
     assert_eq!(cell(3, 1), string("007"));
     assert_eq!(cell(3, 2), string("жёлтый"));
     let formulas = book.worksheet_formula("Sheet1").unwrap();
-    assert!(formulas.used_cells().all(|(_, _, formula)| formula.is_empty()));
+    assert!(
+        formulas
+            .used_cells()
+            .all(|(_, _, formula)| formula.is_empty())
+    );
 
     let mut book: Xlsx<_> = open_workbook(&bare_path).unwrap();
     let sheet = book.worksheet_range("Sheet1").unwrap();
@@ -209,7 +236,12 @@ async fn xlsx_reads_back() {
 // THEN a bar, a star and a line break do not end the cell, and a NULL differs from an empty text
 #[tokio::test(flavor = "multi_thread")]
 async fn markdown_is_a_table() {
-    let markdown = written(export(Options::new(Format::Markdown), &["id", "note", "more"], notes())).await;
+    let markdown = written(export(
+        Options::new(Format::Markdown),
+        &["id", "note", "more"],
+        notes(),
+    ))
+    .await;
 
     assert_eq!(
         markdown,
@@ -276,7 +308,13 @@ async fn sqlite(dir: &Path, script: &str) -> Session {
         .unwrap()
 }
 
-fn of_table(format: Format, engine: Engine, columns: Vec<Column>, session: Session, sql: &str) -> Export {
+fn of_table(
+    format: Format,
+    engine: Engine,
+    columns: Vec<Column>,
+    session: Session,
+    sql: &str,
+) -> Export {
     Export {
         options: Options::new(format),
         engine,
@@ -310,7 +348,14 @@ async fn exports_every_matching_row() {
     };
     let sql = PageSql::all(table, Engine::Sqlite, &page).unwrap().text;
 
-    let csv = written(of_table(Format::Csv, Engine::Sqlite, columns(&["id", "total"]), session, &sql)).await;
+    let csv = written(of_table(
+        Format::Csv,
+        Engine::Sqlite,
+        columns(&["id", "total"]),
+        session,
+        &sql,
+    ))
+    .await;
 
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines.len(), 1_101);
@@ -324,10 +369,20 @@ async fn exports_every_matching_row() {
 #[tokio::test(flavor = "multi_thread")]
 async fn changed_columns_fail_the_export() {
     let dir = tempfile::tempdir().unwrap();
-    let session = sqlite(dir.path(), "create table orders (id int, sum int); insert into orders values (1, 2)").await;
+    let session = sqlite(
+        dir.path(),
+        "create table orders (id int, sum int); insert into orders values (1, 2)",
+    )
+    .await;
     let path = dir.path().join("orders.csv");
 
-    let export = of_table(Format::Csv, Engine::Sqlite, columns(&["id", "total"]), session, "select * from orders");
+    let export = of_table(
+        Format::Csv,
+        Engine::Sqlite,
+        columns(&["id", "total"]),
+        session,
+        "select * from orders",
+    );
     let error = saved(export, &path).await.unwrap_err().to_string();
 
     assert!(error.contains("Reload"), "{error}");
@@ -372,14 +427,26 @@ async fn a_stopped_export_leaves_no_file() {
 async fn round_trip(engine: Engine, address: &str, create: &str, insert: &str) {
     let writer = open(address, Access::Write).await;
     let of_copy = create.replace("source", "copy");
-    for sql in ["drop table if exists source", "drop table if exists copy", create, &of_copy, insert] {
+    for sql in [
+        "drop table if exists source",
+        "drop table if exists copy",
+        create,
+        &of_copy,
+        insert,
+    ] {
         let seen = all(&writer, sql).await;
         assert!(seen.is_complete(), "{sql}: {:?}", seen.end);
     }
     let before = all(&writer, "select * from source order by id").await;
     let reader = open(address, Access::ReadOnly).await;
 
-    let export = of_table(Format::Sql, engine, before.columns.clone(), reader, "select * from source order by id");
+    let export = of_table(
+        Format::Sql,
+        engine,
+        before.columns.clone(),
+        reader,
+        "select * from source order by id",
+    );
     let script = written(export).await;
     for place in statements(&script, engine) {
         let sql = &script[place];
@@ -406,7 +473,7 @@ async fn sql_puts_the_rows_back_in_sqlite() {
         Engine::Sqlite,
         &format!("sqlite://{}", path.display()),
         "create table source (id integer, total real, note text, scan blob)",
-        r"insert into source values (1, 0.1, 'it''s a \ and a ""quote""', x'00ff'), (2, null, '', null)",
+        r#"insert into source values (1, 0.1, 'it''s a \ and a "quote"', x'00ff'), (2, null, '', null)"#,
     )
     .await;
 }

@@ -223,9 +223,7 @@ impl Exporter {
         });
         self._place = Some(cx.spawn(async move |this, cx| {
             let folder = folder.await.unwrap_or_default();
-            let Ok(answer) = cx.update(|cx| cx.prompt_for_new_path(&folder, Some(&name))) else {
-                return;
-            };
+            let answer = cx.update(|cx| cx.prompt_for_new_path(&folder, Some(&name)));
             let answer = answer.await;
             this.update(cx, |this, cx| match answer {
                 Ok(Ok(Some(path))) => {
