@@ -764,3 +764,26 @@ fn the_filter_shows_the_tree(cx: &mut TestAppContext) {
     opening.press("secondary-b", cx);
     assert!(!has_tree(cx));
 }
+
+// A question that closes gives the focus to something on the screen.
+// GIVEN a 1280 px wide window with an unsaved query, the value panel, and the focus in the filter
+// WHEN Ctrl+W asks, the window becomes 800 px wide, and Escape closes the question
+// THEN the tree is hidden, and Ctrl+B still shows it
+#[gpui_kit::test]
+fn a_question_gives_no_focus_to_a_hidden_tree(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let has_tree =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("filter").is_some());
+    cx.simulate_window_resize(opening.window, size(px(1280.), px(800.)));
+    opening.with(cx, |window, cx| window.input("select 1", cx));
+    opening.press("secondary-alt-b", cx);
+    opening.press("secondary-shift-f", cx);
+
+    opening.press("secondary-w", cx);
+    opening.with(cx, |window, _| assert!(window.has_active_prompt()));
+    cx.simulate_window_resize(opening.window, size(px(800.), px(600.)));
+    opening.press("escape", cx);
+    assert!(!has_tree(cx));
+    opening.press("secondary-b", cx);
+    assert!(has_tree(cx));
+}
