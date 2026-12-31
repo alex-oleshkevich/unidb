@@ -275,12 +275,12 @@ impl Opening {
             .layout(&known.project_id)
             .read(&local.scratchpad(&known.project_id))
             .unwrap();
-        let tables = layout.tabs.into_iter().filter_map(|tab| match tab {
+        let mut tables = layout.tabs.into_iter().filter_map(|tab| match tab {
             SavedTab::Table(table) => Some(table.filter),
             SavedTab::Query(_) => None,
         });
 
-        tables.last().unwrap()
+        tables.next_back().unwrap()
     }
 
     fn go_to(&self, name: &str, cx: &mut TestAppContext) {
