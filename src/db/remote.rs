@@ -382,7 +382,7 @@ impl Mirror {
     }
 
     fn build(tables: &[Table]) -> Result<Connection, Error> {
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
         let mut count = 0;
         for Table(is_temporary, name, columns) in tables.iter().take(MAX_TABLES) {
             count += columns.len();
@@ -411,7 +411,9 @@ impl Mirror {
     fn columns(&self, sql: &str, names: Vec<String>) -> Vec<Column> {
         let statement = self.0.as_ref().and_then(|conn| conn.prepare(sql).ok());
         let known = statement.as_ref().map(|statement| statement.columns());
-        let known = known.filter(|known| known.len() == names.len());
+        let known: Option<Vec<_>> = known
+            .filter(|known| known.len() == names.len())
+            .map(Iterator::collect);
 
         names
             .into_iter()

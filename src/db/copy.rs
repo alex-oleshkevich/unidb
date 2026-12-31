@@ -315,7 +315,7 @@ async fn sums(tunnel: &Tunnel, path: &Path) -> Result<[Option<Sum>; 2], DbError>
 fn finish(file: &Path, is_checked: bool, is_gone: &Arc<AtomicBool>) -> Result<(), DbError> {
     let failed = |error: rusqlite::Error| DbError::new(format!("the copy is not whole: {error}"));
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = rusqlite::Connection::open_with_flags(file, flags).map_err(failed)?;
+    let mut conn = rusqlite::Connection::open_with_flags(file, flags).map_err(failed)?;
     let is_gone = Arc::clone(is_gone);
     conn.progress_handler(STEPS, Some(move || is_gone.load(Ordering::SeqCst)))
         .map_err(failed)?;
