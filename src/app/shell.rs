@@ -197,6 +197,8 @@ pub struct Shell {
     layout_file: Option<LayoutFile>,
     layout: Option<Layout>,
     layout_number: u64,
+    // The newest layout that is in the file
+    layout_landed: u64,
     waits_to_save: bool,
     // Tabs of a project that has no connection to show them in
     unplaced: Vec<SavedTab>,
@@ -240,7 +242,10 @@ impl Shell {
         })
         .detach();
         let (layout_file, layout, problem) = match opened.layout {
-            Some((file, Ok(layout))) => (Some(file), layout, None),
+            Some((file, Ok(mut layout))) => {
+                let problem = layout.problem.take();
+                (Some(file), layout, problem)
+            }
             // The file may hold text the user never saved, so nothing is written over it
             Some((_, Err(error))) => (None, Layout::default(), Some(format!("{error:#}"))),
             None => (None, Layout::default(), None),
@@ -364,6 +369,7 @@ impl Shell {
             layout_file,
             layout: None,
             layout_number: 0,
+            layout_landed: 0,
             waits_to_save: false,
             unplaced: Vec::new(),
             value_panel: {
@@ -398,6 +404,7 @@ impl Shell {
         self.untitled = layout.untitled;
         if self.entries.is_empty() {
             self.unplaced = layout.tabs;
+            self.active = layout.active;
             return;
         }
 
@@ -433,6 +440,22 @@ impl Shell {
             Some(tab @ OpenTab::Query(_)) => tab.focus(window, cx),
             Some(OpenTab::Table(_)) | None => self.focus.focus(window, cx),
         }
+    }
+
+    // The tabs of the last run waited for a connection
+    fn place_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unplaced.is_empty() {
+            return;
+        }
+
+        let layout = Layout {
+            tabs: std::mem::take(&mut self.unplaced),
+            active: std::mem::take(&mut self.active),
+            untitled: self.untitled,
+            ..Layout::default()
+        };
+        self.restore_tabs(layout, window, cx);
+        self.save_layout_later(cx);
     }
 
     fn push_tab(&mut self, tab: OpenTab, cx: &mut Context<Self>) {
@@ -482,15 +505,19 @@ impl Shell {
         self.layout_number += 1;
         let number = self.layout_number;
         let work = cx.background_spawn(async move {
-            file.write(number, &layout)?;
-            anyhow::Ok(layout)
+            let has_landed = file.write(number, &layout)?;
+            anyhow::Ok(has_landed.then_some(layout))
         });
 
         Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let is_written = result.is_ok();
             this.update(cx, |this, cx| match result {
-                Ok(layout) => this.layout = Some(layout),
+                Ok(Some(layout)) if number > this.layout_landed => {
+                    this.layout_landed = number;
+                    this.layout = Some(layout);
+                }
+                Ok(_) => {}
                 Err(error) => this.show(format!("{error:#}"), cx),
             })
             .ok();
@@ -519,6 +546,7 @@ impl Shell {
                 is_open: panels.right.open,
                 size: panels.right.size.into(),
             },
+            problem: None,
         }
     }
 
@@ -1186,6 +1214,7 @@ impl Shell {
                 }
                 this.approve(index, access, cx);
                 this.store_password(index, password, cx);
+                this.place_tabs(window, cx);
                 this.sync_tabs(index, window, cx);
                 this.refresh(index, window, cx);
             })
@@ -1794,7 +1823,8 @@ impl Shell {
             .iter()
             .filter(|tab| {
                 let is_scratchpad = matches!(tab.source(cx), Some(Source::Scratchpad(_)));
-                (tab.is_dirty(cx) && !is_kept) || (is_scratchpad && !has_scratchpad)
+                (tab.is_dirty(cx) && !is_kept)
+                    || (is_scratchpad && (!has_scratchpad || tab.needs_write(cx)))
             })
             .map(|tab| tab.title(cx).to_string())
             .collect();
@@ -2035,11 +2065,16 @@ impl Shell {
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.active = index;
-        self.save_layout_later(cx);
         if let Some(OpenTab::Table(tab)) = self.tabs.get(index) {
             tab.update(cx, |tab, _| tab.open());
         }
+        self.uncover(index, window, cx);
+    }
+
+    // The user did not ask for this tab: a table of the last run goes on waiting
+    fn uncover(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = index;
+        self.save_layout_later(cx);
         // It orders the columns of the tab that was here
         if matches!(self.overlay, Some((Overlay::Columns(_), _))) {
             self.overlay = None;
@@ -2154,7 +2189,7 @@ impl Shell {
         } else {
             self.active
         };
-        self.activate(next, window, cx);
+        self.uncover(next, window, cx);
     }
 
     fn move_tab(&mut self, tab_id: EntityId, to: usize, cx: &mut Context<Self>) {
@@ -2185,7 +2220,7 @@ impl Shell {
             .iter()
             .position(|tab| Some(tab) == active.as_ref());
         let last = self.tabs.len().saturating_sub(1);
-        self.activate(place.unwrap_or(self.active.min(last)), window, cx);
+        self.uncover(place.unwrap_or(self.active.min(last)), window, cx);
     }
 
     // A tab with unsaved text stays: closing many at once must not lose any
@@ -2217,7 +2252,7 @@ impl Shell {
             stays
         });
         let active = self.tabs.iter().position(|tab| *tab == kept).unwrap_or(0);
-        self.activate(active, window, cx);
+        self.uncover(active, window, cx);
         // Each closes once its text is on the disk
         for tab in writes.iter().filter_map(OpenTab::query) {
             tab.update(cx, |tab, cx| tab.save(true, window, cx));
