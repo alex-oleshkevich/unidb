@@ -186,21 +186,24 @@ fn text_literal(text: &str, engine: Engine) -> String {
         Engine::MySql if text.contains(['\\', '\r', '\0']) => {
             format!("_utf8mb4 x'{}'", hex::encode(text))
         }
-        Engine::Sqlite if text.contains('\0') => {
-            let escaped = text
-                .replace('\\', "\\\\")
-                .replace('\0', "\\0000")
-                .replace('\r', "\\000d");
-            format!("unistr('{}')", escaped.replace('\'', "''"))
-        }
-        // Older programs have no unistr
-        Engine::Sqlite if text.contains('\r') => {
-            let mut mark = "\\r".to_string();
-            while text.contains(&mark) {
-                mark.push('r');
+        // Programs before 3.50 have no unistr
+        Engine::Sqlite if text.contains(['\r', '\0']) => {
+            let mut marked = text.replace('\'', "''");
+            let mut calls = String::new();
+            let mut marks = String::new();
+            for (code, sign, letter) in [(13, '\r', 'r'), (0, '\0', '0')] {
+                if !text.contains(sign) {
+                    continue;
+                }
+                let mut mark = format!("\\{letter}");
+                while text.contains(&mark) {
+                    mark.push(letter);
+                }
+                marked = marked.replace(sign, &mark);
+                calls.push_str("replace(");
+                marks.push_str(&format!(", '{mark}', char({code}))"));
             }
-            let marked = text.replace('\r', &mark).replace('\'', "''");
-            format!("replace('{marked}', '{mark}', char(13))")
+            format!("{calls}'{marked}'{marks}")
         }
         _ => format!("'{}'", text.replace('\'', "''")),
     }

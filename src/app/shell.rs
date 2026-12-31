@@ -6,9 +6,10 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TextSelection;
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Copy, Cut, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -26,7 +27,7 @@ use rever_ui::{
     status_bar, text_button, title_bar, workbench,
 };
 
-use super::clipboard::copy as copy_text;
+use super::clipboard::{Claim, copy as copy_text};
 use super::column_order::ColumnOrder;
 use super::connection_form::{ConnectionForm, FormEvent};
 use super::controls::{heading, menu_item, normal, small, text_input};
@@ -2740,6 +2741,19 @@ impl Render for Shell {
             .relative()
             .track_focus(&self.focus)
             .key_context("Shell")
+            // The text fields of the kit write the clipboard on their own
+            .capture_action(|_: &Copy, _, cx| {
+                Claim::new(cx);
+            })
+            .capture_action(|_: &Cut, _, cx| {
+                Claim::new(cx);
+            })
+            .on_action(|_: &Copy, window, cx| {
+                if TextSelection::selected_text(window, cx).trim().is_empty() {
+                    Claim::give_back(cx);
+                }
+                cx.propagate();
+            })
             .bg(palette.bg)
             .text_color(palette.text)
             .font_family(cx.theme().font_family.clone())

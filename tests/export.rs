@@ -565,7 +565,8 @@ async fn sql_puts_the_rows_back_in_sqlite() {
         Engine::Sqlite,
         &format!("sqlite://{}", path.display()),
         "create table source (id integer, total real, note text, scan blob)",
-        r#"insert into source values (1, 0.1, 'it''s a \r and a "quote"' || char(13, 10), x'00ff'), (2, null, '', null)"#,
+        r#"insert into source values (1, 0.1, 'it''s a \r and a "quote"' || char(13, 10), x'00ff'), (2, null, '', null),
+           (3, null, '\0''' || char(0) || '0\00' || char(13, 0) || 'r\', null)"#,
     )
     .await;
 }
@@ -597,7 +598,7 @@ async fn sql_puts_the_rows_back_in_mysql() {
          at datetime, body json)",
         r#"insert into source values
            (1, 9.50, 0.1, 'it''s a \\ and\r\na line', x'00ff', '2026-12-31 10:00:00', '{"a": 1}'),
-           (2, null, null, '', null, null, null);
+           (2, null, null, '', null, null, null), (3, null, null, 'a\0b\\0', null, null, null);
 update source set id = 0 where id = 2"#,
     )
     .await;

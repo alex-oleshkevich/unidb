@@ -17,6 +17,11 @@ impl Claim {
         Self(requests.0)
     }
 
+    // The last request had nothing to copy
+    pub fn give_back(cx: &mut App) {
+        cx.default_global::<Requests>().0 -= 1;
+    }
+
     // False when the user has copied something else since, which stays
     pub fn fulfil(self, text: String, cx: &mut App) -> bool {
         let is_last = cx.default_global::<Requests>().0 == self.0;

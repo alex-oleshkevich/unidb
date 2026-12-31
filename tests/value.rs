@@ -222,7 +222,7 @@ fn writes_literals_that_need_no_guess() {
     assert_eq!(filter(Engine::Sqlite, number("inf")), "b = 9e999");
     assert_eq!(
         filter(Engine::Sqlite, text("a\0b")),
-        "b = unistr('a\\0000b')"
+        "b = replace('a\\0b', '\\0', char(0))"
     );
 }
 
