@@ -59,10 +59,7 @@ impl OpenTab {
                 Source::Scratchpad(_) => Lucide::Pencil,
                 Source::File(_) | Source::Untitled => Lucide::FileCode,
             },
-            Self::Table(tab) => match tab.read(cx).table.kind {
-                ObjectKind::Table => Lucide::Table2,
-                ObjectKind::View => Lucide::Eye,
-            },
+            Self::Table(tab) => table_icon(tab.read(cx).table.kind),
         }
     }
 
@@ -153,5 +150,12 @@ impl OpenTab {
             Self::Query(tab) => tab.update(cx, |tab, cx| tab.focus_result(window, cx)),
             Self::Table(tab) => tab.update(cx, |tab, cx| tab.focus_rows(window, cx)),
         }
+    }
+}
+
+pub fn table_icon(kind: ObjectKind) -> Lucide {
+    match kind {
+        ObjectKind::Table => Lucide::Table2,
+        ObjectKind::View => Lucide::Eye,
     }
 }

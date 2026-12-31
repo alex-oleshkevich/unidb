@@ -549,7 +549,7 @@ impl QueryTab {
         self.focus(window, cx);
     }
 
-    fn open_unlock(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_unlock(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.unlock_open = open;
         let label = format!("Type {}", self.connection.name);
         self.unlock_name.update(cx, |input, cx| {
