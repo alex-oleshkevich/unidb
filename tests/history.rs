@@ -176,6 +176,19 @@ fn a_command_with_a_password_is_not_stored() {
         ),
         (Engine::MySql, "set password = hunter2"),
         (
+            Engine::Postgres,
+            "-- insert into users (name, password)\n-- values ('ann', 'hunter2');\nselect 1",
+        ),
+        (
+            Engine::Postgres,
+            "/* select 1; alter role ann password hunter2; */ select 1",
+        ),
+        (
+            Engine::MySql,
+            "/* show grants;\n create user ann identified by 'hunter2'; */ select 1",
+        ),
+        (Engine::Sqlite, "pragma key = hunter2"),
+        (
             Engine::MySql,
             "insert into users (id, password) select id, 123456 from staging",
         ),

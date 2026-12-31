@@ -1,5 +1,6 @@
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::ErrorKind;
+use std::ops::Range;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -288,13 +289,12 @@ impl History {
             db.execute(
                 "insert or replace into clears (project_id, at) values (?1, ?2)",
                 params![self.project_id, now()],
-            )
+            )?;
+            mark_removed(db)
         })?;
 
         // Here a failure is told: the texts must be gone
-        self.open()?
-            .execute_batch("vacuum")
-            .context("the history is cleared, but its file is not cleaned")
+        clean(&self.open()?).context("the history is cleared, but its file is not cleaned")
     }
 
     // Old commands go when the program starts, even if nobody looks at them
@@ -317,16 +317,17 @@ impl History {
             let before = prune(&transaction, settings)?;
             let result = work(&transaction, settings)?;
             let after = prune(&transaction, settings)?;
-            Ok((result, before + after))
+            if before + after > 0 {
+                mark_removed(&transaction)?;
+            }
+            Ok(result)
         };
-        let done: rusqlite::Result<(T, usize)> = run();
-        let (result, removed) = done.context("cannot use the history")?;
+        let done: rusqlite::Result<T> = run();
+        let result = done.context("cannot use the history")?;
         transaction.commit().context("cannot use the history")?;
 
-        // SQLite moves rows between pages and leaves copies behind; the change itself is already made
-        if removed > 0 {
-            db.execute_batch("vacuum").ok();
-        }
+        // The change itself is already made, and the next use tries again
+        clean(&db).ok();
 
         Ok(result)
     }
@@ -392,6 +393,25 @@ fn past(row: &rusqlite::Row) -> rusqlite::Result<Past> {
     })
 }
 
+// user_version counts removals and application_id holds the last cleaned one, so a failed vacuum is redone
+fn mark_removed(db: &Transaction) -> rusqlite::Result<()> {
+    let removals: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+
+    db.pragma_update(None, "user_version", removals.wrapping_add(1))
+}
+
+// SQLite moves rows between pages and leaves copies behind, which only a vacuum takes away
+fn clean(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let removals: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let cleaned: i32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    if removals == cleaned {
+        return Ok(());
+    }
+
+    db.execute_batch("vacuum")?;
+    db.pragma_update(None, "application_id", removals)
+}
+
 // Of every project, so that a removed one does not keep its commands. Returns how many changed
 fn prune(db: &Transaction, settings: Settings) -> rusqlite::Result<usize> {
     let now = now();
@@ -440,14 +460,40 @@ pub fn sets_password(sql: &str, engine: Engine) -> bool {
     has_password(sql, engine, COMMENT_DEPTH)
 }
 
+// What one statement holds
+#[derive(Default)]
+struct Seen<'a> {
+    words: Vec<&'a str>,
+    writes: bool,
+    inserts: bool,
+    has_secret: bool,
+    has_key: bool,
+    has_string: bool,
+    has_number: bool,
+}
+
+impl Seen<'_> {
+    fn sets_password(&self) -> bool {
+        let is = |place: usize, all: &[&str]| {
+            self.words
+                .get(place)
+                .is_some_and(|word| is_one_of(word, all))
+        };
+        let only_reads = is(0, &READS) || (is(0, &["with", "explain"]) && !self.writes);
+        // Here a password without quotes is a typo, and it is still a password
+        let is_account = self.has_key
+            || is(0, &["set"])
+            || (is(0, &["create", "alter"]) && is(1, &["user", "role"]));
+        // In an insert the value stands far from the name of its column
+        let has_value = self.has_string || (self.has_number && self.inserts);
+
+        self.has_secret && (is_account || (has_value && !only_reads))
+    }
+}
+
 fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
     let mut scan = Scan::new(sql, engine);
-    let mut words: Vec<&str> = Vec::new();
-    let mut writes = false;
-    let mut inserts = false;
-    let mut has_secret = false;
-    let mut has_string = false;
-    let mut has_number = false;
+    let mut seen = Seen::default();
     // Up to the first plain word: in "password = crypt(" a function name comes after a symbol
     let mut follows_secret = false;
     let mut follows_symbol = false;
@@ -457,17 +503,18 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
         let after_symbol = std::mem::replace(&mut follows_symbol, false);
         let is_value = match token {
             Token::Word(word) => {
-                if words.len() < 2 {
-                    words.push(word);
+                if seen.words.len() < 2 {
+                    seen.words.push(word);
                 }
-                writes |= is_one_of(word, &WRITES);
-                inserts |= is_one_of(word, &["insert", "replace", "merge"]);
+                seen.writes |= is_one_of(word, &WRITES);
+                seen.inserts |= is_one_of(word, &["insert", "replace", "merge"]);
                 // The bundled SQLite has no encryption, but the command can be typed
                 let is_key = engine == Engine::Sqlite
-                    && is_one_of(words[0], &["pragma", "attach"])
+                    && is_one_of(seen.words[0], &["pragma", "attach"])
                     && is_one_of(word, &["key", "rekey", "hexkey", "hexrekey"]);
                 let is_secret = is_key || is_secret_name(word);
-                has_secret |= is_secret;
+                seen.has_key |= is_key;
+                seen.has_secret |= is_secret;
                 follows_secret = is_secret || (follows_secret && after_symbol);
                 continue;
             }
@@ -476,6 +523,10 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
                 continue;
             }
             Token::End => {
+                if seen.sets_password() {
+                    return true;
+                }
+                seen = Seen::default();
                 follows_secret = false;
                 continue;
             }
@@ -491,31 +542,54 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
             Token::Name => is_secret_name(text),
             _ => names_secret(text),
         };
-        has_secret |= is_secret;
-        follows_secret = is_secret || (follows_secret && after_symbol);
         let is_number = text.starts_with(|first: char| first.is_ascii_digit());
-        has_string |= is_value && !is_number;
-        has_number |= is_value && is_number;
+        seen.has_secret |= is_secret;
+        seen.has_string |= is_value && !is_number;
+        seen.has_number |= is_value && is_number;
+        follows_secret = is_secret || (follows_secret && after_symbol);
     }
-
-    let first_is = |all: &[&str]| words.first().is_some_and(|word| is_one_of(word, all));
-    let second_is = |all: &[&str]| words.get(1).is_some_and(|word| is_one_of(word, all));
-    let only_reads = first_is(&READS) || (first_is(&["with", "explain"]) && !writes);
-    // Here a password without quotes is a typo, and it is still a password
-    let is_account =
-        first_is(&["set"]) || (first_is(&["create", "alter"]) && second_is(&["user", "role"]));
-    // In an insert the value stands far from the name of its column
-    let has_value = has_string || (has_number && inserts);
-    if has_secret && (is_account || (has_value && !only_reads)) {
+    if seen.sets_password() {
         return true;
     }
 
     // A command that is commented out is stored along with the next one
     depth > 0
-        && scan.comments.iter().any(|(range, _)| {
-            let comment = sql[range.clone()].trim_matches(['-', '#', '/', '*', '!', ' ', '\n']);
-            has_password(comment, engine, depth - 1)
-        })
+        && commented_out(sql, scan.comments.iter().map(|(range, _)| range.clone()))
+            .iter()
+            .any(|comment| has_password(comment, engine, depth - 1))
+}
+
+// Each comment alone, and the line comments that follow one another also as one text
+fn commented_out(sql: &str, comments: impl Iterator<Item = Range<usize>>) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut block = String::new();
+    let mut lines = 0;
+    let mut end = 0;
+
+    for range in comments {
+        let comment = &sql[range.clone()];
+        let text = comment.trim_matches(['-', '#', '/', '*', '!', ' ', '\n', '\r']);
+        texts.push(text.to_string());
+
+        if comment.starts_with("/*") || !sql[end..range.start].trim().is_empty() {
+            if lines > 1 {
+                texts.push(std::mem::take(&mut block));
+            }
+            block.clear();
+            lines = 0;
+        }
+        if !comment.starts_with("/*") {
+            block.push_str(text);
+            block.push('\n');
+            lines += 1;
+        }
+        end = range.end;
+    }
+    if lines > 1 {
+        texts.push(block);
+    }
+
+    texts
 }
 
 fn is_one_of(word: &str, all: &[&str]) -> bool {
@@ -533,7 +607,7 @@ fn is_secret_name(name: &str) -> bool {
     names_secret(name)
         || name
             .split(|next: char| !next.is_alphanumeric())
-            .any(|part| is_one_of(part, &["pass", "pw"]))
+            .any(|part| is_one_of(part, &["pass", "pw", "userpass"]))
 }
 
 // A string that holds a secret itself: 'password=x', '{"password": "x"}', 'postgres://ann:x@host'
