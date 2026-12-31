@@ -32,7 +32,7 @@ use super::cell_menu::{
     CellMenu, copy_items, copy_marked, focus_rows, follow, open_value, select_clicked,
 };
 use super::controls::{menu_item, normal, segments, small, text_input};
-use super::exporter::{Asked, Exporter, Scope, Wanted};
+use super::exporter::{Asked, Exporter, NOTHING_MARKED, Scope, Wanted};
 use super::grid::{Grid, GridView};
 use super::result::{Closed, Offer, ResultPane, RunState, Statement, grouped};
 use super::shell::{Entry, Shell};
@@ -644,12 +644,25 @@ impl QueryTab {
         ));
     }
 
+    // The shown result once no more rows are on their way
+    fn whole_grid(&self, cx: &App) -> Option<Entity<TableState<Grid>>> {
+        let is_busy = is_busy(&self.results.get(self.shown)?.state);
+        let grid = self.shown_grid()?;
+        let has_columns = grid.read(cx).delegate().has_columns();
+
+        (has_columns && !is_busy).then_some(grid)
+    }
+
     // The rows on the screen; the statement never runs again
     fn export(&mut self, exporter: Entity<Exporter>, asked: &Asked, cx: &mut Context<Self>) {
-        let Some(grid) = self.shown_grid() else {
+        let Some(grid) = self.whole_grid(cx) else {
             return;
         };
         let grid = grid.read(cx).delegate();
+        if asked.scope == Scope::Marked && grid.marked().is_none() {
+            exporter.update(cx, |exporter, cx| exporter.fail(NOTHING_MARKED, cx));
+            return;
+        }
         let (columns, order, rows) = match asked.scope {
             Scope::Marked => grid.marked_rows(false),
             Scope::Loaded | Scope::Filtered => grid.snapshot(usize::MAX),
@@ -665,7 +678,7 @@ impl QueryTab {
         if self.view != View::Rows {
             let text = self.output.read(cx).value().to_string();
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-        } else if let Some(grid) = self.shown_grid() {
+        } else if let Some(grid) = self.whole_grid(cx) {
             let shown = grid.read(cx).delegate().snapshot(usize::MAX);
             let options = Options::new(Format::Tabs);
             self.exporter
@@ -800,8 +813,6 @@ impl QueryTab {
             return;
         }
 
-        // The form is about the rows that go away
-        self.exporter.update(cx, Exporter::close);
         if self.needs_approval {
             let shell = self.shell.clone();
             let connection_id = self.connection.connection_id.clone();
@@ -965,6 +976,8 @@ impl QueryTab {
     }
 
     fn begin(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // The form is about the result shown before
+        self.exporter.update(cx, Exporter::close);
         self.shown = index;
         self.results[index].state = RunState::Running {
             since: Instant::now(),
@@ -1551,10 +1564,7 @@ impl QueryTab {
                 },
             )
         });
-        let has_columns = self
-            .shown_grid()
-            .is_some_and(|grid| grid.read(cx).delegate().has_columns());
-        let can_export = has_columns && !is_busy(&pane.state);
+        let can_export = self.whole_grid(cx).is_some();
         let can_copy = self.view != View::Rows || can_export;
         let copy = icon_button("copy-output", IconName::Copy, false, cx)
             .tooltip("Copy")

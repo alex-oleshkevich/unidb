@@ -896,6 +896,70 @@ fn a_question_gives_no_focus_to_a_hidden_tree(cx: &mut TestAppContext) {
     assert!(has_tree(cx));
 }
 
+// The export form of a query is about the result on the screen.
+// GIVEN the result of "select 'first'" with no cell selected
+// WHEN the user picks "Selected" in the export form and saves
+// THEN no file is asked for
+// AND a new run by the keyboard closes the form when it is open again
+#[gpui_kit::test]
+fn the_export_form_belongs_to_one_result(cx: &mut TestAppContext) {
+    let opening = open_table(ORDERS, cx);
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| window.input("select 'first' as a", cx));
+    opening.press("secondary-enter", cx);
+    opening.wait_for("result", cx, |window| {
+        window.try_find("copy-output").is_some() && !window.find_all_by_label("first").is_empty()
+    });
+
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    opening.with(cx, |window, cx| {
+        window.click(ElementId::from(("export-rows", 1_usize)), cx);
+    });
+    opening.with(cx, |window, cx| window.click("export-save", cx));
+    opening.with(cx, |_, _| {});
+    assert!(!cx.did_prompt_for_new_path());
+
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    assert!(opening.sees("Save…", cx));
+    opening.press("secondary-enter", cx);
+    assert!(!opening.sees("Save…", cx));
+}
+
+// Hiding a column at the end of the marked cells marks no column the user did not choose.
+// GIVEN two rows marked over the columns id and note, with the column more behind them
+// WHEN note is hidden and the cells are copied
+// THEN the clipboard has the two ids alone
+#[gpui_kit::test]
+fn a_hidden_column_leaves_the_marked_cells(cx: &mut TestAppContext) {
+    let script = "create table orders (id integer primary key, note text, more text);
+                  insert into orders values (1, 'first', 'a'), (2, 'second', 'b')";
+    let opening = open_table(script, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+    opening.press("shift-down", cx);
+    opening.press("shift-right", cx);
+
+    opening.with(cx, |window, cx| {
+        window.right_click(ElementId::from(("header", 2_usize)), cx);
+    });
+    // The last item of the menu hides the column
+    opening.press("up", cx);
+    opening.press("enter", cx);
+    opening.press("secondary-c", cx);
+
+    let started = Instant::now();
+    let copied = loop {
+        opening.with(cx, |_, _| {});
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            break text;
+        }
+        assert!(started.elapsed() < PATIENCE, "nothing was copied");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(copied, "1\n2\n");
+}
+
 // The query "a.sql" with "select 1", open and changed to "select 12"
 fn open_changed_query(cx: &mut TestAppContext) -> (Opening, PathBuf) {
     let opening = open_queries(SQLITE_FILE, &[("a.sql", "select 1")], cx);

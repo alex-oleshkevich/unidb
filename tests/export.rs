@@ -102,11 +102,57 @@ async fn csv_reads_back() {
     );
 }
 
-// A text that reads like the NULL text is told from it, and a row of one NULL is not lost.
-// GIVEN one column with the text "NULL", a NULL and another text
-// WHEN it is exported to CSV with NULL as "NULL", and with nothing for a NULL
-// THEN only the text is in quotes in the first
-// AND a reader finds three rows in the second
+// The values that say the least are still rows, in every format.
+// GIVEN a row of an ordinary text, and under it a NULL, a text without letters or an empty value
+// WHEN the two are exported to each format
+// THEN a reader of that format finds two rows
+#[tokio::test(flavor = "multi_thread")]
+async fn no_format_loses_a_row() {
+    let empty = Cell::Bytes {
+        head: Vec::new(),
+        len: 0,
+    };
+    let quiet = [
+        Cell::Null,
+        text(""),
+        text(" "),
+        text("\n"),
+        number("0"),
+        empty,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quiet.xlsx");
+
+    for cell in quiet {
+        let of = |format| {
+            let rows = vec![vec![text("x")], vec![cell.clone()]];
+            export(Options::new(format), &["note"], rows)
+        };
+
+        let csv = written(of(Format::Csv)).await;
+        let reader = csv::Reader::from_reader(csv.as_bytes());
+        assert_eq!(reader.into_records().count(), 2, "CSV {cell:?}");
+        let json = written(of(Format::Json)).await;
+        let objects: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        assert_eq!(objects.len(), 2, "JSON {cell:?}");
+        let lines = written(of(Format::JsonLines)).await;
+        assert_eq!(lines.lines().count(), 2, "JSON Lines {cell:?}");
+        let sql = written(of(Format::Sql)).await;
+        assert_eq!(statements(&sql, Engine::Sqlite).len(), 2, "SQL {cell:?}");
+        let markdown = written(of(Format::Markdown)).await;
+        assert_eq!(markdown.lines().count(), 4, "Markdown {cell:?}");
+        saved(of(Format::Xlsx), &path).await.unwrap();
+        let mut book: Xlsx<_> = open_workbook(&path).unwrap();
+        let sheet = book.worksheet_cells_reader("Sheet1").unwrap();
+        assert_eq!(sheet.dimensions().end, (2, 0), "XLSX {cell:?}");
+    }
+}
+
+// A value that reads like the NULL text is told from it, and a row of one NULL is not lost.
+// GIVEN one column with the text "NULL", a NULL and another text, and one with 0 and a NULL
+// WHEN they are exported to CSV with NULL as "NULL" and as "0", and with nothing for a NULL
+// THEN only the value that reads like a NULL is in quotes
+// AND a reader finds three rows in the last
 #[tokio::test(flavor = "multi_thread")]
 async fn csv_keeps_a_null_apart() {
     let rows = || vec![vec![text("NULL")], vec![Cell::Null], vec![text("x")]];
@@ -117,6 +163,14 @@ async fn csv_keeps_a_null_apart() {
 
     let csv = written(export(options, &["note"], rows())).await;
     assert_eq!(csv, "note\n\"NULL\"\nNULL\nx\n");
+
+    let options = Options {
+        null_text: "0".to_string(),
+        ..Options::new(Format::Csv)
+    };
+    let zeros = vec![vec![number("0")], vec![Cell::Null]];
+    let csv = written(export(options, &["id"], zeros)).await;
+    assert_eq!(csv, "id\n\"0\"\n0\n");
 
     let csv = written(export(Options::new(Format::Csv), &["note"], rows())).await;
     let reader = csv::Reader::from_reader(csv.as_bytes());

@@ -30,6 +30,7 @@ use crate::text::line;
 
 const MESSAGE_CHARS: usize = 2_000;
 const NAME_CHARS: usize = 60;
+pub const NOTHING_MARKED: &str = "No rows are selected";
 // A short export shows no progress, which would only flash
 const SHOWN_AFTER: Duration = Duration::from_millis(300);
 const DONE_FOR: Duration = Duration::from_secs(5);
@@ -89,8 +90,11 @@ enum Place {
     Clipboard,
 }
 
+// Taken whole at the click: the tab can get another connection or table before the work starts
 struct Job {
     options: Options,
+    engine: Engine,
+    table: String,
     columns: Vec<Column>,
     order: Vec<usize>,
     wanted: Wanted,
@@ -214,6 +218,31 @@ impl Exporter {
         }
     }
 
+    fn job(
+        &self,
+        mut options: Options,
+        columns: Vec<Column>,
+        mut order: Vec<usize>,
+        wanted: Wanted,
+    ) -> Result<Job> {
+        if options.format == Format::Sql {
+            options.overrides_identity = self.has_identity;
+            order.retain(|place| !self.computed.contains(&columns[*place].name));
+            if order.is_empty() {
+                bail!("The server computes these columns, so no SQL can insert them");
+            }
+        }
+
+        Ok(Job {
+            options,
+            engine: self.engine,
+            table: self.name.clone(),
+            columns,
+            order,
+            wanted,
+        })
+    }
+
     // The rows are those at the moment of the click, whatever the dialog of the system takes
     pub fn start(
         &mut self,
@@ -223,11 +252,9 @@ impl Exporter {
         wanted: Wanted,
         cx: &mut Context<Self>,
     ) {
-        let job = Job {
-            options: self.options(cx),
-            columns,
-            order,
-            wanted,
+        let job = match self.job(self.options(cx), columns, order, wanted) {
+            Ok(job) => job,
+            Err(error) => return self.fail(&error.to_string(), cx),
         };
         if goal == Goal::Clipboard {
             self.run(Place::Clipboard, job, cx);
@@ -261,7 +288,7 @@ impl Exporter {
             Place::File(_) => "saved",
             Place::Clipboard => "copied",
         };
-        let work = self.work(place, job, progress.clone(), cx);
+        let work = work(place, job, progress.clone(), cx);
         let task = cx.spawn({
             let progress = progress.clone();
             async move |this, cx| {
@@ -323,13 +350,11 @@ impl Exporter {
         }
 
         let progress = Arc::new(Progress::default());
-        let job = Job {
-            options,
-            columns,
-            order,
-            wanted: Wanted::Rows(rows),
+        let job = match self.job(options, columns, order, Wanted::Rows(rows)) {
+            Ok(job) => job,
+            Err(error) => return self.fail(&error.to_string(), cx),
         };
-        let work = self.work(Place::Clipboard, job, progress, cx);
+        let work = work(Place::Clipboard, job, progress, cx);
         self.failure = None;
         self._copy = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -342,61 +367,6 @@ impl Exporter {
             .ok();
         }));
         cx.notify();
-    }
-
-    fn work(
-        &self,
-        place: Place,
-        mut job: Job,
-        progress: Arc<Progress>,
-        cx: &App,
-    ) -> impl Future<Output = Result<Option<String>>> + use<> {
-        if job.options.format == Format::Sql {
-            job.options.overrides_identity = self.has_identity;
-            job.order
-                .retain(|place| !self.computed.contains(&job.columns[*place].name));
-        }
-        let runtime = cx.global::<Runtime>().clone();
-        let engine = self.engine;
-        let table = self.name.clone();
-        let guard = StopOnDrop(progress.clone());
-
-        async move {
-            let _guard = guard;
-            if job.order.is_empty() {
-                bail!("The server computes these columns, so no SQL can insert them");
-            }
-            let source = match job.wanted {
-                Wanted::Rows(rows) => Source::Rows(rows),
-                Wanted::Table {
-                    connection,
-                    login,
-                    sql,
-                } => {
-                    let runtime = runtime.clone();
-                    let session = open(runtime, *connection, login, Access::ReadOnly, None).await?;
-                    Source::Table { session, sql }
-                }
-            };
-            let export = Export {
-                options: job.options,
-                engine,
-                table,
-                columns: job.columns,
-                order: job.order,
-                source,
-            };
-
-            let handle = runtime.tokio.clone();
-            let work = runtime.tokio.spawn_blocking(move || match place {
-                Place::File(path) => export.to_file(&path, &progress, &handle).map(|()| None),
-                Place::Clipboard => export.to_text(&progress, &handle).map(Some),
-            });
-            match work.await {
-                Ok(result) => result,
-                Err(_) => bail!("The export ended unexpectedly"),
-            }
-        }
     }
 
     pub fn status(&self, cx: &mut Context<Self>) -> Div {
@@ -554,6 +524,50 @@ impl Exporter {
                         })),
                 ),
         )
+    }
+}
+
+fn work(
+    place: Place,
+    job: Job,
+    progress: Arc<Progress>,
+    cx: &App,
+) -> impl Future<Output = Result<Option<String>>> + use<> {
+    let runtime = cx.global::<Runtime>().clone();
+    let guard = StopOnDrop(progress.clone());
+
+    async move {
+        let _guard = guard;
+        let source = match job.wanted {
+            Wanted::Rows(rows) => Source::Rows(rows),
+            Wanted::Table {
+                connection,
+                login,
+                sql,
+            } => {
+                let runtime = runtime.clone();
+                let session = open(runtime, *connection, login, Access::ReadOnly, None).await?;
+                Source::Table { session, sql }
+            }
+        };
+        let export = Export {
+            options: job.options,
+            engine: job.engine,
+            table: job.table,
+            columns: job.columns,
+            order: job.order,
+            source,
+        };
+
+        let handle = runtime.tokio.clone();
+        let work = runtime.tokio.spawn_blocking(move || match place {
+            Place::File(path) => export.to_file(&path, &progress, &handle).map(|()| None),
+            Place::Clipboard => export.to_text(&progress, &handle).map(Some),
+        });
+        match work.await {
+            Ok(result) => result,
+            Err(_) => bail!("The export ended unexpectedly"),
+        }
     }
 }
 
