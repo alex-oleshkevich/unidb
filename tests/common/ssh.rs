@@ -205,12 +205,16 @@ impl Lab {
     }
 
     pub fn kill(&self, name: &str) {
-        let killed = Command::new("kill")
-            .arg("-9")
+        self.signal("-KILL", name);
+    }
+
+    pub fn signal(&self, signal: &str, name: &str) {
+        let sent = Command::new("kill")
+            .arg(signal)
             .args(self.processes(name))
             .status()
             .unwrap();
-        assert!(killed.success());
+        assert!(sent.success());
     }
 }
 

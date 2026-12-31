@@ -5,6 +5,7 @@ use std::net::Ipv6Addr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -42,6 +43,8 @@ struct Inner {
     signed_in_after: Duration,
     log: Arc<Log>,
     broken: watch::Receiver<Option<String>>,
+    // `ssh` is there, but nothing comes through it
+    is_silent: AtomicBool,
     forwards: tokio::sync::Mutex<HashMap<String, PathBuf>>,
     // Dropped with the last clone
     _in_use: watch::Sender<()>,
@@ -279,6 +282,7 @@ impl Tunnel {
             signed_in_after: started.elapsed().saturating_sub(waited),
             log,
             broken,
+            is_silent: AtomicBool::new(false),
             forwards: Default::default(),
             _in_use: in_use,
         }));
@@ -302,6 +306,15 @@ impl Tunnel {
     // The last words of `ssh`, once it has ended
     pub fn broken(&self) -> Option<String> {
         self.0.broken.borrow().clone()
+    }
+
+    // After a sleep or on another network `ssh` can wait for minutes before it gives up
+    pub(crate) fn set_silent(&self, is_silent: bool) {
+        self.0.is_silent.store(is_silent, Ordering::Relaxed);
+    }
+
+    pub(super) fn is_silent(&self) -> bool {
+        self.0.is_silent.load(Ordering::Relaxed)
     }
 
     // Holds nothing of the tunnel. None when the program ended it itself
@@ -346,7 +359,10 @@ impl Tunnel {
             .output();
         let output = timeout(FORWARD_TIMEOUT, output)
             .await
-            .map_err(|_| failed("ssh did not answer in time".to_string()))?
+            .map_err(|_| {
+                self.set_silent(true);
+                failed("ssh did not answer in time".to_string())
+            })?
             .map_err(|error| failed(format!("cannot start ssh: {error}")))?;
         if !output.status.success() {
             let said = String::from_utf8_lossy(&output.stderr);

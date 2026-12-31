@@ -149,6 +149,9 @@ pub(super) struct Asked {
 #[derive(Default)]
 pub(super) struct Answers {
     is_secret_used: bool,
+    // The question the secret answers. Another one of its kind wants something else: a one-time
+    // password, or the passphrase of another key
+    own_prompt: Option<String>,
     // What a person typed for the destination, to be used again
     pub typed: Option<Secret>,
     pub accepted_key: bool,
@@ -241,6 +244,13 @@ impl Server {
             | (SignIn::Agent, Wanted::Secret(kind)) => is_destination.then_some(kind),
             _ => None,
         };
+        let own = own.filter(|_| {
+            let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+            let prompt = answers
+                .own_prompt
+                .get_or_insert_with(|| request.prompt.clone());
+            *prompt == request.prompt
+        });
         let mut was_refused = false;
         if let Some((kind, secret)) = &self.asked.secret
             && own == Some(*kind)

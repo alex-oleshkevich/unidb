@@ -3211,6 +3211,51 @@ fn a_test_tells_the_failed_step(cx: &mut TestAppContext) {
     assert!(!said.iter().any(|line| line.starts_with("passed: ")));
 }
 
+// The passwords typed in the form are the ones the next start signs in with.
+// GIVEN a server behind "bastion" that wants a password
+// WHEN the connection is saved with both passwords, and the program starts again
+// THEN both are in the keyring, and the server is reached without a question
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_saved_connection_signs_in_again(cx: &mut TestAppContext) {
+    let lab = Lab::new();
+    let (root, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    fs::create_dir(root.path().join("queries")).unwrap();
+    let opened = opened_at(root.path(), data.path());
+    let runtime = Runtime::new().unwrap();
+    let mut opening = show_through(lab.tool(), opened, root, data, runtime, cx);
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    opening.paste(
+        "postgres://postgres:test@postgres/postgres?sslmode=require",
+        cx,
+    );
+    opening.with(cx, |window, cx| window.click(("page", 1_usize), cx));
+    opening.with(cx, |window, cx| window.click("through-ssh", cx));
+    opening.type_into("SSH host", &lab.bastion, cx);
+    opening.with(cx, |window, cx| window.click(("sign-in", 2_usize), cx));
+    opening.type_into("SSH password", "test", cx);
+    let mut seen = Vec::new();
+    let mut is_reached = |opening: &Opening, cx: &mut TestAppContext| {
+        assert!(!opening.with(cx, |window, _| window.try_find("ssh-text").is_some()));
+        let running = lab.processes(&lab.bastion);
+        let is_new = running.len() == 1 && running != seen;
+        let is_reached = is_new && opening.is_online(cx) && !opening.sees("Password", cx);
+        if is_reached {
+            seen = running;
+        }
+        is_reached
+    };
+
+    opening.with(cx, |window, cx| window.click("save", cx));
+    wait_until("not reached", || is_reached(&opening, cx));
+    wait_until("not stored", || {
+        opening.keyring.accounts().unwrap().len() == 2
+    });
+    opening.restart(cx);
+
+    wait_until("not reached again", || is_reached(&opening, cx));
+}
+
 // What happens behind a question of ssh does not take the keyboard from it, and what was meant for
 // a query is no answer.
 // GIVEN a server behind "bastion" that wants a password, and a query on the screen

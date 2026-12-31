@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 
 use common::ssh::{self, Lab, NoKeyring, tool_at};
 use common::{all, finish, server};
+use secrecy::ExposeSecret as _;
 use tokio::sync::mpsc;
 use unidb::db::{Access, DbError, End, Password, Session, Target};
-use unidb::secrets::Keyring;
-use unidb::ssh::{Asks, Question, QuestionKind, SignIn, SshError, Step, Tunnel};
+use unidb::secrets::{Keyring, SecretError, ssh_account};
+use unidb::ssh::{Asks, Question, QuestionKind, SignIn, Ssh, SshError, Step, Tunnel};
 
 const POSTGRES: &str = "postgres://postgres:test@postgres:5432/postgres?sslmode=require";
 const MYSQL: &str = "mysql://root:test@mysql:3306/shop?ssl-mode=REQUIRED";
@@ -45,6 +46,26 @@ fn answering(answer: &'static str) -> (Asks, mpsc::UnboundedReceiver<(QuestionKi
     });
 
     (asks, asked)
+}
+
+struct OneEntry(String);
+
+impl Keyring for OneEntry {
+    fn get(&self, account: &str) -> Result<Option<Password>, SecretError> {
+        Ok((account == self.0).then(|| Password::from("test")))
+    }
+
+    fn set(&self, _: &str, _: &Password) -> Result<(), SecretError> {
+        Err(SecretError::NoService)
+    }
+
+    fn delete(&self, _: &str) -> Result<(), SecretError> {
+        Err(SecretError::NoService)
+    }
+
+    fn accounts(&self) -> Result<Vec<String>, SecretError> {
+        Ok(vec![self.0.clone()])
+    }
 }
 
 fn refused(result: Result<Tunnel, SshError>) -> SshError {
@@ -229,6 +250,77 @@ async fn a_typed_passphrase_is_no_password() {
     refused(tunnel);
 }
 
+// The keyring gives a password to the place it was stored for, and to no other.
+// GIVEN the password of "bastion" in the keyring
+// WHEN "bastion" is opened, and then the same name leads somewhere else
+// THEN the first signs in without a question, and the second asks
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_stored_password_belongs_to_one_place() {
+    let lab = Lab::new();
+    let ssh = Ssh::new(&lab.bastion, None, None, SignIn::Password).unwrap();
+    let to = lab.tool().resolve(&ssh).await.unwrap();
+    let keyring: Arc<dyn Keyring> = Arc::new(OneEntry(ssh_account(&ssh, &to)));
+
+    let link = lab.link(&lab.bastion, SignIn::Password, None, None);
+    link.tunnel(&lab.tool(), &keyring).await.unwrap();
+
+    for file in [lab.config(), lab.known()] {
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replace("127.0.0.1", "localhost")).unwrap();
+    }
+    let (asks, mut asked) = answering("");
+    let link = lab.link(&lab.bastion, SignIn::Password, None, Some(asks));
+    refused(link.tunnel(&lab.tool(), &keyring).await);
+    let (_, text) = asked.try_recv().unwrap();
+    assert!(text.contains("@localhost's password"), "{text}");
+}
+
+// A one-time password is not the password.
+// GIVEN a server that asks for the password and then for a one-time password
+// WHEN the password is known and the person types the code
+// THEN only the code is asked for, nothing is told to be refused, and the password is kept
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_code_does_not_replace_the_password() {
+    let lab = Lab::with("Host liar-*\n  User coder");
+    let (asks, mut questions) = mpsc::unbounded_channel::<Question>();
+    let link = lab.link(&lab.liar, SignIn::Password, Some("test"), Some(asks));
+
+    let (tunnel, ()) = tokio::join!(lab.open(&link), async {
+        let question = questions.recv().await.unwrap();
+        assert!(question.text.contains("One-time"), "{}", question.text);
+        assert!(!question.was_refused);
+        question.answer(Some("123456".into()));
+    });
+
+    tunnel.unwrap();
+    assert!(
+        link.secret()
+            .is_some_and(|secret| secret.expose_secret() == "test")
+    );
+}
+
+// Reconnect helps when ssh is there and nothing comes through it, as after a sleep.
+// GIVEN a session through a tunnel, whose ssh stops without an end
+// WHEN a new session gets no answer, and the user reconnects
+// THEN another ssh signs in and the server answers
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_silent_tunnel_is_replaced() {
+    let lab = Lab::new();
+    let link = lab.link(&lab.bastion, SignIn::Agent, None, None);
+    let tunnel = lab.open(&link).await.unwrap();
+    session(&tunnel, POSTGRES).await.unwrap();
+
+    lab.signal("-STOP", &lab.bastion);
+    assert!(session(&tunnel, POSTGRES).await.is_err());
+    link.retry();
+
+    let tunnel = lab.open(&link).await.unwrap();
+    session(&tunnel, POSTGRES).await.unwrap();
+}
+
 // A refused password is told at the sign in, and a typed one is kept for the next time.
 // GIVEN a wrong stored password
 // WHEN nobody can be asked, and then when the user types the right one
@@ -253,7 +345,7 @@ async fn a_wrong_password_fails_the_sign_in() {
     lab.open(&link).await.unwrap();
     assert!(
         link.secret()
-            .is_some_and(|secret| { secrecy::ExposeSecret::expose_secret(&secret) == "test" })
+            .is_some_and(|secret| secret.expose_secret() == "test")
     );
 }
 

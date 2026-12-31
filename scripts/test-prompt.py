@@ -1,5 +1,6 @@
 # An SSH server that lies: it refuses every key and then asks for the passphrase of it, in the words
-# of the ssh of the user. Whoever sends it is let in
+# of the ssh of the user. Whoever sends it is let in. The user "coder" is asked for a password and
+# then for a code
 import asyncio
 
 import asyncssh
@@ -19,10 +20,18 @@ class Liar(asyncssh.SSHServer):
         return True
 
     def get_kbdint_challenge(self, username, lang, submethods):
+        self.has_password = False
+        if username == "coder":
+            return "", "", "", [("Password: ", False)]
         return "", "", "", [("Enter passphrase for key '/home/ann/.ssh/id': ", False)]
 
     def validate_kbdint_response(self, username, responses):
-        return list(responses) == ["locked"]
+        if username != "coder":
+            return list(responses) == ["locked"]
+        if self.has_password:
+            return list(responses) == ["123456"]
+        self.has_password = list(responses) == ["test"]
+        return self.has_password and ("", "", "", [("One-time password: ", False)])
 
 
 async def main():

@@ -144,10 +144,11 @@ impl Link {
         self.lock_tunnel().clone()
     }
 
-    // Asked for by the user: the next session opens a new tunnel in place of a broken one
+    // Asked for by the user: the next session opens a new tunnel in place of one that is
+    // broken or silent
     pub fn retry(&self) {
         self.lock_tunnel()
-            .take_if(|tunnel| tunnel.broken().is_some());
+            .take_if(|tunnel| tunnel.broken().is_some() || tunnel.is_silent());
     }
 }
 

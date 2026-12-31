@@ -252,6 +252,12 @@ impl Way {
         }
     }
 
+    fn set_silent(&self, is_silent: bool) {
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.set_silent(is_silent);
+        }
+    }
+
     // The driver only knows that the connection has closed
     async fn explain(&self, error: DbError) -> DbError {
         let Some(tunnel) = self.tunnel.as_ref().filter(|_| error.code.is_none()) else {
@@ -335,10 +341,12 @@ impl Session {
                     return;
                 }
                 Err(_) => {
+                    way.set_silent(true);
                     let _ = opened.send(Err(DbError::lost("the server did not answer in time")));
                     return;
                 }
             };
+            way.set_silent(false);
             let _ = opened.send(Ok(()));
 
             let mut last_used = Instant::now();
@@ -347,6 +355,7 @@ impl Session {
                     Request::Run(job) => job,
                     Request::Check(alive) => {
                         if !db.is_alive(last_used.elapsed()).await {
+                            way.set_silent(true);
                             return;
                         }
                         let _ = alive.send(());
