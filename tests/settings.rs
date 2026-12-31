@@ -309,6 +309,7 @@ fn a_project_asks_for_fewer_rows_only() {
 // GIVEN local.json of 0.4.0 that keeps the history for 365 days, with the texts of production
 // WHEN it is read, and written with another change
 // THEN both settings are there each time, and a value chosen since then wins over the old one
+// AND the defaults of 0.4.0, which it wrote down too, do not count as chosen
 #[test]
 fn the_old_settings_of_the_history_stay() {
     let dir = tempfile::tempdir().unwrap();
@@ -332,4 +333,8 @@ fn the_old_settings_of_the_history_stay() {
     let chosen = r#""settings": { "keep_history": 7 }"#;
     fs::write(&path, format!("{{ {chosen}, {old} }}")).unwrap();
     assert_eq!(kept().0, Some(Value::Number(7)));
+
+    let defaults = r#""history": { "keep_days": 30, "keeps_production_sql": false }"#;
+    fs::write(&path, format!("{{ {defaults} }}")).unwrap();
+    assert_eq!(kept(), (None, None));
 }

@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 use crate::db::{Access, Target};
 use crate::layout::LayoutFile;
 use crate::project::{Connection, replace_file};
-use crate::settings::{Layer, MAX_KEEP_DAYS, Setting, Value};
+use crate::settings::{Layer, MAX_KEEP_DAYS, Setting, Settings, Value};
 
 const FILE: &str = "local.json";
 const LOCK: &str = "local.lock";
@@ -125,6 +125,8 @@ impl State {
             (Setting::KeepHistory, days),
             (Setting::ProductionSql, production),
         ] {
+            // 0.4.0 wrote its defaults down too, and nobody chose them
+            let value = value.filter(|value| *value != Settings::default().own(setting).0);
             if value.is_some() && self.settings.get(setting).is_none() {
                 self.settings.set(setting, value);
             }
