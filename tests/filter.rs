@@ -4,7 +4,7 @@ use common::{all, open, server};
 use unidb::browse::{Field, Page, PageSql};
 use unidb::catalog::{Catalog, ObjectKind, Table, TableColumn};
 use unidb::db::{Access, DbError, Engine, Session, Target};
-use unidb::filter::{Mistake, complete_field, mistake, pasted};
+use unidb::filter::{Mistake, complete_field, misread_name, mistake, pasted};
 
 const STATUS: [&str; 3] = ["new", "paid", "it's late"];
 
@@ -15,6 +15,7 @@ fn orders() -> Table {
         nullable: true,
         key_place: None,
         is_invisible: false,
+        has_order: true,
         values: values.iter().map(|value| value.to_string()).collect(),
     };
 
@@ -407,4 +408,46 @@ async fn finds_a_wrong_column_on_mysql() {
     .await;
 
     check(&session, Engine::MySql).await;
+}
+
+// SQLite reads "nosuch" as a text when no column has that name, and says nothing about it.
+// GIVEN orders with the columns status and "Placed At", and a column added after the tree was read
+// WHEN WHERE or ORDER BY holds a name in double quotes
+// THEN a name that is no column is reported at its place, with the closest column to use
+// AND columns, texts, functions, collations and names of a subquery are let through
+#[test]
+fn reports_a_quoted_name_that_is_no_column() {
+    let table = orders();
+    let read = |filter: &str, order: &str| {
+        let page = Page {
+            filter: filter.into(),
+            order: order.into(),
+            number: 0,
+        };
+        let sql = PageSql::new(&table, Engine::Sqlite, &page).unwrap();
+        let error = misread_name(&sql, &page, &table, &["added".to_string()])?;
+        let found = mistake(&error, &sql, &page, Engine::Sqlite, &table).unwrap();
+        let text = page.text(found.field)[found.range.clone()].to_string();
+        Some((error.message, text, found.column))
+    };
+
+    assert_eq!(
+        read("id > 0 and \"nosuch\" = 1", ""),
+        Some(("no such column: nosuch".into(), "\"nosuch\"".into(), None))
+    );
+    assert_eq!(
+        read("id > 0", "id, \"statu\" desc"),
+        Some((
+            "no such column: statu".into(),
+            "\"statu\"".into(),
+            Some("status".into())
+        ))
+    );
+    for filter in [
+        "\"STATUS\" = 'nosuch' and \"Placed At\" > 1 and \"added\" = 1 and \"rowid\" = 1",
+        "\"orders\".\"status\" = 'x' and \"lower\"(status) = 'x' collate \"nocase\"",
+        "id in (select \"order_id\" from lines)",
+    ] {
+        assert_eq!(read(filter, ""), None, "{filter}");
+    }
 }

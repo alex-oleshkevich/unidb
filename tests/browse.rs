@@ -22,6 +22,7 @@ fn table(key: &[(&str, u32)]) -> Table {
                 type_name: "bigint".into(),
                 nullable: false,
                 is_invisible: false,
+                has_order: true,
                 key_place: key
                     .iter()
                     .find(|(column, _)| column == name)

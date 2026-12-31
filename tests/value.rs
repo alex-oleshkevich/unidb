@@ -96,6 +96,7 @@ fn table(name: &str, columns: &[(&str, &str, Option<u32>)]) -> Table {
                 nullable: true,
                 key_place: *key_place,
                 is_invisible: false,
+                has_order: true,
                 values: Vec::new(),
             })
             .collect(),

@@ -36,8 +36,8 @@ use super::{CopyCell, NextPage, PreviousPage, ReloadRows, Runtime};
 use crate::browse::{Field, PAGE_ROWS, Page, PageSql, identity, next_order, sorted};
 use crate::catalog::{Catalog, Table};
 use crate::completion::matched;
-use crate::db::{Access, Cell as Value, Column, DbError, End, Event, Row, Run, Session};
-use crate::filter::{Mistake, mistake, pasted};
+use crate::db::{Access, Cell as Value, Column, DbError, End, Engine, Event, Row, Run, Session};
+use crate::filter::{Mistake, misread_name, mistake, pasted};
 use crate::project::Connection;
 use crate::secrets::Login;
 use crate::value::{Link, Relations, links, relations, value_sql};
@@ -119,11 +119,21 @@ impl TableTab {
                 state.set_value(text, window, cx);
                 state
             });
-            cx.subscribe_in(&field, window, |this, _, event, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.apply(window, cx),
-                InputEvent::Change => this.edited(cx),
-                _ => {}
-            })
+            cx.subscribe_in(
+                &field,
+                window,
+                |this, field, event, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.apply(window, cx),
+                    InputEvent::Change => this.edited(cx),
+                    // The keyboard or a click came to a field that has nothing to read yet
+                    InputEvent::Focus => field.clone().update(cx, |field, cx| {
+                        if field.value().is_empty() {
+                            field.show_completions(window, cx);
+                        }
+                    }),
+                    _ => {}
+                },
+            )
             .detach();
             field
         });
@@ -475,10 +485,20 @@ impl TableTab {
         else {
             return;
         };
+        if !self.can_sort(&name) {
+            return;
+        }
 
         let current = self.order.read(cx).value();
         let order = next_order(&current, &name, self.connection.target.engine());
         self.set_order(order, window, cx);
+    }
+
+    // The tree can be older than the table, and then the server has the last word
+    fn can_sort(&self, name: &str) -> bool {
+        let mut columns = self.table.columns.iter();
+
+        columns.all(|column| column.name != name || column.has_order)
     }
 
     fn set_order(&mut self, order: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -548,6 +568,19 @@ impl TableTab {
                 return;
             }
         };
+
+        if engine == Engine::Sqlite {
+            let grid = self.grid.read(cx).delegate();
+            let shown: Vec<String> = grid
+                .columns()
+                .iter()
+                .map(|column| column.name.clone())
+                .collect();
+            if let Some(error) = misread_name(&sql, &page, &self.table, &shown) {
+                self.refuse(error, &sql, page, cx);
+                return;
+            }
+        }
 
         let since = Instant::now();
         self.load = Load::Running {
@@ -739,6 +772,7 @@ impl TableTab {
         };
         let copies = row.map(|row| copies(grid, row, column));
         let is_pinned = grid.is_pinned(column);
+        let can_sort = self.can_sort(&name);
         let engine = self.connection.target.engine();
         let this = cx.weak_entity();
 
@@ -755,7 +789,8 @@ impl TableTab {
             };
             let order = |label: &'static str, order: String| {
                 let this = this.clone();
-                menu_item(label).on_click(move |_, window, cx| {
+                let item = menu_item(label).disabled(!can_sort);
+                item.on_click(move |_, window, cx| {
                     this.update(cx, |this, cx| {
                         this.set_order(order.clone(), window, cx);
                     })
@@ -820,7 +855,7 @@ impl TableTab {
         });
     }
 
-    fn change_columns(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Grid)) {
+    pub fn change_columns(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Grid)) {
         self.grid.update(cx, |grid, cx| {
             change(grid.delegate_mut());
             grid.refresh(cx);
@@ -914,7 +949,10 @@ impl TableTab {
                 .capture_action({
                     let state = state.clone();
                     move |_: &IndentInline, window, cx| {
-                        if !accept(&state, window, cx) {
+                        // The list of an empty field opened by itself, and Tab only passes by
+                        let is_empty = state.read(cx).value().is_empty();
+                        if is_empty || !accept(&state, window, cx) {
+                            state.update(cx, |state, cx| state.dismiss_lsp_overlays(cx));
                             window.focus_next(cx);
                         }
                         cx.stop_propagation();
