@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -1251,6 +1251,13 @@ impl Shell {
         self.open_file(Source::Scratchpad(path), window, cx);
     }
 
+    fn place_of(&self, path: &Path, cx: &App) -> Option<usize> {
+        self.tabs.iter().position(|tab| match tab.source(cx) {
+            Some(Source::File(other) | Source::Scratchpad(other)) => other == path,
+            Some(Source::Untitled) | None => false,
+        })
+    }
+
     fn open_file(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
         let (Source::File(path) | Source::Scratchpad(path)) = &source else {
             return;
@@ -1260,11 +1267,7 @@ impl Shell {
             return;
         }
 
-        let is_open = |tab: &OpenTab| match tab.source(cx) {
-            Some(Source::File(other) | Source::Scratchpad(other)) => other == path,
-            Some(Source::Untitled) | None => false,
-        };
-        if let Some(index) = self.tabs.iter().position(is_open) {
+        if let Some(index) = self.place_of(path, cx) {
             self.activate(index, window, cx);
             return;
         }
@@ -1288,10 +1291,16 @@ impl Shell {
             let text = work.await;
             this.update_in(cx, |this, window, cx| match text {
                 Ok(text) => {
-                    let title = match &source {
-                        Source::File(path) => file_title(path),
-                        _ => "Scratchpad".into(),
+                    let (title, path) = match &source {
+                        Source::File(path) => (file_title(path), path),
+                        Source::Scratchpad(path) => ("Scratchpad".into(), path),
+                        Source::Untitled => return,
                     };
+                    // Two clicks before the first read ended: two tabs would write one file
+                    if let Some(index) = this.place_of(path, cx) {
+                        this.activate(index, window, cx);
+                        return;
+                    }
                     this.add_tab(this.current_entry(cx), title, source, &text, window, cx);
                 }
                 Err(message) => this.show(message, cx),

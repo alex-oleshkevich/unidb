@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, File};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -278,10 +278,23 @@ impl Project {
         }
 
         let path = self.root.join(QUERIES).join(format!("{name}.sql"));
-        if path.exists() {
-            bail!("{name}.sql exists");
+        check_capped(&path, text, MAX_QUERY_MEGABYTES)?;
+        fs::create_dir_all(self.root.join(QUERIES)).context("cannot create the queries folder")?;
+        // Another program can take the name at any moment, so the system decides who is first
+        let mut file = match File::create_new(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => bail!("{name}.sql exists"),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot save {}", path.display()));
+            }
+        };
+        let written = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
+        if let Err(error) = written {
+            fs::remove_file(&path).ok();
+            return Err(error).with_context(|| format!("cannot save {}", path.display()));
         }
-        replace_capped(&path, text, MAX_QUERY_MEGABYTES)?;
 
         Ok(path)
     }
@@ -312,7 +325,8 @@ impl Project {
         }
 
         let text = document.to_string();
-        replace_capped(&path, &text, MAX_MEGABYTES)?;
+        check_capped(&path, &text, MAX_MEGABYTES)?;
+        replace_file(&path, &text)?;
         self.document = document;
         self.seen = Some(text);
 
@@ -326,11 +340,6 @@ fn check_capped(path: &Path, text: &str, max_megabytes: u64) -> Result<()> {
         .with_context(|| format!("cannot save {}", path.display()))
 }
 
-pub fn replace_capped(path: &Path, text: &str, max_megabytes: u64) -> Result<()> {
-    check_capped(path, text, max_megabytes)?;
-    replace_file(path, text)
-}
-
 // Writes over nothing but `before` and what the user agreed to lose; else tells what is there
 pub fn save_query(
     path: &Path,
@@ -341,7 +350,8 @@ pub fn save_query(
     check_capped(path, text, MAX_QUERY_MEGABYTES)?;
 
     let mut now = OnDisk::Gone;
-    let is_replaced = replace_if(path, text, || {
+    // The file behind a link: the link can lead elsewhere by now
+    let is_replaced = replace_if(path, text, |path| {
         now = OnDisk::read(path, MAX_QUERY_MEGABYTES);
         match &now {
             OnDisk::Gone => true,
@@ -368,23 +378,25 @@ impl NewestFile {
         }
     }
 
-    pub fn write(&self, number: u64, text: &str) -> Result<()> {
+    // False when the file has a newer text already
+    pub fn write(&self, number: u64, text: &str) -> Result<bool> {
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
-        if number > *written {
-            replace_file(&self.path, text)?;
-            *written = number;
+        if number <= *written {
+            return Ok(false);
         }
+        replace_file(&self.path, text)?;
+        *written = number;
 
-        Ok(())
+        Ok(true)
     }
 }
 
 pub fn replace_file(path: &Path, text: &str) -> Result<()> {
-    replace_if(path, text, || true).map(|_| ())
+    replace_if(path, text, |_| true).map(|_| ())
 }
 
 // Asked when the new text is ready beside the old one, so that nobody has time to write between
-fn replace_if(path: &Path, text: &str, may_replace: impl FnOnce() -> bool) -> Result<bool> {
+fn replace_if(path: &Path, text: &str, may_replace: impl FnOnce(&Path) -> bool) -> Result<bool> {
     // Writing through a link keeps the link; a rename would replace it
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = path.parent().context("the file has no folder")?;
@@ -394,7 +406,7 @@ fn replace_if(path: &Path, text: &str, may_replace: impl FnOnce() -> bool) -> Re
         let mut file = AtomicWriteFile::open(&path)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-        if !may_replace() {
+        if !may_replace(&path) {
             file.discard()?;
             return Ok(false);
         }
