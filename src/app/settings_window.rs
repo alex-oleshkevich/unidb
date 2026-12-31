@@ -199,6 +199,8 @@ impl SettingsWindow {
             })
         });
         self.project = project;
+        // What one side refused must not be saved on the other
+        self.mistake = None;
         if self.project.is_none() {
             self.scope = Scope::User;
         }
@@ -684,7 +686,15 @@ impl SettingsWindow {
     // Which value is in force, when it is not the one of this side
     fn note(&self, setting: Setting, cx: &App) -> Option<String> {
         let project = self.project.as_ref()?;
-        let (value, origin) = project.settings.read(cx).find(setting);
+        let settings = project.settings.read(cx);
+        let (value, origin) = settings.find(setting);
+        if self.scope == Scope::Project
+            && let Some(asked) = settings.project.get(setting)
+            && !settings.may_replace(setting, &asked)
+        {
+            let asked = shown(setting, &asked);
+            return Some(format!("The project asks for {asked}, over your own"));
+        }
 
         match (self.scope, origin) {
             (Scope::User, Origin::Project) => {
@@ -702,7 +712,7 @@ impl SettingsWindow {
         let (value, origin) = settings.find(setting);
         let is_own = match self.scope {
             Scope::User => origin == Origin::User,
-            Scope::Project => origin == Origin::Project,
+            Scope::Project => settings.project.get(setting).is_some(),
         };
         let mistake = self
             .mistake
@@ -1028,9 +1038,8 @@ impl Render for SettingsWindow {
             )
             // Above the rows it would move them under a click
             .children(
-                self.error
-                    .clone()
-                    .or_else(|| self.keyring_error())
+                self.keyring_error()
+                    .or_else(|| self.error.clone())
                     .map(|error| {
                         div()
                             .flex_none()

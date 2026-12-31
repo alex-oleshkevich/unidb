@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::table::TableState;
 use gpui_kit::{App, AppContext as _, Context, Entity, SharedString, Window};
@@ -50,6 +50,8 @@ pub struct ResultPane {
     pub control: Option<Control>,
     pub messages: Vec<String>,
     pub offer: Option<Offer>,
+    // How long its run lets it wait at the row limit
+    pub hold: Duration,
 }
 
 impl ResultPane {
@@ -73,6 +75,7 @@ impl ResultPane {
             control: None,
             messages: Vec::new(),
             offer: None,
+            hold: Duration::ZERO,
         }
     }
 

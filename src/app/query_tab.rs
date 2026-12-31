@@ -912,6 +912,9 @@ impl QueryTab {
         if let Some(hold) = settings.seconds(Setting::PausedResult) {
             limits.hold = hold;
         }
+        for pane in &mut self.results {
+            pane.hold = limits.hold;
+        }
         let runtime = cx.global::<Runtime>().clone();
         let session = self.session.clone();
         let connection = self.connection.clone();
@@ -1663,10 +1666,7 @@ impl QueryTab {
                 .min_w_0()
                 .gap(px(8.))
                 .child(note(match why {
-                    Closed::Expired => {
-                        let seconds = self.settings.read(cx).number(Setting::PausedResult);
-                        format!("Closed after {seconds} s")
-                    }
+                    Closed::Expired => format!("Closed after {} s", pane.hold.as_secs()),
                     _ => "Closed".to_string(),
                 }))
                 .child(
