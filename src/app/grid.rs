@@ -647,22 +647,26 @@ impl TableDelegate for Grid {
             .when(is_selected, |text| text.bg(cx.global::<Colors>().soft))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |table, _, _, _| {
+                cx.listener(move |table, _, _, cx| {
                     table.delegate_mut().pressed = Some((row, column.max(1)));
+                    cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(move |table, event: &MouseMoveEvent, _, cx| {
-                let here = (row, column.max(1));
-                let grid = table.delegate_mut();
-                let Some(pressed) = grid.pressed.filter(|_| event.dragging()) else {
-                    return;
-                };
-                let is_new = pressed != here || grid.has_range();
-                if is_new && (grid.selected != Some(here) || grid.anchor != Some(pressed)) {
-                    grid.anchor = Some(pressed);
-                    mark_to(table, row, here.1, cx);
-                }
-            }));
+            // Only while the button is down, because every cell on the screen gets one
+            .when(self.pressed.is_some(), |text| {
+                text.on_mouse_move(cx.listener(move |table, event: &MouseMoveEvent, _, cx| {
+                    let here = (row, column.max(1));
+                    let grid = table.delegate_mut();
+                    let Some(pressed) = grid.pressed.filter(|_| event.dragging()) else {
+                        return;
+                    };
+                    let is_new = pressed != here || grid.has_range();
+                    if is_new && (grid.selected != Some(here) || grid.anchor != Some(pressed)) {
+                        grid.anchor = Some(pressed);
+                        mark_to(table, row, here.1, cx);
+                    }
+                }))
+            });
         if column == 0 {
             return text
                 .when(!is_selected, |text| text.bg(palette.panel))
