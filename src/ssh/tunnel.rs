@@ -224,23 +224,26 @@ impl Tunnel {
         );
 
         let is_ready = wait_ready(&mut child, &path.join("control"), &log, &askpass).await;
-        if let Err(reason) = is_ready {
-            drop(watchdog.alive);
-            let _ = child.wait().await;
-            // Its last words are still in the pipe, unless something it started has kept it
-            if let Some(reading) = reading {
-                let _ = timeout(REASON_WAIT, reading).await;
+        let waited = match is_ready {
+            Ok(waited) => waited,
+            Err(reason) => {
+                drop(watchdog.alive);
+                let _ = child.wait().await;
+                // Its last words are still in the pipe, unless something it started has kept it
+                if let Some(reading) = reading {
+                    let _ = timeout(REASON_WAIT, reading).await;
+                }
+                let step = failed_step(&log, &resolved, &askpass);
+                let text = match reason {
+                    Failure::Ended(status) => Some(log.text())
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or_else(|| ended(status)),
+                    Failure::Refused => "ssh asked for an answer and got none".to_string(),
+                    Failure::Silent => "ssh did not answer in time".to_string(),
+                };
+                return Err(SshError { step, text });
             }
-            let step = failed_step(&log, &resolved, &askpass);
-            let text = match reason {
-                Failure::Ended(status) => Some(log.text())
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| ended(status)),
-                Failure::Refused => "ssh asked for an answer and got none".to_string(),
-                Failure::Silent => "ssh did not answer in time".to_string(),
-            };
-            return Err(SshError { step, text });
-        }
+        };
         log.said().lines.clear();
 
         let typed = {
@@ -266,7 +269,7 @@ impl Tunnel {
             dir: path,
             destination: resolved.destination,
             host_key,
-            signed_in_after: started.elapsed(),
+            signed_in_after: started.elapsed().saturating_sub(waited),
             log,
             broken,
             forwards: Default::default(),
@@ -406,16 +409,18 @@ enum Failure {
     Silent,
 }
 
-// The control socket appears when `ssh` has signed in
+// The control socket appears when `ssh` has signed in. Gives the time a person took to answer
 async fn wait_ready(
     child: &mut Child,
     control: &Path,
     log: &Log,
     askpass: &Askpass,
-) -> Result<(), Failure> {
+) -> Result<Duration, Failure> {
     let mut refused = askpass.refused.clone();
     let mut quiet_since = Instant::now();
+    let mut waited = Duration::ZERO;
     loop {
+        let looked_at = Instant::now();
         tokio::select! {
             biased;
             _ = refused.wait_for(|refused| *refused) => return Err(Failure::Refused),
@@ -425,10 +430,11 @@ async fn wait_ready(
             () = sleep(LOOK_AGAIN) => {}
         }
         if control.exists() {
-            return Ok(());
+            return Ok(waited);
         }
         if *askpass.waiting.borrow() > 0 {
             quiet_since = Instant::now();
+            waited += looked_at.elapsed();
         }
         if let Some(at) = log.said().at {
             quiet_since = quiet_since.max(at);
