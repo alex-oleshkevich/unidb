@@ -184,12 +184,13 @@ fn apply(mode: ThemeMode, cx: &mut App) {
         }
     });
     cx.set_global(colors);
-    cx.set_global(RowHeight(
-        match settings.text(Setting::TableRows).as_str() {
-            "normal" => 30.,
-            _ => 24.,
-        },
-    ));
+    // 24 and 30 at the usual size of the code
+    let around_text = match settings.text(Setting::TableRows).as_str() {
+        "normal" => 17.,
+        _ => 11.,
+    };
+    let code_size = settings.number(Setting::CodeSize) as f32;
+    cx.set_global(RowHeight(code_size + around_text));
 }
 
 fn syntax_style(color: Hsla, italic: bool) -> Option<ThemeStyle> {

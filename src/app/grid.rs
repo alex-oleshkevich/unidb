@@ -20,7 +20,8 @@ use crate::db::{self, Cell, Row};
 use crate::text::CellStyle;
 use crate::value::is_number;
 
-const CHAR_WIDTH: f32 = 8.;
+// A character of the code font, in parts of its size
+const CHAR_WIDTH: f32 = 8. / 13.;
 const CELL_PADDING: f32 = 18.;
 const MIN_WIDTH: f32 = 72.;
 const MAX_WIDTH: f32 = 320.;
@@ -154,7 +155,7 @@ impl Grid {
         let icon = if has_icon { ICON_WIDTH } else { 0. };
         let arrow = if self.is_table { ARROW_WIDTH } else { 0. };
 
-        (width(column.name.chars().count()) + icon + arrow).min(MAX_WIDTH)
+        (width(column.name.chars().count(), self.style.code_size) + icon + arrow).min(MAX_WIDTH)
     }
 
     // Every column with its name and whether it is shown
@@ -231,7 +232,7 @@ impl Grid {
         for row in self.rows.iter().take(MEASURED_ROWS) {
             for ((cell, column), current) in row.iter().zip(&self.columns).zip(&mut self.widths) {
                 let text = self.style.shown(cell, &column.type_name);
-                *current = current.max(width(text.chars().count()));
+                *current = current.max(width(text.chars().count(), self.style.code_size));
             }
         }
 
@@ -248,7 +249,7 @@ impl Grid {
         for row in rows.iter().take(measured) {
             for ((cell, column), current) in row.iter().zip(&self.columns).zip(&mut self.widths) {
                 let text = self.style.shown(cell, &column.type_name);
-                *current = current.max(width(text.chars().count()));
+                *current = current.max(width(text.chars().count(), self.style.code_size));
             }
         }
         self.rows.extend(rows.into_iter().map(Arc::new));
@@ -619,6 +620,8 @@ pub fn short(name: &str) -> String {
     name.chars().take(TYPE_CHARS).collect()
 }
 
-fn width(chars: usize) -> f32 {
-    (chars as f32 * CHAR_WIDTH + CELL_PADDING).clamp(MIN_WIDTH, MAX_WIDTH)
+fn width(chars: usize, code_size: u32) -> f32 {
+    let text = chars as f32 * CHAR_WIDTH * code_size as f32;
+
+    (text + CELL_PADDING).clamp(MIN_WIDTH, MAX_WIDTH)
 }

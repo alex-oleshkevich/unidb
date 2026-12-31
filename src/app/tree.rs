@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use rever_ui::Palette;
 
+use super::controls::SMALL_TEXT;
 use super::query_tab::{engine_label, file_title};
 use super::result::grouped;
 use super::shell::{Entry, Schema};
@@ -371,7 +372,7 @@ pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, has_focus: bool, cx: 
                 .children(row.detail.clone().map(|detail| {
                     div()
                         .flex_none()
-                        .text_size(px(12.))
+                        .text_size(SMALL_TEXT)
                         .text_color(palette.faint)
                         .child(detail)
                 })),

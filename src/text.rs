@@ -36,6 +36,8 @@ pub fn shown(cell: &Cell) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CellStyle {
     null: String,
+    // In pixels; the columns are as wide as their text
+    pub code_size: u32,
     is_grouped: bool,
     // None for the time as the server writes it
     zone: Option<TimeZone>,
@@ -51,6 +53,7 @@ impl CellStyle {
     pub fn of(settings: &Settings) -> Self {
         Self {
             null: settings.text(Setting::NullText),
+            code_size: settings.number(Setting::CodeSize),
             is_grouped: settings.is_on(Setting::ThousandsSeparator),
             zone: (settings.text(Setting::Dates) == "local").then(TimeZone::system),
         }

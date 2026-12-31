@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use unidb::db::{Access, CertFile, ClientCert, Server, Target, Tls};
 use unidb::files::OnDisk;
-use unidb::project::{Connection, ConnectionKind, NewestFile, Project, query_texts, save_query};
+use unidb::project::{
+    Connection, ConnectionKind, NewestFile, Project, described, query_texts, save_query,
+};
 
 const FILE: &str = r#"# shared with the team
 [[connections]]
@@ -424,4 +426,28 @@ fn consent_covers_one_unreadable_file() {
 
     assert!(matches!(found, Some(OnDisk::Unreadable { .. })));
     assert_eq!(fs::read(&path).unwrap(), b"th\xe9s");
+}
+
+// A password of a connection that is gone is still told from the others.
+// GIVEN the account of a connection with a database, of one without, and one of another form
+// WHEN each is described
+// THEN the first two have a name and an address, and the last has none
+#[test]
+fn describes_an_account() {
+    let mut connection = shop();
+    let address = "ann@db.acme.dev:5432".to_string();
+    assert_eq!(
+        described(&connection.keyring_account()),
+        Some(("shop, production".to_string(), address.clone()))
+    );
+
+    let Target::Postgres(server) = &mut connection.target else {
+        panic!("shop is on PostgreSQL");
+    };
+    server.database = None;
+    assert_eq!(
+        described(&connection.keyring_account()),
+        Some(("db.acme.dev, production".to_string(), address))
+    );
+    assert_eq!(described("sqlite local \"/a b.db\""), None);
 }

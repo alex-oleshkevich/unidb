@@ -152,6 +152,30 @@ impl Connection {
     }
 }
 
+// The name and the address of a keyring account that no connection has any more
+pub fn described(account: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = account.split(' ').collect();
+    let [_, kind, host, port, user, database, ..] = parts[..] else {
+        return None;
+    };
+    let quoted = |text: &str| {
+        text.strip_prefix('"')?
+            .strip_suffix('"')
+            .map(str::to_string)
+    };
+    let host = quoted(host)?;
+    let user = quoted(user)?;
+    port.parse::<u16>().ok()?;
+
+    let database = database
+        .strip_prefix("Some(")
+        .and_then(|text| text.strip_suffix(')'))
+        .and_then(quoted);
+    let name = database.unwrap_or_else(|| host.clone());
+
+    Some((format!("{name}, {kind}"), format!("{user}@{host}:{port}")))
+}
+
 #[derive(Deserialize)]
 struct Stored {
     #[serde(default)]

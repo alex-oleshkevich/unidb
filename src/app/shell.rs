@@ -28,7 +28,7 @@ use rever_ui::{
 };
 
 use super::connection_form::{ConnectionForm, FormEvent};
-use super::controls::{heading, menu_item, normal, small, text_input};
+use super::controls::{SMALL_TEXT, heading, menu_item, normal, small, text_input};
 use super::dialogs::{Changed, DialogEvent, SaveAs, SignIn, ValueDialog};
 use super::finder::{Finder, FinderEvent, Found, Pick};
 use super::frame_stats::FrameStats;
@@ -2555,7 +2555,7 @@ impl Shell {
                             .child(
                                 h_flex()
                                     .gap(px(6.))
-                                    .text_size(px(12.))
+                                    .text_size(SMALL_TEXT)
                                     .text_color(palette.muted)
                                     .child(Icon::new(Lucide::Lock).size(px(14.)))
                                     .child("Read-only"),
@@ -2627,7 +2627,7 @@ impl Shell {
                             .mx(px(-10.))
                             .min_w_0()
                             .truncate()
-                            .text_size(px(14.))
+                            .text_base()
                             .child(dragged.title.clone()),
                     )
                     .prefix(

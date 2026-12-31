@@ -19,14 +19,14 @@ use gpui_kit::{
 };
 use rever_ui::{Palette, icon_button, title_bar};
 
-use super::controls::{segments, small, text_input};
+use super::controls::{SMALL_TEXT, segments, small, text_input};
 use super::grid::short;
 use super::keys::{self, COMMANDS, Command};
 use super::preferences::{self, Preferences};
 use super::window_controls::window_controls;
 use super::{APP_ID, CloseWindow, Runtime, theme};
 use crate::db::Target;
-use crate::project::Project;
+use crate::project::{Project, described};
 use crate::secrets::{Keyring, SecretError};
 use crate::settings::{
     Control, Layer, MAX_TEXT_CHARS, Origin, Page, SPECS, Setting, Settings, Spec, Value, matches,
@@ -478,7 +478,7 @@ impl SettingsWindow {
                     .child(command.label)
                     .children(refused.map(|problem| {
                         div()
-                            .text_size(px(12.))
+                            .text_size(SMALL_TEXT)
                             .text_color(palette.error)
                             .child(problem)
                     })),
@@ -615,7 +615,7 @@ impl SettingsWindow {
                             .min_w_0()
                             .truncate()
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(12.))
+                            .text_size(SMALL_TEXT)
                             .text_color(palette.muted)
                             .child(stored.detail.clone()),
                     )
@@ -705,13 +705,13 @@ impl SettingsWindow {
                     .child(spec.label)
                     .children(self.note(setting, cx).map(|note| {
                         div()
-                            .text_size(px(12.))
+                            .text_size(SMALL_TEXT)
                             .text_color(palette.muted)
                             .child(note)
                     }))
                     .children(mistake.map(|message| {
                         div()
-                            .text_size(px(12.))
+                            .text_size(SMALL_TEXT)
                             .text_color(palette.error)
                             .child(message)
                     })),
@@ -820,6 +820,10 @@ fn stored(
         .map(|account| {
             let (name, detail) = names
                 .remove(&account)
+                .or_else(|| {
+                    let (name, detail) = described(&account)?;
+                    Some((short(&name), short(&detail)))
+                })
                 .unwrap_or_else(|| (short(&account), String::new()));
             Stored {
                 account,
@@ -928,7 +932,7 @@ impl Render for SettingsWindow {
             .key_context("Settings")
             .bg(palette.editor)
             .text_color(palette.text)
-            .text_size(px(14.))
+            .text_base()
             .font_family(cx.theme().font_family.clone())
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
                 this.save_fields(window, cx);
