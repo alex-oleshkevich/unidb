@@ -47,6 +47,8 @@ pub enum Outcome {
     Done,
     Stopped,
     Failed,
+    // With the connection, so nobody knows what the server did
+    Lost,
 }
 
 impl Outcome {
@@ -55,6 +57,7 @@ impl Outcome {
             Self::Done => "done",
             Self::Stopped => "stopped",
             Self::Failed => "failed",
+            Self::Lost => "lost",
         }
     }
 
@@ -62,6 +65,7 @@ impl Outcome {
         match name {
             "done" => Self::Done,
             "stopped" => Self::Stopped,
+            "lost" => Self::Lost,
             _ => Self::Failed,
         }
     }

@@ -118,6 +118,10 @@ impl Postgres {
         }
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+
     // Nothing more is read, not even the rest of an answer
     pub fn hang_up(&self) {
         self.connection.abort();

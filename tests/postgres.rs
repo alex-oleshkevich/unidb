@@ -339,6 +339,26 @@ async fn knows_an_ended_session() {
     assert!(seen.error().connection_lost, "{seen:?}");
 }
 
+// A session is known to be dead before the next page is sent.
+// GIVEN an open session
+// WHEN the server ends it while nothing runs
+// THEN it is alive before and dead after
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn notices_the_end_of_an_idle_session() {
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    let seen = all(&session, "select pg_backend_pid()").await;
+    let pid = seen.texts()[0][0].to_string();
+    assert!(session.is_alive().await);
+
+    let other = open(&server(ADDRESS), Access::Write).await;
+    let seen = all(&other, &format!("select pg_terminate_backend({pid})")).await;
+    assert!(seen.is_complete(), "{seen:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert!(!session.is_alive().await);
+}
+
 // What the server says besides the rows reaches the run, and nothing that unidb itself caused.
 // GIVEN a statement that raises a notice and a warning, on a connection of either kind
 // WHEN it is run, and then "select 1"

@@ -8,7 +8,8 @@ use tokio::time::timeout;
 use super::MAX_MESSAGE_CHARS;
 use super::run::{Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
 use super::{
-    Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, Password, Server, Tls, only_reads, tls,
+    Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, PING_TIMEOUT, Password, Server, Tls,
+    only_reads, tls,
 };
 
 const BINARY_CHARSET: u16 = 63;
@@ -105,6 +106,10 @@ impl MySql {
             opts: self.conn.opts().clone(),
             thread_id: self.conn.id(),
         }
+    }
+
+    pub async fn answers(&mut self) -> bool {
+        matches!(timeout(PING_TIMEOUT, self.conn.ping()).await, Ok(Ok(())))
     }
 
     pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {

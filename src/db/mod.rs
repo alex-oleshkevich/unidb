@@ -34,6 +34,9 @@ pub const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_AGAIN: Duration = Duration::from_millis(50);
 const MAX_CANCEL_AGAIN: Duration = Duration::from_secs(1);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+// A session used just now is not asked whether it is there
+const PING_AFTER: Duration = Duration::from_secs(1);
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 static QUITTING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
 static BUSY: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
@@ -99,6 +102,8 @@ pub struct DbError {
     // Byte offset in the SQL that was run
     pub position: Option<usize>,
     pub connection_lost: bool,
+    // Stopped by unidb at the statement timeout
+    pub timed_out: bool,
 }
 
 impl DbError {
@@ -175,6 +180,14 @@ impl Db {
         }
     }
 
+    async fn is_alive(&mut self, idle: Duration) -> bool {
+        match self {
+            Self::Postgres(db) => !db.is_closed(),
+            Self::MySql(db) => idle < PING_AFTER || db.answers().await,
+            Self::Sqlite(_) => true,
+        }
+    }
+
     async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
         match self {
             Self::Postgres(db) => db.run(sql, sink).await,
@@ -204,8 +217,13 @@ struct Job {
     cancelled: watch::Receiver<bool>,
 }
 
+enum Request {
+    Run(Job),
+    Check(oneshot::Sender<()>),
+}
+
 pub struct Session {
-    jobs: mpsc::UnboundedSender<Job>,
+    requests: mpsc::UnboundedSender<Request>,
     // Dropped with the session, which stops what it runs
     open: watch::Sender<()>,
 }
@@ -229,9 +247,9 @@ impl Session {
         install_crypto();
 
         let (opened, wait_opened) = oneshot::channel();
-        let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
+        let (requests, mut queue) = mpsc::unbounded_channel::<Request>();
         let session = Self {
-            jobs,
+            requests,
             open: watch::Sender::new(()),
         };
         let leaving = Leaving(session.open.subscribe());
@@ -254,7 +272,18 @@ impl Session {
             };
             let _ = opened.send(Ok(()));
 
-            while let Some(job) = queue.recv().await {
+            let mut last_used = Instant::now();
+            while let Some(request) = queue.recv().await {
+                let job = match request {
+                    Request::Run(job) => job,
+                    Request::Check(alive) => {
+                        if !db.is_alive(last_used.elapsed()).await {
+                            return;
+                        }
+                        let _ = alive.send(());
+                        continue;
+                    }
+                };
                 // Not at once: without the cancel the driver reads on, and a write commits
                 let too_long = async {
                     leaving.wait().await;
@@ -270,6 +299,7 @@ impl Session {
                     }
                     return;
                 }
+                last_used = Instant::now();
             }
         });
 
@@ -279,6 +309,14 @@ impl Session {
             .unwrap_or_else(|_| Err(DbError::lost("the connection task stopped")))?;
 
         Ok(session)
+    }
+
+    // Asked before anything of the user's is sent; a dead session ends here
+    pub async fn is_alive(&self) -> bool {
+        let (alive, answer) = oneshot::channel();
+        let _ = self.requests.send(Request::Check(alive));
+
+        answer.await.is_ok()
     }
 
     pub fn run(&self, sql: impl Into<String>, limit: usize) -> Run {
@@ -320,7 +358,7 @@ impl Session {
             cancelled,
         };
         // A failed send drops the sink, and the run ends with a lost connection
-        let _ = self.jobs.send(job);
+        let _ = self.requests.send(Request::Run(job));
 
         run
     }
@@ -390,9 +428,12 @@ async fn perform(db: &mut Db, job: Job) {
         _ if was_cancelled => End::Cancelled,
         _ if timed_out => {
             let seconds = timeout.map_or(0, |timeout| timeout.as_secs());
-            End::Failed(DbError::new(format!(
-                "stopped: it ran longer than the statement timeout of {seconds} s"
-            )))
+            let message =
+                format!("stopped: it ran longer than the statement timeout of {seconds} s");
+            End::Failed(DbError {
+                timed_out: true,
+                ..DbError::new(message)
+            })
         }
         Ok(_) => End::Stopped,
         Err(error) => End::Failed(error.capped()),

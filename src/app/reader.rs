@@ -17,12 +17,16 @@ pub enum Heard {
     // It is there, but ended the session or refused a new one
     Refusal,
     Silence,
+    // The statement was stopped here, so neither
+    Nothing,
 }
 
 impl Heard {
     pub fn of(error: &DbError) -> Self {
+        if error.timed_out {
+            Self::Nothing
         // The tab says itself that the login was refused
-        if !error.connection_lost || error.is_login_refused() {
+        } else if !error.connection_lost || error.is_login_refused() {
             Self::Answer
         } else if error.code.is_some() {
             Self::Refusal
@@ -77,6 +81,22 @@ impl SharedReader {
                 self.forget(&session).await;
                 false
             }
+        }
+    }
+
+    // A session that ended while nobody used it is opened again by the next read
+    pub async fn drop_dead(&self) {
+        let Some(session) = self.slot.lock().await.clone() else {
+            return;
+        };
+
+        tokio::select! {
+            is_alive = session.is_alive() => {
+                if !is_alive {
+                    self.forget(&session).await;
+                }
+            }
+            () = self.given_up() => {}
         }
     }
 

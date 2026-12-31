@@ -1243,8 +1243,11 @@ impl QueryTab {
         let outcome = match &end {
             End::Complete { .. } | End::Stopped => Outcome::Done,
             End::Cancelled => Outcome::Stopped,
+            End::Failed(error) if error.connection_lost => Outcome::Lost,
             End::Failed(_) => Outcome::Failed,
         };
+        pane.may_have_written =
+            outcome == Outcome::Lost && self.sent.is_some() && self.access == Access::Write;
         if let End::Failed(error) = &end {
             // The offers under an error are drawn with it, not in the text views
             self.view = View::Rows;
@@ -1756,6 +1759,20 @@ impl QueryTab {
                 .text_color(palette.error)
                 .child(headline(error))
         });
+        let doubt = pane.may_have_written.then(|| {
+            div()
+                .id("may-have-written")
+                .flex_none()
+                .px(px(10.))
+                .py(px(8.))
+                .border_t_1()
+                .border_color(palette.line)
+                .bg(palette.panel)
+                .child(
+                    "The connection was lost before the server answered. \
+                     The statement may have been carried out",
+                )
+        });
         let has_columns = pane.grid.read(cx).delegate().has_columns();
         let body = match &pane.state {
             _ if self.view == View::Messages => self.output_view(cx).into_any_element(),
@@ -1778,6 +1795,7 @@ impl QueryTab {
             .children(self.exporter.update(cx, |exporter, cx| exporter.strip(cx)))
             .children(strip.map(|offline| offline.strip(cx)))
             .children(reason)
+            .children(doubt)
             .into_any_element()
     }
 

@@ -158,6 +158,7 @@ async fn a_long_statement_is_stopped() {
     let seen = common::finish(&mut session.run_page(ENDLESS, limits)).await;
 
     assert!(seen.error().message.contains("statement timeout of 1 s"));
+    assert!(seen.error().timed_out && !seen.error().connection_lost);
     assert!(common::all(&session, "select 1").await.is_complete());
 }
 

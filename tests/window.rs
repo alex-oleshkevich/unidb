@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -367,6 +369,11 @@ impl Opening {
 
 // The user has allowed writes on the connection before
 fn open_writable(cx: &mut TestAppContext) -> Opening {
+    open_timed(0, cx)
+}
+
+// Also with a statement timeout, in seconds
+fn open_timed(timeout: u32, cx: &mut TestAppContext) -> Opening {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     fs::write(root.path().join("unidb.toml"), SQLITE_FILE).unwrap();
@@ -376,7 +383,11 @@ fn open_writable(cx: &mut TestAppContext) -> Opening {
     let approval = Approval::new(&opened.connections[0], Access::Write);
     project
         .local
-        .update(|state| state.approve(&project.known.project_id, "till", approval))
+        .update(|state| {
+            state.approve(&project.known.project_id, "till", approval);
+            let timeout = Some(Value::Number(timeout));
+            state.settings.set(Setting::StatementTimeout, timeout);
+        })
         .unwrap();
     let opened = opened_at(root.path(), data.path());
 
@@ -890,6 +901,35 @@ impl Opening {
             thread::sleep(Duration::from_millis(10));
         }
     }
+
+    // The palette knows the tables that were read before it opened, and the tree shows one more
+    fn show_orders(&self, cx: &mut TestAppContext) {
+        let started = Instant::now();
+        loop {
+            self.with(cx, |window, cx| window.press("secondary-p", cx));
+            self.with(cx, |window, cx| window.input("orders", cx));
+            if self.with(cx, |window, _| window.find_all_by_label("orders").len() > 1) {
+                break;
+            }
+            assert!(started.elapsed() < PATIENCE, "the table never came");
+            self.with(cx, |window, cx| window.press("escape", cx));
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.with(cx, |window, cx| window.press("enter", cx));
+    }
+
+    fn outcomes(&self) -> Vec<Outcome> {
+        let local = Local::at(self.data.path());
+        let known = local.opened(self.root.path()).unwrap();
+
+        outcomes(&History::new(local, &known.project_id))
+    }
+}
+
+fn outcomes(history: &History) -> Vec<Outcome> {
+    let past = history.list("").unwrap();
+
+    past.iter().map(|past| past.outcome).collect()
 }
 
 fn open_table(script: &str, cx: &mut TestAppContext) -> Opening {
@@ -903,20 +943,7 @@ fn open_table(script: &str, cx: &mut TestAppContext) -> Opening {
     let mut opened = Opened::quick(&format!("sqlite://{}", file.display())).unwrap();
     opened.scratchpad = data.path().join("scratchpad.sql");
     let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
-
-    // The palette knows the tables that were read before it opened, and the tree shows one more
-    let started = Instant::now();
-    loop {
-        opening.with(cx, |window, cx| window.press("secondary-p", cx));
-        opening.with(cx, |window, cx| window.input("orders", cx));
-        if opening.with(cx, |window, _| window.find_all_by_label("orders").len() > 1) {
-            break;
-        }
-        assert!(started.elapsed() < PATIENCE, "the table never came");
-        opening.with(cx, |window, cx| window.press("escape", cx));
-        thread::sleep(Duration::from_millis(10));
-    }
-    opening.with(cx, |window, cx| window.press("enter", cx));
+    opening.show_orders(cx);
 
     opening
 }
@@ -2065,6 +2092,181 @@ fn an_answer_in_a_tab_ends_offline(cx: &mut TestAppContext) {
     wait_until("still offline", || opening.is_online(cx));
 }
 
+// The statement timeout is unidb's own, so it tells nothing about the server.
+// GIVEN a tab with a session of its own, a tree that could not read the file, and the file back
+// WHEN a statement of that tab is stopped by the timeout
+// THEN the connection is still offline, and nothing connects again
+#[gpui_kit::test]
+fn a_timeout_does_not_end_offline(cx: &mut TestAppContext) {
+    let opening = open_timed(1, cx);
+    let file = opening.root.path().join("till.db");
+    fs::write(&file, "").unwrap();
+    opening.with(cx, |window, cx| {
+        window.input("create table ran (id integer)", cx);
+    });
+    opening.press("secondary-enter", cx);
+    wait_until("the query did not run", || {
+        opening.is_online(cx) && opening.outcomes() == [Outcome::Done]
+    });
+    let content = fs::read(&file).unwrap();
+    fs::write(&file, "x".repeat(content.len())).unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+    fs::write(&file, content).unwrap();
+
+    opening.press("secondary-a", cx);
+    let endless = "insert into ran with recursive n(i) as \
+                   (select 1 union all select i + 1 from n) select count(*) from n";
+    opening.paste(endless, cx);
+    opening.press("secondary-enter", cx);
+    wait_until("it was not stopped", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes() == [Outcome::Failed, Outcome::Done]
+    });
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(500) {
+        assert!(opening.sees("Reconnect", cx));
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// A database of its own on the test server, with ORDERS in it
+struct Served {
+    runtime: Runtime,
+    address: String,
+    history: History,
+}
+
+impl Served {
+    fn run(&self, sql: &str) -> common::Seen {
+        self.runtime.block_on(async {
+            let session = common::open(&self.address, Access::Write).await;
+            let seen = common::all(&session, sql).await;
+            assert!(seen.is_complete(), "{seen:?}");
+            seen
+        })
+    }
+
+    fn end_sessions(&self) {
+        let ended = self.run(
+            "select pg_terminate_backend(pid) from pg_stat_activity \
+             where datname = current_database() and pid <> pg_backend_pid()",
+        );
+        assert!(!ended.rows.is_empty());
+        // The end of a session crosses from another thread
+        thread::sleep(Duration::from_millis(500));
+    }
+
+    fn sleepers(&self) -> usize {
+        let active = self.run(
+            "select 1 from pg_stat_activity where datname = current_database() \
+             and pid <> pg_backend_pid() and state = 'active' and query like '%pg_sleep%'",
+        );
+        active.rows.len()
+    }
+}
+
+fn open_served(database: &str, cx: &mut TestAppContext) -> (Opening, Served) {
+    let address = common::server("UNIDB_TEST_POSTGRES");
+    let (server, _) = address.rsplit_once('/').unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut served = Served {
+        runtime: Runtime::new().unwrap(),
+        address: address.clone(),
+        history: History::new(Local::at(data.path()), "test"),
+    };
+    served.run(&format!("drop database if exists {database}"));
+    served.run(&format!("create database {database}"));
+    served.address = format!("{server}/{database}");
+    for statement in ORDERS.split(';') {
+        served.run(statement);
+    }
+
+    let mut opened = Opened::quick(&served.address).unwrap();
+    opened.scratchpad = data.path().join("scratchpad.sql");
+    opened.history = served.history.clone();
+    let root = tempfile::tempdir().unwrap();
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+    opening.show_orders(cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+
+    (opening, served)
+}
+
+// A session that ended while nobody used it costs the user no second click.
+// GIVEN the rows of a table, a new row, and every session ended by the server
+// WHEN Reload is clicked once
+// THEN the new row is there
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_reload_outlives_an_idle_session(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_idle", cx);
+    served.run("insert into orders values (4, 'later')");
+    served.end_sessions();
+
+    opening.with(cx, |window, cx| window.click("reload", cx));
+
+    opening.wait_for("new row", cx, |window| {
+        !window.find_all_by_label("later").is_empty()
+    });
+}
+
+// A page that may have reached the server is not sent again: somebody can have ended it on purpose.
+// GIVEN a page that the server is still reading
+// WHEN the server ends its session
+// THEN the page is lost, and the server does not get it again
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn an_ended_page_is_not_sent_again(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_page", cx);
+    opening.filter("pg_sleep(60) is not null and 1 = 1", cx);
+    wait_until("the page was not sent", || {
+        opening.with(cx, |_, _| {});
+        served.sleepers() == 1
+    });
+    wait_until("no way to stop", || opening.sees("Stop", cx));
+
+    served.end_sessions();
+
+    wait_until("still waiting", || !opening.sees("Stop", cx));
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(1) {
+        opening.with(cx, |_, _| {});
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(served.sleepers(), 0);
+    assert!(!opening.sees("Stop", cx));
+}
+
+// The session of a query tab has settings, temporary tables and a transaction: it never changes
+// without a word.
+// GIVEN a query tab that has run a statement, and its session ended by the server
+// WHEN the statement is run again
+// THEN it is lost with the connection, and only the next run opens a session
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_query_tab_does_not_reconnect_by_itself(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_query", cx);
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| window.input("select 1", cx));
+    let run = |expected: &[Outcome], cx: &mut TestAppContext| {
+        opening.press("secondary-enter", cx);
+        wait_until("the query did not end so", || {
+            opening.with(cx, |_, _| {});
+            outcomes(&served.history) == expected
+        });
+    };
+    run(&[Outcome::Done], cx);
+
+    served.end_sessions();
+
+    run(&[Outcome::Lost, Outcome::Done], cx);
+    run(&[Outcome::Done, Outcome::Lost, Outcome::Done], cx);
+}
+
 // A wrong address is corrected from the tab that could not use it.
 // GIVEN a project whose SQLite file is not there
 // WHEN Edit connection is clicked
@@ -2349,13 +2551,7 @@ fn a_past_command_opens_without_running(cx: &mut TestAppContext) {
     opening.wait_for("command", cx, |window| {
         window.try_find_by_label(insert).is_some() && window.try_find_by_label(failed).is_some()
     });
-    let outcomes: Vec<Outcome> = history
-        .list("")
-        .unwrap()
-        .iter()
-        .map(|past| past.outcome)
-        .collect();
-    assert_eq!(outcomes, [Outcome::Failed, Outcome::Done]);
+    assert_eq!(outcomes(&history), [Outcome::Failed, Outcome::Done]);
 
     opening.type_into("Search history", "missing", cx);
     opening.wait_for("command", cx, |window| {

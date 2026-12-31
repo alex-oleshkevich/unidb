@@ -758,6 +758,8 @@ impl TableTab {
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
             let text = sql.text.clone();
             let run = |session: &Session| session.run_page(text, limits);
+            // The page is not sent yet, so a new session cannot make it run twice
+            reader.drop_dead().await;
             let result = read(reader, runtime, connection, login, run).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(read) => {

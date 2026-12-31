@@ -1048,12 +1048,13 @@ impl Shell {
         };
 
         let entry = &mut self.entries[index];
-        entry.is_reached |= heard != Heard::Silence;
+        entry.is_reached |= matches!(heard, Heard::Answer | Heard::Refusal);
         let is_offline = entry.offline.is_some();
         let is_news = match heard {
             Heard::Answer => is_offline,
             Heard::Refusal => true,
             Heard::Silence => !is_offline,
+            Heard::Nothing => false,
         };
         if is_news {
             self.load_tree(connection_id, window, cx);
