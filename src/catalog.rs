@@ -12,6 +12,17 @@ pub enum ObjectKind {
     View,
 }
 
+// Who writes the values of a column
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fill {
+    #[default]
+    Anyone,
+    // An insert may not name it
+    Computed,
+    // An insert may name it only when it insists
+    Identity,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableColumn {
     pub name: String,
@@ -21,6 +32,7 @@ pub struct TableColumn {
     pub key_place: Option<u32>,
     // MySQL leaves it out of *
     pub is_invisible: bool,
+    pub fill: Fill,
     // PostgreSQL refuses to sort by json, xml, point and some other types
     pub has_order: bool,
     // What an enum allows, empty for any other type
@@ -131,6 +143,7 @@ impl Catalog {
             values,
             has_rowid,
             is_invisible,
+            fill,
             has_order,
             has_hidden_columns,
         ] in read(session, queries.columns).await?
@@ -169,6 +182,11 @@ impl Catalog {
                     nullable: nullable == "1",
                     key_place: key_place.parse().ok(),
                     is_invisible: is_invisible == "1",
+                    fill: match fill.as_str() {
+                        "computed" => Fill::Computed,
+                        "identity" => Fill::Identity,
+                        _ => Fill::Anyone,
+                    },
                     has_order: has_order != "0",
                 });
             }
@@ -324,6 +342,9 @@ select n.nspname, c.relname,
           select e.enumlabel, e.enumsortorder from pg_catalog.pg_enum e
           where e.enumtypid = a.atttypid order by e.enumsortorder limit 400) v),
        null, null,
+       -- PostgreSQL 11 has no attgenerated
+       case when a.attidentity = 'a' then 'identity'
+            when a.atthasdef and pg_catalog.to_jsonb(a) ->> 'attgenerated' <> '' then 'computed' end,
        case when a.atttypid in (select s.type_id from sortable s) then 1 else 0 end, null
 from pg_catalog.pg_class c
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
@@ -368,7 +389,10 @@ const MYSQL: Queries = Queries {
        case when t.table_type like '%VIEW' then 'view' else 'table' end,
        t.table_rows, c.column_name, c.column_type,
        case when c.is_nullable = 'YES' then 1 else 0 end,
-       k.ordinal_position, null, null, c.extra like '%INVISIBLE%', null, null
+       k.ordinal_position, null, null, c.extra like '%INVISIBLE%',
+       case when c.extra like '%VIRTUAL GENERATED%' or c.extra like '%STORED GENERATED%'
+            then 'computed' end,
+       null, null
 from information_schema.tables t
 left join information_schema.columns c
   on c.table_schema = t.table_schema and c.table_name = t.table_name
@@ -394,7 +418,8 @@ const SQLITE: Queries = Queries {
     current_schema: "select 'main'",
     columns: "select 'main', t.name, t.type, null, c.name, lower(c.type),
        case when c.\"notnull\" = 0 and c.pk = 0 then 1 else 0 end,
-       nullif(c.pk, 0), null, (select l.wr = 0 and l.type <> 'view' from pragma_table_list(t.name) l), null, null,
+       nullif(c.pk, 0), null, (select l.wr = 0 and l.type <> 'view' from pragma_table_list(t.name) l), null,
+       case when c.hidden in (2, 3) then 'computed' end, null,
        exists (select 1 from pragma_table_xinfo(t.name) h where h.hidden = 1)
 from sqlite_schema t left join pragma_table_xinfo(t.name) c on c.hidden <> 1
 where t.type in ('table', 'view') and t.name not like 'sqlite\\_%' escape '\\'

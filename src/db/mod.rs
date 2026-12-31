@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot, watch};
 
-pub use run::{Cell, Column, Control, End, Event, Row, Run};
+pub use run::{Cell, Column, Control, End, Event, LongValues, Row, Run};
 pub use target::{
     Access, Engine, Password, Server, Target, TargetError, Tls, TlsMode, is_local_host, names_tls,
 };
@@ -21,6 +21,8 @@ use run::Sink;
 
 pub const MAX_CELL_BYTES: usize = 64 * 1024;
 pub const MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
+// A result can not be read again, so its long values stay whole while they fit in here
+pub const MAX_RESULT_LONG_BYTES: usize = 256 * 1024 * 1024;
 
 const MAX_MESSAGE_CHARS: usize = 2_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -276,22 +278,57 @@ impl Session {
     }
 
     pub fn run(&self, sql: impl Into<String>, limit: usize) -> Run {
-        self.start(sql.into(), limit, run::HOLD, MAX_CELL_BYTES)
+        self.run_sharing(sql, limit, &LongValues::new(MAX_RESULT_LONG_BYTES))
+    }
+
+    pub fn run_sharing(&self, sql: impl Into<String>, limit: usize, long: &LongValues) -> Run {
+        self.start(sql.into(), limit, run::HOLD, MAX_CELL_BYTES, long.clone())
     }
 
     // Closes the result at the limit, so that the next statement does not wait
-    pub fn run_closed(&self, sql: impl Into<String>, limit: usize) -> Run {
-        self.start(sql.into(), limit, Duration::ZERO, MAX_CELL_BYTES)
+    pub fn run_closed(&self, sql: impl Into<String>, limit: usize, long: &LongValues) -> Run {
+        let long = long.clone();
+        self.start(sql.into(), limit, Duration::ZERO, MAX_CELL_BYTES, long)
+    }
+
+    // Long values come cut: a table reads one again when it is looked at
+    pub fn run_page(&self, sql: impl Into<String>, limit: usize) -> Run {
+        let long = LongValues::new(0);
+        self.start(sql.into(), limit, Duration::ZERO, MAX_CELL_BYTES, long)
+    }
+
+    pub fn run_export(&self, sql: impl Into<String>) -> Run {
+        let long = LongValues::new(0);
+        self.start(
+            sql.into(),
+            usize::MAX,
+            Duration::ZERO,
+            MAX_VALUE_BYTES,
+            long,
+        )
     }
 
     // Cells as long as the value panel shows; a second row tells that the first is not the only one
     pub fn run_value(&self, sql: impl Into<String>) -> Run {
-        self.start(sql.into(), 2, Duration::ZERO, MAX_VALUE_BYTES)
+        let long = LongValues::new(0);
+        self.start(sql.into(), 2, Duration::ZERO, MAX_VALUE_BYTES, long)
     }
 
-    fn start(&self, sql: String, limit: usize, hold: Duration, cell_bytes: usize) -> Run {
-        let (run, sink, cancelled) =
-            run::channel(limit, hold, cell_bytes, Leaving(self.open.subscribe()));
+    fn start(
+        &self,
+        sql: String,
+        limit: usize,
+        hold: Duration,
+        cell_bytes: usize,
+        long: LongValues,
+    ) -> Run {
+        let (run, sink, cancelled) = run::channel(
+            limit,
+            hold,
+            cell_bytes,
+            long,
+            Leaving(self.open.subscribe()),
+        );
         let job = Job {
             sql,
             sink,

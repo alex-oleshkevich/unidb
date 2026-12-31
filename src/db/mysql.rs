@@ -172,7 +172,7 @@ impl MySql {
                         .unwrap()
                         .into_iter()
                         .zip(&kinds)
-                        .map(|(value, kind)| cell(value, *kind, sink.cell_bytes))
+                        .map(|(value, kind)| cell(value, *kind, sink))
                         .collect();
                     let wanted = sink.row(cells).await;
                     let is_cancelled = *sink.cancel_sent.borrow();
@@ -268,15 +268,20 @@ impl MySql {
     }
 }
 
-fn cell(value: Value, kind: Kind, cap: usize) -> Cell {
+fn cell(value: Value, kind: Kind, sink: &mut Sink) -> Cell {
+    let text = |text: &str, sink: &mut Sink| Cell::text(text, sink.cap(text.len()));
+
     match value {
         Value::NULL => Cell::Null,
         Value::Bytes(bytes) => match kind {
-            Kind::Bytes => Cell::bytes(&bytes, cap),
-            Kind::Number => Cell::number(&String::from_utf8_lossy(&bytes), cap),
-            Kind::Text => Cell::text(&String::from_utf8_lossy(&bytes), cap),
+            Kind::Bytes => Cell::bytes(&bytes, sink.cap(bytes.len())),
+            Kind::Number => {
+                let number = String::from_utf8_lossy(&bytes);
+                Cell::number(&number, sink.cap(number.len()))
+            }
+            Kind::Text => text(&String::from_utf8_lossy(&bytes), sink),
         },
-        value => Cell::text(value.as_sql(true).trim_matches('\''), cap),
+        value => text(value.as_sql(true).trim_matches('\''), sink),
     }
 }
 

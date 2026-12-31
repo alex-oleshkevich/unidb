@@ -222,7 +222,7 @@ fn bytes_literal(bytes: &[u8], engine: Engine) -> String {
 }
 
 // None for a value that was cut, and for NULL, which nothing equals
-fn literal(cell: &Cell, engine: Engine) -> Option<String> {
+pub(crate) fn literal(cell: &Cell, engine: Engine) -> Option<String> {
     match cell {
         Cell::Number(text) => Some(number_literal(text, engine)),
         Cell::Text(text) => Some(text_literal(text, engine)),

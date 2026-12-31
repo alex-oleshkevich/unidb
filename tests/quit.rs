@@ -1,12 +1,14 @@
 mod common;
 
-use std::sync::mpsc;
+use std::fs;
+use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::to_limit;
 use tokio::runtime::{Builder, Runtime};
-use unidb::db::{Access, End, Event, Run, Session, Target, shut_down};
+use unidb::db::{Access, Column, End, Engine, Event, Run, Session, Target, shut_down};
+use unidb::export::{Export, Format, Options, Progress, Source};
 
 fn runtime() -> Runtime {
     Builder::new_multi_thread().enable_all().build().unwrap()
@@ -31,9 +33,11 @@ async fn end(run: &mut Run) -> End {
 // AND one that waits at its row limit, and one whose rows nobody reads
 // AND a write of 11 rows that returns them and waits at a limit of 10
 // AND the same write to another file, in a tab that was closed just before
+// AND an export of an endless table that has written its first rows
 // WHEN the program shuts down
 // THEN it is done before the two seconds it gives to a stuck query
 // AND the first two ended as cancelled, and nothing was written
+// AND the export failed and left no file
 #[test]
 fn quitting_does_not_wait_for_a_query() {
     let dir = tempfile::tempdir().unwrap();
@@ -72,6 +76,45 @@ fn quitting_does_not_wait_for_a_query() {
         (busy, held, unread, write, sessions, (closed, session))
     });
 
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let progress = Arc::new(Progress::default());
+    let (exported, wait_exported) = mpsc::channel();
+    thread::spawn({
+        let session = app
+            .block_on(Session::open(
+                Target::Sqlite(path.clone()),
+                None,
+                Access::ReadOnly,
+            ))
+            .unwrap();
+        let export = Export {
+            options: Options::new(Format::Csv),
+            engine: Engine::Sqlite,
+            table: "orders".to_string(),
+            columns: vec![Column {
+                name: "i".to_string(),
+                type_name: String::new(),
+            }],
+            order: vec![0],
+            source: Source::Table {
+                session,
+                sql: endless.to_string(),
+            },
+        };
+        let (file, progress, runtime) =
+            (out.join("rows.csv"), progress.clone(), app.handle().clone());
+        move || {
+            let result = export.to_file(&file, &progress, &runtime);
+            exported.send(result.is_err()).unwrap();
+        }
+    });
+    let started = Instant::now();
+    while progress.rows() == 0 {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(5));
+    }
+
     drop(closed);
     let (done, wait_done) = mpsc::channel();
     thread::spawn(move || {
@@ -82,6 +125,8 @@ fn quitting_does_not_wait_for_a_query() {
     assert!(wait_done.recv_timeout(Duration::from_millis(1_500)).is_ok());
     let ends = runtime().block_on(async { [end(&mut busy).await, end(&mut held).await] });
     assert_eq!(ends, [End::Cancelled, End::Cancelled]);
+    assert!(wait_exported.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
     for file in &files {
         let count: i64 = file
             .query_row("select count(*) from orders", [], |row| row.get(0))

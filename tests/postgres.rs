@@ -5,7 +5,7 @@ use std::time::Duration;
 use common::{all, finish, open, server, to_limit};
 use unidb::catalog::Catalog;
 use unidb::completion::table_fix;
-use unidb::db::{Access, End, Engine, Password, Session, Target};
+use unidb::db::{Access, Cell, End, Engine, LongValues, Password, Session, Target};
 
 const ADDRESS: &str = "UNIDB_TEST_POSTGRES";
 
@@ -275,7 +275,7 @@ async fn a_closed_result_keeps_the_write() {
     }
 
     let sql = "insert into kept select generate_series(1, 5000) returning n";
-    let seen = finish(&mut session.run_closed(sql, 10)).await;
+    let seen = finish(&mut session.run_closed(sql, 10, &LongValues::new(0))).await;
 
     assert_eq!((seen.rows.len(), seen.end), (10, Some(End::Stopped)));
     assert_eq!(
@@ -298,7 +298,7 @@ async fn a_closed_result_tells_of_a_failed_write() {
     }
 
     let sql = "insert into once select n / 2 from generate_series(1, 5000) n returning n";
-    let seen = finish(&mut session.run_closed(sql, 10)).await;
+    let seen = finish(&mut session.run_closed(sql, 10, &LongValues::new(0))).await;
 
     assert!(matches!(seen.end, Some(End::Failed(_))), "{:?}", seen.end);
     assert_eq!(
@@ -402,4 +402,22 @@ async fn names_the_closest_table() {
     let fix = table_fix(sql, seen.error(), Engine::Postgres, &catalog, "public").unwrap();
 
     assert_eq!((fix.range, fix.insert.as_str()), (14..22, "shipments"));
+}
+
+// A long value of a query is read whole at once, for the query does not run again.
+// GIVEN a text and a binary value of 200,000 bytes each
+// WHEN both are selected in a SQL tab
+// THEN both are whole
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_query_keeps_long_values() {
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    let sql = "select repeat('x', 200000), decode(repeat('ff', 200000), 'hex')";
+
+    let seen = finish(&mut session.run(sql, 10)).await;
+
+    let [Cell::Text(text), Cell::Bytes { head, len }] = &seen.rows[0][..] else {
+        panic!("{:?}", seen.end);
+    };
+    assert_eq!((text.len(), head.len(), *len), (200_000, 200_000, 200_000));
 }

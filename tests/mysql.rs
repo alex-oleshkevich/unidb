@@ -5,7 +5,7 @@ use std::time::Duration;
 use common::{all, finish, open, server, to_limit};
 use unidb::catalog::Catalog;
 use unidb::completion::table_fix;
-use unidb::db::{Access, Cell, End, Engine, Password, Session, Target};
+use unidb::db::{Access, Cell, End, Engine, LongValues, Password, Session, Target};
 
 const ADDRESS: &str = "UNIDB_TEST_MYSQL";
 
@@ -233,11 +233,29 @@ async fn leaves_the_session_to_the_next_statement() {
     all(&writer, "create temporary table counted (a int unique)").await;
 
     let insert = "insert ignore into counted values (1), (1)";
-    let seen = finish(&mut writer.run_closed(insert, 10)).await;
+    let seen = finish(&mut writer.run_closed(insert, 10, &LongValues::new(0))).await;
 
     assert_eq!(
         seen.messages,
         ["1 warning, not read: another statement follows"]
     );
     assert_eq!(all(&writer, "select row_count()").await.texts(), [["1"]]);
+}
+
+// A long value of a query is read whole at once, for the query does not run again.
+// GIVEN a text and a binary value of 200,000 bytes each
+// WHEN both are selected in a SQL tab
+// THEN both are whole
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_query_keeps_long_values() {
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    let sql = "select repeat('x', 200000), cast(repeat('x', 200000) as binary)";
+
+    let seen = finish(&mut session.run(sql, 10)).await;
+
+    let [Cell::Text(text), Cell::Bytes { head, len }] = &seen.rows[0][..] else {
+        panic!("{:?}", seen.end);
+    };
+    assert_eq!((text.len(), head.len(), *len), (200_000, 200_000, 200_000));
 }
