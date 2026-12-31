@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_TEXT_CHARS: usize = 200;
+pub const MAX_KEEP_DAYS: u32 = 3_650;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -273,7 +274,7 @@ pub static SPECS: [Spec; 25] = [
         Page::Queries,
         "keep_history",
         "Keep history",
-        number(30, 1, 3_650, "days"),
+        number(30, 1, MAX_KEEP_DAYS, "days"),
     ),
     spec(
         Setting::ProductionSql,

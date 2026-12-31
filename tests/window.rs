@@ -1653,6 +1653,36 @@ fn a_setting_applies_and_stays(cx: &mut TestAppContext) {
     assert!(cx.windows().is_empty());
 }
 
+// A number half typed deletes no history: only a finished one does.
+// GIVEN "3" typed into Keep history, on the way to 365
+// WHEN the user looks at the project window, comes back and presses Enter
+// THEN nothing is saved before Enter, and 3 is saved after it
+#[gpui_kit::test]
+fn a_half_typed_time_deletes_no_history(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    let local = Local::at(opening.data.path());
+    let saved = || local.read().unwrap().settings.get(Setting::KeepHistory);
+    settings.with(cx, |window, _| window.activate_window());
+    settings.click("Queries", cx);
+    settings.with(cx, |window, cx| {
+        let field = window.find_by_label("Keep history").bounds().center();
+        click_at(window, field, MouseButton::Left, cx);
+        window.press("secondary-a", cx);
+        window.input("3", cx);
+    });
+
+    opening.with(cx, |window, _| window.activate_window());
+    settings.with(cx, |_, _| {});
+    cx.run_until_parked();
+    assert_eq!(saved(), None);
+
+    settings.with(cx, |window, _| window.activate_window());
+    settings.with(cx, |window, cx| window.press("enter", cx));
+    cx.run_until_parked();
+    assert_eq!(saved(), Some(Value::Number(3)));
+}
+
 // A command answers to its new key, and no more to the old one.
 // GIVEN the page Keys
 // WHEN New query is given F9, and F9 and Ctrl+T are pressed in the project window

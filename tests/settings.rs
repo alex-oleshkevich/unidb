@@ -304,3 +304,32 @@ fn a_project_asks_for_fewer_rows_only() {
         (Value::Number(50), Origin::Project)
     );
 }
+
+// The settings of the history that 0.4.0 kept elsewhere stay in force, or old commands would go.
+// GIVEN local.json of 0.4.0 that keeps the history for 365 days, with the texts of production
+// WHEN it is read, and written with another change
+// THEN both settings are there each time, and a value chosen since then wins over the old one
+#[test]
+fn the_old_settings_of_the_history_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.json");
+    let old = r#""history": { "keep_days": 365, "keeps_production_sql": true }"#;
+    fs::write(&path, format!("{{ {old} }}")).unwrap();
+    let local = Local::at(dir.path());
+    let kept = || {
+        let user = local.read().unwrap().settings;
+        (
+            user.get(Setting::KeepHistory),
+            user.get(Setting::ProductionSql),
+        )
+    };
+    let expected = (Some(Value::Number(365)), Some(Value::Switch(true)));
+
+    assert_eq!(kept(), expected);
+    local.opened("/work/shop".as_ref()).unwrap();
+    assert_eq!(kept(), expected);
+
+    let chosen = r#""settings": { "keep_history": 7 }"#;
+    fs::write(&path, format!("{{ {chosen}, {old} }}")).unwrap();
+    assert_eq!(kept().0, Some(Value::Number(7)));
+}

@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 use crate::db::{Access, Target};
 use crate::layout::LayoutFile;
 use crate::project::{Connection, replace_file};
-use crate::settings::Layer;
+use crate::settings::{Layer, MAX_KEEP_DAYS, Setting, Value};
 
 const FILE: &str = "local.json";
 const LOCK: &str = "local.lock";
@@ -95,6 +95,9 @@ pub struct State {
     // must not make the file unreadable
     pub keys: BTreeMap<String, serde_json::Value>,
     approvals: BTreeMap<String, Approval>,
+    // Where 0.4.0 kept the settings of the history
+    #[serde(rename = "history", skip_serializing)]
+    old_history: serde_json::Value,
 }
 
 impl State {
@@ -107,6 +110,25 @@ impl State {
         self.approval(project_id, &connection.connection_id)
             .filter(|approval| approval.covers(connection))
             .map_or(Access::ReadOnly, Approval::access)
+    }
+
+    // Without them the history would go by the defaults, and lose what the user keeps for longer
+    fn adopt_old_history(&mut self) {
+        let old = std::mem::take(&mut self.old_history);
+        let days = old["keep_days"].as_u64().map(|days| {
+            let days = days.clamp(1, MAX_KEEP_DAYS.into());
+            Value::Number(u32::try_from(days).unwrap_or(MAX_KEEP_DAYS))
+        });
+        let production = old["keeps_production_sql"].as_bool().map(Value::Switch);
+
+        for (setting, value) in [
+            (Setting::KeepHistory, days),
+            (Setting::ProductionSql, production),
+        ] {
+            if value.is_some() && self.settings.get(setting).is_none() {
+                self.settings.set(setting, value);
+            }
+        }
     }
 
     pub fn approve(&mut self, project_id: &str, connection_id: &str, approval: Approval) {
@@ -137,8 +159,13 @@ impl Local {
     pub fn read(&self) -> Result<State> {
         let path = self.dir.join(FILE);
         match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .with_context(|| format!("cannot read {}", path.display())),
+            Ok(text) => {
+                let mut state: State = serde_json::from_str(&text)
+                    .with_context(|| format!("cannot read {}", path.display()))?;
+                state.adopt_old_history();
+
+                Ok(state)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
             Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
         }

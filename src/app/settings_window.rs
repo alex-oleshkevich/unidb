@@ -341,6 +341,10 @@ impl SettingsWindow {
         if self.scope == Scope::Project && !setting.is_for_project() {
             return;
         }
+        // A shorter time deletes for good, and a look at another window leaves the number half typed
+        if setting == Setting::KeepHistory && !window.is_window_active() {
+            return;
+        }
 
         let text = state.read(cx).value().trim().to_string();
         let value = match setting.spec().control {
@@ -415,9 +419,17 @@ impl SettingsWindow {
                         let Some(folder) = folders.into_iter().flatten().next() else {
                             return;
                         };
-                        let folder = Value::Text(folder.to_string_lossy().into_owned());
-                        this.mistake = None;
-                        preferences::set(setting, Some(folder), cx);
+                        let folder = folder.to_str().map(|folder| Value::Text(folder.into()));
+                        match folder.filter(|folder| setting.accepts(folder)) {
+                            Some(folder) => {
+                                this.mistake = None;
+                                preferences::set(setting, Some(folder), cx);
+                            }
+                            None => {
+                                let message = "The name of this folder can not be saved";
+                                this.mistake = Some((setting, message.to_string()));
+                            }
+                        }
                     }
                     Err(error) => this.error = Some(format!("{error:#}").into()),
                 }
