@@ -245,6 +245,14 @@ impl Shell {
         });
         cx.observe_window_bounds(window, |this, window, cx| this.fit_tree(window, cx))
             .detach();
+        // A closed question gives the focus back to a place that may be hidden by now
+        cx.on_focus_lost(window, |this, window, cx| {
+            if this.overlay.is_none() && !window.has_active_prompt() {
+                this.focus_tab(window, cx);
+                window.defer(cx, |window, _| window.refresh());
+            }
+        })
+        .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
 
@@ -1432,12 +1440,14 @@ impl Shell {
         }
 
         // Keys do not reach the window from a hidden place
-        self.focus_behind(window, cx, |this, window, cx| {
-            match this.tabs.get(this.active) {
-                Some(tab) => tab.focus(window, cx),
-                None => this.focus.focus(window, cx),
-            }
-        });
+        self.focus_behind(window, cx, Self::focus_tab);
+    }
+
+    fn focus_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.get(self.active) {
+            Some(tab) => tab.focus(window, cx),
+            None => self.focus.focus(window, cx),
+        }
     }
 
     fn fit_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1904,10 +1914,7 @@ impl Shell {
         if let Some(OpenTab::Table(tab)) = self.tabs.get(index) {
             tab.update(cx, |tab, _| tab.open());
         }
-        self.focus_behind(window, cx, |this, window, cx| match this.tabs.get(index) {
-            Some(tab) => tab.focus(window, cx),
-            None => this.focus.focus(window, cx),
-        });
+        self.focus_behind(window, cx, Self::focus_tab);
         self.mark_query(cx);
         cx.notify();
     }
