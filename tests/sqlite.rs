@@ -4,7 +4,7 @@ use common::{all, finish, to_limit};
 use tempfile::TempDir;
 use unidb::catalog::Catalog;
 use unidb::completion::table_fix;
-use unidb::db::{Access, Cell, End, Engine, LongValues, MAX_VALUE_BYTES, Session, Target};
+use unidb::db::{Access, Cell, End, Engine, Limits, LongValues, MAX_VALUE_BYTES, Session, Target};
 
 async fn shop(access: Access) -> (TempDir, Session) {
     let dir = tempfile::tempdir().unwrap();
@@ -125,8 +125,8 @@ async fn pages_through_a_result_and_stops() {
     let mut run = session.run(ENDLESS, 500);
 
     assert_eq!(to_limit(&mut run).await, 500);
-    run.more();
-    assert_eq!(to_limit(&mut run).await, 500);
+    run.more(70);
+    assert_eq!(to_limit(&mut run).await, 70);
     run.cancel();
     assert_eq!(finish(&mut run).await.end, Some(End::Cancelled));
 
@@ -301,12 +301,13 @@ async fn statements_share_the_room_for_long_values() {
     let (_dir, session) = shop(Access::ReadOnly).await;
     let sql = "select printf('%.200000c', 'x')";
     let long = LongValues::new(300_000);
+    let limits = Limits::of(10);
 
     let part = long.part();
-    let first = finish(&mut session.run_closed(sql, 10, &part)).await;
-    let second = finish(&mut session.run_closed(sql, 10, &long.part())).await;
+    let first = finish(&mut session.run_within(sql, limits.closed(), &part)).await;
+    let second = finish(&mut session.run_within(sql, limits.closed(), &long.part())).await;
     drop(part);
-    let third = finish(&mut session.run_sharing(sql, 10, &long.part())).await;
+    let third = finish(&mut session.run_within(sql, limits, &long.part())).await;
 
     for seen in [&first, &third] {
         assert!(matches!(&seen.rows[0][0], Cell::Text(text) if text.len() == 200_000));

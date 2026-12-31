@@ -10,9 +10,11 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
 use crate::db::{Access, CertFile, ClientCert, Engine, Server, Target, Tls, is_local_host};
 use crate::files::{self, OnDisk};
+use crate::settings::{Layer, SPECS, Setting, Value};
 
 pub const FILE: &str = "unidb.toml";
 const QUERIES: &str = "queries";
+const SETTINGS: &str = "settings";
 const MAX_SEARCHED_FILE: u64 = 64 * 1024;
 const MAX_SEARCHED: usize = 4 * 1024 * 1024;
 const MAX_MEGABYTES: u64 = 1;
@@ -148,6 +150,35 @@ impl Connection {
             }
         }
     }
+}
+
+// The name and the details of a keyring account, for the user to tell it from the others
+pub fn described(account: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = account.split(' ').collect();
+    let [engine, kind, host, port, user, database, tls, ..] = parts[..] else {
+        return None;
+    };
+    let quoted = |text: &str| {
+        text.strip_prefix('"')?
+            .strip_suffix('"')
+            .map(str::to_string)
+    };
+    let host = quoted(host)?;
+    let user = quoted(user)?;
+    port.parse::<u16>().ok()?;
+    // One with a space in it came apart above
+    let database = match database {
+        "None" => None,
+        some => Some(quoted(some.strip_prefix("Some(")?.strip_suffix(')')?)?),
+    };
+
+    let name = database.clone().unwrap_or_else(|| host.clone());
+    let place = database.map_or_else(String::new, |database| format!("/{database}"));
+    let tls = tls.to_lowercase();
+    Some((
+        name,
+        format!("{kind} {engine} {user}@{host}:{port}{place} TLS {tls}"),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -320,6 +351,73 @@ impl Project {
         Ok(paths)
     }
 
+    // What the file may set and sets rightly. The rest of it, a right to write too, is not read
+    pub fn settings(&self) -> Layer {
+        let mut layer = Layer::default();
+        let Some(table) = self.document.get(SETTINGS).and_then(Item::as_table_like) else {
+            return layer;
+        };
+        for spec in SPECS.iter().filter(|spec| spec.setting.is_for_project()) {
+            let Some(item) = table.get(spec.name) else {
+                continue;
+            };
+            let number = item.as_integer().and_then(|it| u32::try_from(it).ok());
+            let found = item
+                .as_bool()
+                .map(Value::Switch)
+                .or(number.map(Value::Number))
+                .or(item.as_str().map(|text| Value::Text(text.to_string())))
+                .filter(|found| spec.setting.accepts(found));
+            layer.set(spec.setting, found);
+        }
+
+        layer
+    }
+
+    pub fn save_setting(&mut self, setting: Setting, value: Option<Value>) -> Result<()> {
+        let name = setting.spec().name;
+        if !setting.is_for_project() {
+            bail!("{name} is not a setting of a project");
+        }
+
+        // One value goes into the file as it is now, unless the connections changed with it
+        if read(&self.root.join(FILE))? != self.seen {
+            let newest = Self::open(&self.root)?;
+            if newest.connections != self.connections {
+                bail!("the connections in {FILE} changed on disk, open the project again");
+            }
+            *self = newest;
+        }
+
+        let mut document = self.document.clone();
+        let table = document
+            .entry(SETTINGS)
+            .or_insert(Item::Table(Table::new()))
+            .as_table_like_mut()
+            .with_context(|| format!("\"{SETTINGS}\" in {FILE} is not a table"))?;
+        let new = value.map(|value| match value {
+            Value::Switch(on) => toml_edit::Value::from(on),
+            Value::Number(number) => toml_edit::Value::from(i64::from(number)),
+            Value::Text(text) => toml_edit::Value::from(text),
+        });
+        let old = table.get_mut(name).and_then(Item::as_value_mut);
+        match (new, old) {
+            // An insert would drop the comments around the old value
+            (Some(mut new), Some(old)) => {
+                *new.decor_mut() = old.decor().clone();
+                *old = new;
+            }
+            (Some(new), None) => {
+                table.insert(name, Item::Value(new));
+            }
+            (None, _) => {
+                table.remove(name);
+            }
+        }
+
+        self.write(document)
+    }
+
     fn write(&mut self, document: DocumentMut) -> Result<()> {
         let path = self.root.join(FILE);
         if read(&path)? != self.seen {
@@ -328,7 +426,12 @@ impl Project {
 
         let text = document.to_string();
         check_capped(&path, &text, MAX_MEGABYTES)?;
-        replace_file(&path, &text)?;
+        let is_replaced = replace_if(&path, &text, |path| {
+            read(path).is_ok_and(|now| now == self.seen)
+        })?;
+        if !is_replaced {
+            bail!("{FILE} changed on disk");
+        }
         self.document = document;
         self.seen = Some(text);
 

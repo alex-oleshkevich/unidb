@@ -20,6 +20,7 @@ use rever_ui::{Palette, icon_button};
 use super::Runtime;
 use super::clipboard::Claim;
 use super::controls::{form_row, normal, segments, small, text_input};
+use super::preferences::Preferences;
 use super::query_tab::{CLOCK, open};
 use super::result::count;
 use crate::catalog::{Fill, TableColumn};
@@ -27,6 +28,7 @@ use crate::db::{Access, Column, Engine, Row};
 use crate::export::{Export, Format, Options, Progress, Source};
 use crate::project::Connection;
 use crate::secrets::Login;
+use crate::settings::{self, Setting};
 use crate::text::line;
 
 const MESSAGE_CHARS: usize = 2_000;
@@ -279,7 +281,12 @@ impl Exporter {
         }
 
         let name = format!("{}.{}", file_stem(&self.name), self.format.extension());
-        let folder = cx.background_spawn(async {
+        let chosen = cx.global::<Preferences>().settings();
+        let folder = cx.background_spawn(async move {
+            let chosen = settings::folder(&chosen.text(Setting::ExportFolder));
+            if let Some(chosen) = chosen.filter(|folder| folder.is_dir()) {
+                return Some(chosen);
+            }
             let dirs = UserDirs::new()?;
             let downloads = dirs.download_dir().filter(|folder| folder.is_dir());
             Some(downloads.unwrap_or(dirs.home_dir()).to_path_buf())

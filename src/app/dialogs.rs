@@ -13,10 +13,13 @@ use rever_ui::{Palette, icon_button};
 use super::CloseForm;
 use super::controls::{normal, text_input};
 use super::theme::Colors;
+use super::value_panel::ValuePanel;
 use crate::db::{Engine, Password};
 use crate::local::Approval;
 use crate::project::Connection;
 
+const VALUE_WIDTH: f32 = 860.;
+const VALUE_HEIGHT: f32 = 600.;
 const NAME_WIDTH: f32 = 110.;
 const LINE: Pixels = px(32.);
 const TITLE_CHARS: usize = 60;
@@ -61,6 +64,36 @@ pub fn dialog_foot(palette: Palette) -> Div {
 pub enum DialogEvent<T> {
     Closed,
     Done(T),
+}
+
+// The value panel in the middle of the window
+pub struct ValueDialog {
+    panel: Entity<ValuePanel>,
+    focus: FocusHandle,
+}
+
+impl EventEmitter<DialogEvent<()>> for ValueDialog {}
+
+impl ValueDialog {
+    pub fn new(panel: Entity<ValuePanel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+
+        Self { panel, focus }
+    }
+}
+
+impl Render for ValueDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        dialog_frame(VALUE_WIDTH, cx)
+            .h(px(VALUE_HEIGHT))
+            .max_h_full()
+            .overflow_hidden()
+            .track_focus(&self.focus)
+            .key_context("ConnectionForm")
+            .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(DialogEvent::Closed)))
+            .child(self.panel.clone())
+    }
 }
 
 pub struct SaveAs {

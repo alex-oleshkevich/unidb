@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::Theme;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ClipboardItem, ElementId, InputEvent as _, Modifiers,
@@ -16,13 +17,14 @@ use gpui_kit::{
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
-use unidb::app::{self, CloseWindow, Opened, OpenedProject};
+use unidb::app::{self, CloseWindow, Opened, OpenedProject, ShowValue};
 use unidb::db::Password;
 use unidb::history::{History, Outcome};
 use unidb::layout::SavedTab;
 use unidb::local::{Claim, Local};
 use unidb::project::{ConnectionKind, Project};
 use unidb::secrets::{Keyring, SecretError};
+use unidb::settings::{Setting, Value};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 const SQLITE_FILE: &str = r#"
@@ -63,6 +65,10 @@ impl Keyring for Memory {
     fn delete(&self, account: &str) -> Result<(), SecretError> {
         self.0.lock().unwrap().remove(account);
         Ok(())
+    }
+
+    fn accounts(&self) -> Result<Vec<String>, SecretError> {
+        Ok(self.0.lock().unwrap().keys().cloned().collect())
     }
 }
 
@@ -144,7 +150,33 @@ fn show(
     }
 }
 
+struct SettingsView(AnyWindowHandle);
+
+impl SettingsView {
+    fn with<T>(&self, cx: &mut TestAppContext, act: impl FnOnce(&mut Window, &mut App) -> T) -> T {
+        cx.run_until_parked();
+        cx.update_window(self.0, |_, window, cx| {
+            window.render_frame(cx);
+            act(window, cx)
+        })
+        .unwrap()
+    }
+
+    fn click(&self, id: impl Into<ElementId>, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| window.click(id, cx));
+        cx.run_until_parked();
+    }
+}
+
 impl Opening {
+    fn settings(&self, cx: &mut TestAppContext) -> SettingsView {
+        self.press("secondary-,", cx);
+        cx.run_until_parked();
+        let window = cx.windows().into_iter().find(|it| *it != self.window);
+
+        SettingsView(window.unwrap())
+    }
+
     fn with<T>(&self, cx: &mut TestAppContext, act: impl FnOnce(&mut Window, &mut App) -> T) -> T {
         cx.run_until_parked();
         cx.update_window(self.window, |_, window, cx| {
@@ -201,6 +233,20 @@ impl Opening {
             self.press("escape", cx);
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    // Another project in a window of its own
+    fn open_other(&self, cx: &mut TestAppContext) -> TempDir {
+        let other = tempfile::tempdir().unwrap();
+        fs::create_dir(other.path().join("queries")).unwrap();
+        fs::write(other.path().join("unidb.toml"), SQLITE_FILE).unwrap();
+        let mut second = opened_at(other.path(), self.data.path());
+        cx.update(|cx| {
+            let claim = second.claim().unwrap();
+            app::open(second, claim, cx);
+        });
+
+        other
     }
 
     // The program starts again, and the connection leads to another file
@@ -883,6 +929,79 @@ fn marks_copies_and_exports_cells(cx: &mut TestAppContext) {
     assert_eq!(fs::read_to_string(&path).unwrap(), "id,note\n1,first\n2,\n");
 }
 
+// How values look on the screen is not what is copied and exported, and the file goes where the user
+// said.
+// GIVEN a NULL shown as "(none)", grouped digits, local time and a folder for exports
+// WHEN a row with 1234567, a NULL and a time is on the screen, and is copied and exported
+// THEN the screen follows the settings
+// AND the copy and the file have the values of the server, and the file is offered in that folder
+#[gpui_kit::test]
+fn the_look_of_values_stays_on_the_screen(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let out = root.path().join("out");
+    fs::create_dir(&out).unwrap();
+    fs::create_dir(root.path().join("queries")).unwrap();
+    fs::write(root.path().join("unidb.toml"), SQLITE_FILE).unwrap();
+    rusqlite::Connection::open(root.path().join("till.db"))
+        .unwrap()
+        .execute_batch(
+            "create table items (id integer, note text, at timestamptz);
+             insert into items values (1234567, null, '2026-12-31 10:00:00+00'),
+                 (2, 'x', '2026-12-31 11:00:00+00')",
+        )
+        .unwrap();
+    let text = |text: &str| Some(Value::Text(text.into()));
+    Local::at(data.path())
+        .update(|state| {
+            let user = &mut state.settings;
+            user.set(Setting::NullText, text("(none)"));
+            user.set(Setting::ThousandsSeparator, Some(Value::Switch(true)));
+            user.set(Setting::Dates, text("local"));
+            user.set(Setting::ExportFolder, text(&out.display().to_string()));
+        })
+        .unwrap();
+    let opened = opened_at(root.path(), data.path());
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+    opening.wait_for_table("items", cx);
+    opening.press("enter", cx);
+
+    opening.wait_for("rows", cx, |window| {
+        window.try_find_by_label("1,234,567").is_some()
+    });
+    assert!(opening.sees("(none)", cx));
+    assert!(!opening.sees("2026-12-31 10:00:00+00", cx));
+
+    for key in ["shift-down", "shift-right", "shift-right", "secondary-c"] {
+        opening.press(key, cx);
+    }
+    let started = Instant::now();
+    let copied = loop {
+        opening.with(cx, |_, _| {});
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            break text;
+        }
+        assert!(started.elapsed() < PATIENCE, "nothing was copied");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        copied,
+        "1234567\t\t2026-12-31 10:00:00+00\n2\tx\t2026-12-31 11:00:00+00\n"
+    );
+
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    opening.with(cx, |window, cx| window.click("export-save", cx));
+    opening.with(cx, |_, _| {});
+    let path = out.join("items.csv");
+    cx.simulate_new_path_selection(|folder| Some(folder.join("items.csv")));
+
+    opening.wait_for("file", cx, |_| path.exists());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "id,note,at\n1234567,,2026-12-31 10:00:00+00\n2,x,2026-12-31 11:00:00+00\n"
+    );
+}
+
 // A copy that ends late does not take the place of a newer one from a text field.
 // GIVEN a table with two marked cells that are being copied
 // WHEN the user copies "newer" from the search field before the cells are ready
@@ -1225,10 +1344,7 @@ fn a_setting_turns_the_restore_off(cx: &mut TestAppContext) {
     opening.with(cx, |window, _| assert!(window.try_find("filter").is_none()));
     assert_eq!(opening.text(cx).as_deref(), Some("select 1"));
 
-    let local = Local::at(opening.data.path());
-    local
-        .update(|state| state.settings.restore_tabs = false)
-        .unwrap();
+    opening.settings(cx).click(("restore_tabs", 0usize), cx);
     opening.restart(cx);
     opening.with(cx, |window, _| assert!(window.try_find("filter").is_some()));
     opening.with(cx, |window, cx| window.input("new", cx));
@@ -1515,6 +1631,182 @@ fn two_presses_open_one_scratchpad(cx: &mut TestAppContext) {
     assert!(!has_tab(2, cx));
 }
 
+// The settings are open from the window, apply at once, and are there after a restart.
+// GIVEN a window with a project
+// WHEN Ctrl+comma opens the settings, and Dark is clicked on the page Appearance
+// THEN the theme is dark, local.json says so, and the program ends with its last project window
+#[gpui_kit::test]
+fn a_setting_applies_and_stays(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+
+    settings.click("Appearance", cx);
+    settings.click(("theme", 2usize), cx);
+
+    assert!(cx.update(|cx| Theme::global(cx).mode.is_dark()));
+    let user = Local::at(opening.data.path()).read().unwrap().settings;
+    assert_eq!(user.get(Setting::Theme), Some(Value::Text("dark".into())));
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+}
+
+// A look at the settings changes none of them.
+// GIVEN a folder for the exports, which may also be empty
+// WHEN the settings are opened
+// THEN the folder is still there
+#[gpui_kit::test]
+fn opening_the_settings_changes_nothing(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let local = Local::at(data.path());
+    let folder = Value::Text("/work/exports".into());
+    local
+        .update(|state| {
+            let user = &mut state.settings;
+            user.set(Setting::ExportFolder, Some(folder.clone()));
+        })
+        .unwrap();
+    let opened = opened_at(root.path(), data.path());
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+
+    opening.settings(cx);
+    cx.run_until_parked();
+
+    let user = local.read().unwrap().settings;
+    assert_eq!(user.get(Setting::ExportFolder), Some(folder));
+}
+
+// A number half typed deletes no history: only a finished one does.
+// GIVEN "3" typed into Keep history, on the way to 365
+// WHEN the user looks at the project window, comes back and presses Enter
+// THEN nothing is saved before Enter, and 3 is saved after it
+#[gpui_kit::test]
+fn a_half_typed_time_deletes_no_history(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    let local = Local::at(opening.data.path());
+    let saved = || local.read().unwrap().settings.get(Setting::KeepHistory);
+    settings.with(cx, |window, _| window.activate_window());
+    settings.click("Queries", cx);
+    settings.with(cx, |window, cx| {
+        let field = window.find_by_label("Keep history").bounds().center();
+        click_at(window, field, MouseButton::Left, cx);
+        window.press("secondary-a", cx);
+        window.input("3", cx);
+    });
+
+    opening.with(cx, |window, _| window.activate_window());
+    settings.with(cx, |_, _| {});
+    cx.run_until_parked();
+    assert_eq!(saved(), None);
+
+    settings.with(cx, |window, _| window.activate_window());
+    settings.with(cx, |window, cx| window.press("enter", cx));
+    cx.run_until_parked();
+    assert_eq!(saved(), Some(Value::Number(3)));
+}
+
+// A command answers to its new key, and no more to the old one.
+// GIVEN the page Keys
+// WHEN New query is given F9, and F9 and Ctrl+T are pressed in the project window
+// THEN one query opens after the one the project starts with, and local.json has the key
+#[gpui_kit::test]
+fn a_command_moves_to_another_key(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click("Keys", cx);
+    settings.click("new_query", cx);
+    settings.with(cx, |window, cx| window.press("f9", cx));
+    cx.run_until_parked();
+
+    let state = Local::at(opening.data.path()).read().unwrap();
+    assert_eq!(state.keys.get("new_query").unwrap(), "f9");
+    opening.press("secondary-t", cx);
+    assert!(!opening.sees("Query 2", cx));
+    opening.press("f9", cx);
+    assert!(opening.sees("Query 2", cx));
+}
+
+// A saved password is listed by the name of its connection and goes away by one click.
+// GIVEN a keyring with the password of a connection
+// WHEN Forget is clicked on the page Passwords
+// THEN the keyring has none
+#[gpui_kit::test]
+fn forgets_a_password(cx: &mut TestAppContext) {
+    let opening = open(KEY_FILE, cx);
+    let connection = Project::open(opening.root.path()).unwrap().connections()[0].clone();
+    let account = connection.keyring_account();
+    opening
+        .keyring
+        .set(&account, &Password::from("secret".to_string()))
+        .unwrap();
+    let settings = opening.settings(cx);
+
+    settings.click("Passwords", cx);
+    settings.click(format!("forget {account}"), cx);
+
+    assert_eq!(opening.keyring.accounts().unwrap(), Vec::<String>::new());
+}
+
+// The dialog shows the value of the chosen cell though the value panel is closed.
+// GIVEN the setting "Dialog" for long values, and a table whose first cell is JSON
+// WHEN the value is opened, and Escape is pressed
+// THEN the dialog shows it formatted, and is gone
+#[gpui_kit::test]
+fn a_value_opens_in_a_dialog(cx: &mut TestAppContext) {
+    let opening = open(
+        &format!("{SQLITE_FILE}\n[settings]\nlong_values = \"dialog\"\n"),
+        cx,
+    );
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute_batch("create table items (doc text); insert into items values ('{\"a\":[1]}')")
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("items", cx);
+    opening.press("enter", cx);
+
+    // The rows cross from another thread to the window
+    let started = Instant::now();
+    while !opening.sees("Original", cx) {
+        assert!(started.elapsed() < PATIENCE, "the value is not shown");
+        thread::sleep(Duration::from_millis(20));
+        opening.with(cx, |window, cx| {
+            window.dispatch_action(Box::new(ShowValue), cx);
+        });
+    }
+    opening.press("escape", cx);
+
+    assert!(!opening.sees("Original", cx));
+}
+
+// The last of several quick choices is the one that stays, though the window is closed at once.
+// GIVEN the settings of the project
+// WHEN Local time, Server and Local time are clicked in one go, and the window is closed
+// THEN the project file has the local time
+#[gpui_kit::test]
+fn quick_project_settings_keep_their_order(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click(("scope", 1usize), cx);
+    settings.click("Tables", cx);
+
+    settings.with(cx, |window, cx| {
+        for choice in [1usize, 0, 1] {
+            window.click(("dates", choice), cx);
+        }
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(cx.windows().len(), 1);
+    let saved = Project::open(opening.root.path()).unwrap().settings();
+    assert_eq!(saved.get(Setting::Dates), Some(Value::Text("local".into())));
+}
+
 // A long script runs to its end, not up to the results that can be kept.
 // GIVEN a SQLite file with an empty table, and 60 statements that each add a row
 // WHEN the user runs all of them
@@ -1560,6 +1852,124 @@ fn runs_every_statement_of_a_long_script(cx: &mut TestAppContext) {
         assert!(window.try_find_by_label("11").is_some());
         assert!(window.try_find_by_label("60").is_some());
     });
+}
+
+// The setting counts from the moment it is changed, and no text is lost by it.
+// GIVEN a query with "select 7" that was never saved
+// WHEN Restore tabs is turned off and the window closes, and then the setting is turned on again
+// THEN the window asks about the text, and with the setting on it closes and brings the text back
+#[gpui_kit::test]
+fn turning_the_restore_off_asks_about_unsaved_text(cx: &mut TestAppContext) {
+    let mut opening = open(SQLITE_FILE, cx);
+    opening.with(cx, |window, cx| window.input("select 7", cx));
+    let settings = opening.settings(cx);
+
+    settings.click(("restore_tabs", 0usize), cx);
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    assert!(opening.is_asked(cx));
+    opening.press("escape", cx);
+    assert!(!opening.is_asked(cx));
+
+    settings.click(("restore_tabs", 0usize), cx);
+    opening.restart(cx);
+    assert_eq!(opening.text(cx).as_deref(), Some("select 7"));
+}
+
+// Tabs are kept from the moment the setting is turned on.
+// GIVEN a program started with Restore tabs off
+// WHEN the setting is turned on, "select 7" is typed, and the program starts again
+// THEN the text is there
+#[gpui_kit::test]
+fn turning_the_restore_on_keeps_the_tabs(cx: &mut TestAppContext) {
+    let mut opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click(("restore_tabs", 0usize), cx);
+    opening.restart(cx);
+
+    opening.settings(cx).click(("restore_tabs", 0usize), cx);
+    opening.with(cx, |window, cx| window.input("select 7", cx));
+    opening.restart(cx);
+
+    assert_eq!(opening.text(cx).as_deref(), Some("select 7"));
+}
+
+// Text that is only in the file of the tabs is not written over.
+// GIVEN "select 7" never saved, and Restore tabs turned off with the project closed
+// WHEN the project opens without its tabs, and the setting is turned on again
+// THEN the text is back in a tab of its own, and the tab the user works in stays in front
+#[gpui_kit::test]
+fn turning_the_restore_on_brings_unsaved_text_back(cx: &mut TestAppContext) {
+    let mut opening = open_queries(SQLITE_FILE, &[("a.sql", "select 1")], cx);
+    opening.with(cx, |window, cx| window.input("select 7", cx));
+    let settings = opening.settings(cx);
+    // The settings stay open as long as one project does
+    let _other = opening.open_other(cx);
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    settings.click(("restore_tabs", 0usize), cx);
+
+    let before = cx.windows();
+    let mut opened = opened_at(opening.root.path(), opening.data.path());
+    cx.update(|cx| {
+        let claim = opened.claim().unwrap();
+        app::open(opened, claim, cx);
+    });
+    cx.run_until_parked();
+    let is_new = |window: &AnyWindowHandle| !before.contains(window);
+    opening.window = cx.windows().into_iter().find(is_new).unwrap();
+    assert!(opening.sees("Query 2", cx));
+    opening.go_to("a.sql", cx);
+
+    settings.click(("restore_tabs", 0usize), cx);
+    assert_eq!(opening.text(cx).as_deref(), Some("select 1"));
+    opening.press("secondary-w", cx);
+    assert_eq!(opening.text(cx).as_deref(), Some("select 7"));
+}
+
+// While text is edited, one key can not do both.
+// GIVEN the page Keys
+// WHEN New query is given Ctrl+], which indents in the editor
+// THEN it is refused with the reason, and Ctrl+T still opens a query
+#[gpui_kit::test]
+fn a_key_of_the_editor_is_refused(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click("Keys", cx);
+    settings.click("new_query", cx);
+    settings.with(cx, |window, cx| window.press("ctrl-]", cx));
+    cx.run_until_parked();
+
+    let state = Local::at(opening.data.path()).read().unwrap();
+    assert_eq!(state.keys.get("new_query"), None);
+    opening.press("secondary-t", cx);
+    assert!(opening.sees("Query 2", cx));
+}
+
+// The settings let go of a project whose window is closed.
+// GIVEN two projects, and the settings opened from the first one on its own side
+// WHEN the window of the first one closes
+// THEN the settings stay open with the side of the user alone
+#[gpui_kit::test]
+fn the_settings_leave_a_closed_project(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click(("scope", 1usize), cx);
+    let has_sides = |cx: &mut TestAppContext| {
+        settings.with(cx, |window, _| window.try_find(("scope", 1usize)).is_some())
+    };
+    assert!(has_sides(cx));
+    let _other = opening.open_other(cx);
+
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(cx.windows().len(), 2);
+    assert!(!has_sides(cx));
 }
 
 // A SQLite file with an empty table "sales", opened by its address

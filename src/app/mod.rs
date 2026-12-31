@@ -11,11 +11,14 @@ mod fragment;
 mod frame_stats;
 mod grid;
 mod history_panel;
+pub mod keys;
+mod preferences;
 mod project_menu;
 mod prompt;
 mod query_tab;
 mod reader;
 mod result;
+mod settings_window;
 mod shell;
 mod suggest;
 mod tab;
@@ -32,8 +35,7 @@ use std::thread;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
-use gpui_kit::component::input::ShowCompletions;
-use gpui_kit::{App, Global, KeyBinding, px, size};
+use gpui_kit::{App, Global, px, size};
 use rever_ui::Metrics;
 
 use crate::db::{Access, Password, QUIT_TIMEOUT, Target, Tls, shut_down};
@@ -42,6 +44,7 @@ use crate::layout::{Layout, LayoutFile};
 use crate::local::{AlreadyOpen, Approval, Claim, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
 use crate::secrets::{Keyring, Login, SecretError, SystemKeyring};
+use crate::settings::{Layer, Setting, Settings};
 pub use draft::Draft;
 use windows::Windows;
 pub use windows::open;
@@ -94,6 +97,7 @@ gpui_kit::actions!(
         ShowValue,
         NextPane,
         ToggleTheme,
+        OpenSettings,
         Quit
     ]
 );
@@ -115,7 +119,7 @@ pub struct Opened {
     pub history: History,
     // None for a database opened by its address
     pub project: Option<OpenedProject>,
-    // None when nothing is to be restored, or kept for the next time
+    // None when nothing can be kept for the next time
     pub layout: Option<(LayoutFile, Result<Layout>)>,
 }
 
@@ -160,9 +164,7 @@ impl Opened {
     // The tabs are read under the claim: the window that had it may have just written them
     pub fn claim(&mut self) -> Result<Claim> {
         let claim = Claim::new(&self.scratchpad)?;
-        if let Some(opened) = &self.project
-            && opened.state.settings.restore_tabs
-        {
+        if let Some(opened) = &self.project {
             let file = opened.local.layout(&opened.known.project_id);
             let layout = file.read(&self.scratchpad);
             self.layout = Some((file, layout));
@@ -179,14 +181,19 @@ impl Opened {
         }
 
         let local = Local::system()?;
-        let last = local
-            .read()?
+        let state = local.read()?;
+        let settings = Settings {
+            user: state.settings,
+            project: Layer::default(),
+        };
+        let last = state
             .projects
             .into_iter()
-            .find(|known| known.root.is_dir());
+            .find(|known| known.root.is_dir())
+            .filter(|_| settings.text(Setting::AtStart) == "last");
         match last {
             Some(known) => Self::project(known.root),
-            None => Self::project(local.new_project()?),
+            None => Self::project(local.empty_project()?),
         }
     }
 
@@ -206,6 +213,15 @@ impl Opened {
             project: None,
             layout: None,
         })
+    }
+
+    fn settings(&self) -> Settings {
+        self.project
+            .as_ref()
+            .map_or_else(Settings::default, |opened| Settings {
+                user: opened.state.settings.clone(),
+                project: opened.project.settings(),
+            })
     }
 
     fn root(&self) -> Option<PathBuf> {
@@ -308,6 +324,8 @@ pub fn run(mut opened: Opened) -> Result<()> {
         Err(error) if error.is::<AlreadyOpen>() => None,
         Err(error) => return Err(error),
     };
+    // A database opened by its address has no project to read them with
+    let user = Local::system().and_then(|local| local.read().map(|state| (local, state)));
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -317,6 +335,12 @@ pub fn run(mut opened: Opened) -> Result<()> {
                 keyring: Arc::new(SystemKeyring),
             };
             init(runtime, cx);
+            match user {
+                Ok((local, state)) => preferences::start(local, &state, cx),
+                Err(error) => {
+                    preferences::fail(format!("the settings are not saved: {error:#}"), cx);
+                }
+            }
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -347,66 +371,12 @@ pub fn run(mut opened: Opened) -> Result<()> {
 pub fn init(runtime: Runtime, cx: &mut App) {
     gpui_kit::init(cx);
     rever_ui::init(METRICS, cx);
+    preferences::init(cx);
     cx.set_global(runtime);
-    cx.bind_keys(key_bindings());
+    keys::start(cx);
     cx.set_global(Windows::default());
     cx.on_window_closed(windows::forget).detach();
     cx.set_prompt_builder(prompt::themed_prompt);
     cx.on_action(|_: &Quit, cx| cx.defer(windows::quit));
     cx.on_action(|_: &ToggleTheme, cx| theme::toggle(cx));
-}
-
-// KeyBinding::new panics on GPUI's own "secondary-" alias
-#[cfg(target_os = "macos")]
-macro_rules! main_key {
-    ($rest:literal) => {
-        concat!("cmd-", $rest)
-    };
-}
-#[cfg(not(target_os = "macos"))]
-macro_rules! main_key {
-    ($rest:literal) => {
-        concat!("ctrl-", $rest)
-    };
-}
-
-pub fn key_bindings() -> Vec<KeyBinding> {
-    vec![
-        KeyBinding::new(main_key!("enter"), RunStatement, Some("Query")),
-        // The editor binds the same chord to a new line, so its own context has to win
-        KeyBinding::new(main_key!("enter"), RunStatement, Some("Query > Input")),
-        KeyBinding::new(main_key!("shift-enter"), RunAll, Some("Query")),
-        KeyBinding::new(main_key!("shift-enter"), RunAll, Some("Query > Input")),
-        // Ctrl on macOS too: Cmd+Space opens Spotlight
-        KeyBinding::new("ctrl-space", ShowCompletions, Some("Query > Input")),
-        KeyBinding::new("ctrl-space", ShowCompletions, Some("Table > Input")),
-        KeyBinding::new(main_key!("c"), CopyCell, Some("Query > DataTable")),
-        KeyBinding::new(main_key!("c"), CopyCell, Some("Table > DataTable")),
-        KeyBinding::new("shift-up", MarkUp, Some("DataTable")),
-        KeyBinding::new("shift-down", MarkDown, Some("DataTable")),
-        KeyBinding::new("shift-left", MarkLeft, Some("DataTable")),
-        KeyBinding::new("shift-right", MarkRight, Some("DataTable")),
-        KeyBinding::new(main_key!("a"), MarkAll, Some("DataTable")),
-        KeyBinding::new("alt-pagedown", NextPage, Some("Table")),
-        KeyBinding::new("alt-pageup", PreviousPage, Some("Table")),
-        KeyBinding::new("f5", ReloadRows, Some("Table")),
-        KeyBinding::new("enter", OpenRow, Some("Tree")),
-        KeyBinding::new(main_key!("shift-f"), FilterTree, None),
-        KeyBinding::new("escape", FilterTree, Some("TreeFilter")),
-        KeyBinding::new("escape", CloseForm, Some("ConnectionForm")),
-        KeyBinding::new(main_key!("."), StopStatement, None),
-        KeyBinding::new(main_key!("s"), SaveQuery, None),
-        KeyBinding::new(main_key!("shift-s"), OpenScratchpad, None),
-        KeyBinding::new(main_key!("p"), GoToObject, None),
-        // The palette shows the last of the two
-        KeyBinding::new(main_key!("k"), OpenFinder, None),
-        KeyBinding::new(main_key!("shift-p"), OpenFinder, None),
-        KeyBinding::new(main_key!("o"), OpenFolder, None),
-        KeyBinding::new(main_key!("t"), NewQuery, None),
-        KeyBinding::new(main_key!("w"), CloseTab, None),
-        KeyBinding::new(main_key!("b"), ToggleTree, None),
-        KeyBinding::new(main_key!("alt-b"), ToggleValue, None),
-        KeyBinding::new("f6", NextPane, None),
-        KeyBinding::new(main_key!("q"), Quit, None),
-    ]
 }

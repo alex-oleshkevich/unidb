@@ -11,6 +11,7 @@ pub mod layout;
 pub mod local;
 pub mod project;
 pub mod secrets;
+pub mod settings;
 pub mod split;
 pub mod text;
 pub mod value;

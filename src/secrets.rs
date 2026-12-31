@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -9,6 +10,7 @@ use crate::db::Password;
 use crate::project::Connection;
 
 const SERVICE: &str = "unidb";
+const MAX_ACCOUNTS: usize = 500;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -25,6 +27,8 @@ pub trait Keyring: Send + Sync {
     fn get(&self, account: &str) -> Result<Option<Password>, SecretError>;
     fn set(&self, account: &str, password: &Password) -> Result<(), SecretError>;
     fn delete(&self, account: &str) -> Result<(), SecretError>;
+    // Names only: no password is read
+    fn accounts(&self) -> Result<Vec<String>, SecretError>;
 }
 
 // Which password opens a connection. The account is the one it was opened with: the kind
@@ -81,20 +85,48 @@ impl Keyring for SystemKeyring {
             Err(error) => Err(secret_error(error)),
         })
     }
+
+    fn accounts(&self) -> Result<Vec<String>, SecretError> {
+        in_time(|| {
+            if Entry::store_status().is_err() {
+                return Err(SecretError::NoService);
+            }
+            let found = keyring_core::Entry::search(&HashMap::from([("service", SERVICE)]))
+                .map_err(secret_error)?;
+            let mut accounts: Vec<String> = found
+                .iter()
+                .take(MAX_ACCOUNTS)
+                .filter_map(|entry| entry.get_specifiers())
+                .filter(|(service, _)| service == SERVICE)
+                .map(|(_, account)| account)
+                .collect();
+            accounts.sort();
+
+            Ok(accounts)
+        })
+    }
 }
 
-// A locked keyring waits for its own prompt, which the user may never answer
 fn bounded<T: Send + 'static>(
     account: &str,
     job: impl FnOnce(Entry) -> Result<T, SecretError> + Send + 'static,
 ) -> Result<T, SecretError> {
     let account = account.to_string();
+
+    in_time(move || {
+        Entry::new(SERVICE, &account)
+            .map_err(secret_error)
+            .and_then(job)
+    })
+}
+
+// A locked keyring waits for its own prompt, which the user may never answer
+fn in_time<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, SecretError> + Send + 'static,
+) -> Result<T, SecretError> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let result = Entry::new(SERVICE, &account)
-            .map_err(secret_error)
-            .and_then(job);
-        let _ = sender.send(result);
+        let _ = sender.send(job());
     });
 
     receiver

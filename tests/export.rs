@@ -432,6 +432,7 @@ async fn exports_every_matching_row() {
         filter: "id > 100".to_string(),
         order: "total desc".to_string(),
         number: 1,
+        ..Page::default()
     };
     let sql = PageSql::all(table, Engine::Sqlite, &page).unwrap().text;
 

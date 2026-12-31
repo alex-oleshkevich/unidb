@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::table::TableState;
 use gpui_kit::{App, AppContext as _, Context, Entity, SharedString, Window};
@@ -48,9 +48,10 @@ pub struct ResultPane {
     pub grid: Entity<TableState<Grid>>,
     pub state: RunState,
     pub control: Option<Control>,
-    pub loads_all: bool,
     pub messages: Vec<String>,
     pub offer: Option<Offer>,
+    // How long its run lets it wait at the row limit
+    pub hold: Duration,
     // Gives its room for long values back when the result is dropped
     pub _long: Option<LongValues>,
 }
@@ -75,9 +76,9 @@ impl ResultPane {
             state: RunState::Waiting,
             control: None,
             _long: None,
-            loads_all: false,
             messages: Vec::new(),
             offer: None,
+            hold: Duration::ZERO,
         }
     }
 

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot, watch};
 
-pub use run::{Cell, Column, Control, End, Event, LongValues, Row, Run};
+pub use run::{Cell, Column, Control, End, Event, Limits, LongValues, Row, Run};
 pub use target::{
     Access, Engine, Password, Server, Target, TargetError, Tls, TlsMode, is_local_host, names_tls,
 };
@@ -278,57 +278,38 @@ impl Session {
     }
 
     pub fn run(&self, sql: impl Into<String>, limit: usize) -> Run {
-        self.run_sharing(sql, limit, &LongValues::new(MAX_RESULT_LONG_BYTES))
+        self.run_within(
+            sql,
+            Limits::of(limit),
+            &LongValues::new(MAX_RESULT_LONG_BYTES),
+        )
     }
 
-    pub fn run_sharing(&self, sql: impl Into<String>, limit: usize, long: &LongValues) -> Run {
-        self.start(sql.into(), limit, run::HOLD, MAX_CELL_BYTES, long.clone())
-    }
-
-    // Closes the result at the limit, so that the next statement does not wait
-    pub fn run_closed(&self, sql: impl Into<String>, limit: usize, long: &LongValues) -> Run {
-        let long = long.clone();
-        self.start(sql.into(), limit, Duration::ZERO, MAX_CELL_BYTES, long)
+    // Closed limits end the result there, so that the next statement does not wait
+    pub fn run_within(&self, sql: impl Into<String>, limits: Limits, long: &LongValues) -> Run {
+        self.start(sql.into(), limits, MAX_CELL_BYTES, long.clone())
     }
 
     // Long values come cut: a table reads one again when it is looked at
-    pub fn run_page(&self, sql: impl Into<String>, limit: usize) -> Run {
-        let long = LongValues::new(0);
-        self.start(sql.into(), limit, Duration::ZERO, MAX_CELL_BYTES, long)
+    pub fn run_page(&self, sql: impl Into<String>, limits: Limits) -> Run {
+        self.start(sql.into(), limits, MAX_CELL_BYTES, LongValues::new(0))
     }
 
+    // Without the statement timeout: a whole table takes its time, and the user can stop it
     pub fn run_export(&self, sql: impl Into<String>) -> Run {
-        let long = LongValues::new(0);
-        self.start(
-            sql.into(),
-            usize::MAX,
-            Duration::ZERO,
-            MAX_VALUE_BYTES,
-            long,
-        )
+        let limits = Limits::of(usize::MAX).closed();
+        self.start(sql.into(), limits, MAX_VALUE_BYTES, LongValues::new(0))
     }
 
     // Cells as long as the value panel shows; a second row tells that the first is not the only one
     pub fn run_value(&self, sql: impl Into<String>) -> Run {
-        let long = LongValues::new(0);
-        self.start(sql.into(), 2, Duration::ZERO, MAX_VALUE_BYTES, long)
+        let limits = Limits::of(2).closed();
+        self.start(sql.into(), limits, MAX_VALUE_BYTES, LongValues::new(0))
     }
 
-    fn start(
-        &self,
-        sql: String,
-        limit: usize,
-        hold: Duration,
-        cell_bytes: usize,
-        long: LongValues,
-    ) -> Run {
-        let (run, sink, cancelled) = run::channel(
-            limit,
-            hold,
-            cell_bytes,
-            long,
-            Leaving(self.open.subscribe()),
-        );
+    fn start(&self, sql: String, limits: Limits, cell_bytes: usize, long: LongValues) -> Run {
+        let leaving = Leaving(self.open.subscribe());
+        let (run, sink, cancelled) = run::channel(limits, cell_bytes, long, leaving);
         let job = Job {
             sql,
             sink,
@@ -354,6 +335,8 @@ async fn perform(db: &mut Db, job: Job) {
         return;
     }
 
+    let timeout = sink.timeout();
+    let deadline = sink.start();
     let canceller = db.canceller();
     let mut signal = cancelled.clone();
     let cancel_sent = sink.cancel_sent.clone();
@@ -361,13 +344,14 @@ async fn perform(db: &mut Db, job: Job) {
     let busy = Busy::new();
     let watcher = tokio::spawn(async move {
         let _busy = busy;
-        tokio::select! {
+        let timed_out = tokio::select! {
             biased;
-            _ = &mut finished => return,
+            _ = &mut finished => return false,
             // An error means the run's owner is gone, which stops the query too
-            _ = signal.wait_for(|cancelled| *cancelled) => {}
-            () = leaving.wait() => {}
-        }
+            _ = signal.wait_for(|cancelled| *cancelled) => false,
+            () = leaving.wait() => false,
+            () = run::passed(deadline) => true,
+        };
 
         let started = Instant::now();
         let mut pause = CANCEL_AGAIN;
@@ -379,7 +363,7 @@ async fn perform(db: &mut Db, job: Job) {
             // One that came before the statement had started is lost
             tokio::select! {
                 biased;
-                _ = &mut finished => return,
+                _ = &mut finished => return timed_out,
                 () = tokio::time::sleep(pause) => {}
             }
             pause = (pause * 2).min(MAX_CANCEL_AGAIN);
@@ -392,15 +376,22 @@ async fn perform(db: &mut Db, job: Job) {
         *cancelled.borrow_and_update() || cancelled.has_changed().is_err() || sink.leaving.is_set();
     let _ = done.send(());
     // A cancel still on its way would hit the next statement
-    let _ = watcher.await;
+    let timed_out = watcher.await.unwrap_or_default();
     // Nothing is left to cancel, so what is still sent does not wait for it
     sink.cancel_sent.send_replace(true);
 
     let end = match result {
-        Ok(_) if sink.stopped() && !was_cancelled => End::Stopped,
         Ok(affected) if !sink.stopped() => End::Complete { affected },
-        Err(error) if !was_cancelled || error.connection_lost => End::Failed(error.capped()),
-        _ => End::Cancelled,
+        Err(error) if error.connection_lost => End::Failed(error.capped()),
+        _ if was_cancelled => End::Cancelled,
+        _ if timed_out => {
+            let seconds = timeout.map_or(0, |timeout| timeout.as_secs());
+            End::Failed(DbError::new(format!(
+                "stopped: it ran longer than the statement timeout of {seconds} s"
+            )))
+        }
+        Ok(_) => End::Stopped,
+        Err(error) => End::Failed(error.capped()),
     };
     sink.finish(end).await;
 }

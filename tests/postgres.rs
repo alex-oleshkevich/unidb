@@ -5,7 +5,7 @@ use std::time::Duration;
 use common::{all, finish, open, server, to_limit};
 use unidb::catalog::Catalog;
 use unidb::completion::table_fix;
-use unidb::db::{Access, Cell, End, Engine, LongValues, Password, Session, Target};
+use unidb::db::{Access, Cell, End, Engine, Limits, Password, Session, Target};
 
 const ADDRESS: &str = "UNIDB_TEST_POSTGRES";
 
@@ -114,7 +114,7 @@ async fn holds_a_long_result_without_reading_it() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     let grown = resident_kb().saturating_sub(before);
     assert!(grown < 50_000, "grew by {grown} kB");
-    run.more();
+    run.more(500);
     assert_eq!(to_limit(&mut run).await, 500);
     run.cancel();
     assert_eq!(finish(&mut run).await.end, Some(End::Cancelled));
@@ -275,7 +275,7 @@ async fn a_closed_result_keeps_the_write() {
     }
 
     let sql = "insert into kept select generate_series(1, 5000) returning n";
-    let seen = finish(&mut session.run_closed(sql, 10, &LongValues::new(0))).await;
+    let seen = finish(&mut session.run_page(sql, Limits::of(10).closed())).await;
 
     assert_eq!((seen.rows.len(), seen.end), (10, Some(End::Stopped)));
     assert_eq!(
@@ -298,7 +298,7 @@ async fn a_closed_result_tells_of_a_failed_write() {
     }
 
     let sql = "insert into once select n / 2 from generate_series(1, 5000) n returning n";
-    let seen = finish(&mut session.run_closed(sql, 10, &LongValues::new(0))).await;
+    let seen = finish(&mut session.run_page(sql, Limits::of(10).closed())).await;
 
     assert!(matches!(seen.end, Some(End::Failed(_))), "{:?}", seen.end);
     assert_eq!(
@@ -420,4 +420,30 @@ async fn a_query_keeps_long_values() {
         panic!("{:?}", seen.end);
     };
     assert_eq!((text.len(), head.len(), *len), (200_000, 200_000, 200_000));
+}
+
+// The statement timeout stops the server's work, and what was written is gone.
+// GIVEN a timeout of one second
+// WHEN an insert would run for a minute
+// THEN the run ends with the reason within ten seconds
+// AND the table is empty, and the same connection runs the next statement
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_timeout_stops_the_statement() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    all(&session, "create temporary table late (n bigint)").await;
+    let limits = Limits {
+        timeout: Some(Duration::from_secs(1)),
+        ..Limits::of(10)
+    };
+
+    let sql = "insert into late select 1 from pg_sleep(60)";
+    let mut run = session.run_page(sql, limits);
+    let seen = tokio::time::timeout(Duration::from_secs(10), finish(&mut run))
+        .await
+        .unwrap();
+
+    assert!(seen.error().message.contains("statement timeout of 1 s"));
+    let left = all(&session, "select count(*) from late").await;
+    assert_eq!(left.texts(), [["0"]]);
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 use common::{all, finish, open, server, to_limit};
 use unidb::catalog::Catalog;
 use unidb::completion::table_fix;
-use unidb::db::{Access, Cell, End, Engine, LongValues, Password, Session, Target};
+use unidb::db::{Access, Cell, End, Engine, Limits, Password, Session, Target};
 
 const ADDRESS: &str = "UNIDB_TEST_MYSQL";
 
@@ -106,7 +106,7 @@ async fn pages_through_a_result_and_stops() {
     let mut run = session.run(LONG, 500);
 
     assert_eq!(to_limit(&mut run).await, 500);
-    run.more();
+    run.more(500);
     assert_eq!(to_limit(&mut run).await, 500);
     run.cancel();
     let seen = tokio::time::timeout(Duration::from_secs(10), finish(&mut run))
@@ -233,7 +233,7 @@ async fn leaves_the_session_to_the_next_statement() {
     all(&writer, "create temporary table counted (a int unique)").await;
 
     let insert = "insert ignore into counted values (1), (1)";
-    let seen = finish(&mut writer.run_closed(insert, 10, &LongValues::new(0))).await;
+    let seen = finish(&mut writer.run_page(insert, Limits::of(10).closed())).await;
 
     assert_eq!(
         seen.messages,
@@ -258,4 +258,31 @@ async fn a_query_keeps_long_values() {
         panic!("{:?}", seen.end);
     };
     assert_eq!((text.len(), head.len(), *len), (200_000, 200_000, 200_000));
+}
+
+// The statement timeout stops the server's work, and what was written is gone.
+// GIVEN a timeout of one second
+// WHEN an insert would run for a minute
+// THEN the run ends with the reason within ten seconds
+// AND the table is empty, and the same connection runs the next statement
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_timeout_stops_the_statement() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    all(&session, "create temporary table late (n bigint)").await;
+    let limits = Limits {
+        timeout: Some(Duration::from_secs(1)),
+        ..Limits::of(10)
+    };
+
+    let sql = "insert into late with recursive n(i) as (select 1 union all select i + 1 from n \
+               where i < 900) select sum(a.i * b.i * c.i * d.i) from n a, n b, n c, n d";
+    let mut run = session.run_page(sql, limits);
+    let seen = tokio::time::timeout(Duration::from_secs(10), finish(&mut run))
+        .await
+        .unwrap();
+
+    assert!(seen.error().message.contains("statement timeout of 1 s"));
+    let left = all(&session, "select count(*) from late").await;
+    assert_eq!(left.texts(), [["0"]]);
 }

@@ -6,9 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use rusqlite::{OptionalExtension as _, Transaction, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
 
 use crate::local::Local;
+use crate::settings::{Layer, Setting, Settings};
 
 const FILE: &str = "history.db";
 const MAX_SQL_BYTES: usize = 1024 * 1024;
@@ -41,23 +41,6 @@ create table if not exists clears (
     project_id text primary key,
     at integer not null
 )";
-
-// Kept on this computer and never read from a project file
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub keep_days: u32,
-    pub keeps_production_sql: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            keep_days: 30,
-            keeps_production_sql: false,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -186,10 +169,10 @@ impl History {
     fn insert(
         &self,
         db: &Transaction,
-        settings: Settings,
+        settings: &Settings,
         command: &Command,
     ) -> rusqlite::Result<()> {
-        let keeps_text = !command.is_production || settings.keeps_production_sql;
+        let keeps_text = !command.is_production || settings.is_on(Setting::ProductionSql);
         let sql = Some(&command.sql).filter(|sql| keeps_text && sql.len() <= MAX_SQL_BYTES);
         let capped = |name: &str| name.chars().take(MAX_NAME_CHARS).collect::<String>();
         db.execute(
@@ -294,19 +277,22 @@ impl History {
 
     fn with<T>(
         &self,
-        work: impl FnOnce(&Transaction, Settings) -> rusqlite::Result<T>,
+        work: impl FnOnce(&Transaction, &Settings) -> rusqlite::Result<T>,
     ) -> Result<T> {
         let mut db = self.open().context("cannot open the history")?;
         let transaction = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("cannot use the history")?;
         // Under the lock: another window may have just turned the texts of production off
-        let settings = self.local.read()?.history;
+        let settings = Settings {
+            user: self.local.read()?.settings,
+            project: Layer::default(),
+        };
         let run = || {
             transaction.execute_batch(TABLES)?;
-            let before = prune(&transaction, settings)?;
-            let result = work(&transaction, settings)?;
-            let after = prune(&transaction, settings)?;
+            let before = prune(&transaction, &settings)?;
+            let result = work(&transaction, &settings)?;
+            let after = prune(&transaction, &settings)?;
             if before + after > 0 {
                 mark_removed(&transaction)?;
             }
@@ -411,14 +397,14 @@ fn clean(db: &rusqlite::Connection) -> rusqlite::Result<()> {
 }
 
 // Of every project, so that a removed one does not keep its commands. Returns how many changed
-fn prune(db: &Transaction, settings: Settings) -> rusqlite::Result<usize> {
+fn prune(db: &Transaction, settings: &Settings) -> rusqlite::Result<usize> {
     let now = now();
     // A Clear made while the clock was ahead would keep new commands out
     db.execute("update clears set at = ?1 where at > ?1", [now])?;
 
     let mut removed = db.execute(
         "delete from commands where at < ?1",
-        [now - i64::from(settings.keep_days) * DAY],
+        [now - i64::from(settings.number(Setting::KeepHistory)) * DAY],
     )?;
 
     // A tenth more goes than has to, so that a full history is not rewritten at every command
