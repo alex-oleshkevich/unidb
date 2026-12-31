@@ -909,6 +909,7 @@ impl TableTab {
             .border_color(palette.line)
             .child(segments("table-view", ["Data"], 0, cx, |_, _, _, _| {}))
             .child(div().flex_1())
+            .child(self.exporter.update(cx, |exporter, cx| exporter.status(cx)))
             .when(is_slow, |bar| {
                 bar.child(
                     small(Button::new("stop"))
@@ -932,7 +933,7 @@ impl TableTab {
             .child(columns_menu)
             .child(
                 self.exporter
-                    .update(cx, |exporter, cx| exporter.controls(can_export, cx)),
+                    .update(cx, |exporter, cx| exporter.button(can_export, cx)),
             )
             .child(
                 icon_button("reload", Lucide::RefreshCw, false, cx)

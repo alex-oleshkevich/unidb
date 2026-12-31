@@ -371,8 +371,7 @@ impl Exporter {
         }
     }
 
-    // What runs or has just ended, and the button with the form
-    pub fn controls(&self, can_export: bool, cx: &mut Context<Self>) -> Div {
+    pub fn status(&self, cx: &mut Context<Self>) -> Div {
         let palette = *cx.global::<Palette>();
         let running = self
             .running
@@ -388,21 +387,6 @@ impl Exporter {
                 .accessibility_label("Stop export")
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
         });
-        let this = cx.entity();
-        let form = Popover::new("export")
-            .anchor(Anchor::TopRight)
-            .trigger(
-                icon_button("export-button", Lucide::Download, self.is_open, cx)
-                    .tooltip("Export")
-                    .disabled(!can_export),
-            )
-            .open(self.is_open)
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                this.is_open = *open;
-                cx.notify();
-            }))
-            .track_focus(&self.save_focus)
-            .content(move |_, _, cx| this.update(cx, |this, cx| this.form(cx)));
 
         h_flex()
             .flex_none()
@@ -415,7 +399,24 @@ impl Exporter {
                     .child(note)
             }))
             .children(stop)
-            .child(form)
+    }
+
+    pub fn button(&self, can_export: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.entity();
+        Popover::new("export")
+            .anchor(Anchor::TopRight)
+            .trigger(
+                icon_button("export-button", Lucide::Download, self.is_open, cx)
+                    .tooltip("Export")
+                    .disabled(!can_export),
+            )
+            .open(self.is_open)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.is_open = *open;
+                cx.notify();
+            }))
+            .track_focus(&self.save_focus)
+            .content(move |_, _, cx| this.update(cx, |this, cx| this.form(cx)))
     }
 
     fn form(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

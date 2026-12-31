@@ -1408,7 +1408,8 @@ impl QueryTab {
             .on_click(cx.listener(|this, _, _, cx| this.copy_result(cx)));
         let export = self
             .exporter
-            .update(cx, |exporter, cx| exporter.controls(can_export, cx));
+            .update(cx, |exporter, cx| exporter.button(can_export, cx));
+        let status = self.exporter.update(cx, |exporter, cx| exporter.status(cx));
 
         h_flex()
             .h(px(36.))
@@ -1447,6 +1448,7 @@ impl QueryTab {
                         )
                     }),
             )
+            .child(status)
             .child(
                 div()
                     .flex_none()
