@@ -110,7 +110,10 @@ pub fn open(project: Option<OpenProject>, cx: &mut App) {
     if let Some((window, view)) = known {
         let is_shown = window.update(cx, |_, window, cx| {
             window.activate_window();
-            view.update(cx, |view, cx| view.bind(project.clone(), window, cx))
+            view.update(cx, |view, cx| {
+                view.save_fields(window, cx);
+                view.bind(project.clone(), window, cx);
+            })
         });
         if matches!(is_shown, Ok(Ok(()))) {
             return;
@@ -147,6 +150,7 @@ pub fn leave(settings: &Entity<Settings>, cx: &mut App) {
             view.update(cx, |view, cx| {
                 let project = view.project.as_ref();
                 if project.is_some_and(|project| project.settings == *settings) {
+                    view.save_fields(window, cx);
                     view.bind(None, window, cx);
                 }
             })
@@ -208,7 +212,6 @@ impl SettingsWindow {
     }
 
     fn bind(&mut self, project: Option<OpenProject>, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_fields(window, cx);
         self._project = project.as_ref().map(|project| {
             cx.observe_in(&project.settings, window, |this, _, window, cx| {
                 this.show_values(window, cx);

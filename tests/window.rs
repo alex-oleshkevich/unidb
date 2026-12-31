@@ -1653,6 +1653,32 @@ fn a_setting_applies_and_stays(cx: &mut TestAppContext) {
     assert!(cx.windows().is_empty());
 }
 
+// A look at the settings changes none of them.
+// GIVEN a folder for the exports, which may also be empty
+// WHEN the settings are opened
+// THEN the folder is still there
+#[gpui_kit::test]
+fn opening_the_settings_changes_nothing(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let local = Local::at(data.path());
+    let folder = Value::Text("/work/exports".into());
+    local
+        .update(|state| {
+            let user = &mut state.settings;
+            user.set(Setting::ExportFolder, Some(folder.clone()));
+        })
+        .unwrap();
+    let opened = opened_at(root.path(), data.path());
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+
+    opening.settings(cx);
+    cx.run_until_parked();
+
+    let user = local.read().unwrap().settings;
+    assert_eq!(user.get(Setting::ExportFolder), Some(folder));
+}
+
 // A number half typed deletes no history: only a finished one does.
 // GIVEN "3" typed into Keep history, on the way to 365
 // WHEN the user looks at the project window, comes back and presses Enter
