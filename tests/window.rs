@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::ssh::{self, Lab};
 use gpui_kit::component::Theme;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -27,6 +28,7 @@ use unidb::local::{Approval, Claim, Local};
 use unidb::project::{ConnectionKind, Project};
 use unidb::secrets::{Keyring, SecretError};
 use unidb::settings::{Setting, Value};
+use unidb::ssh::SshTool;
 
 const PATIENCE: Duration = Duration::from_secs(10);
 const SQLITE_FILE: &str = r#"
@@ -124,6 +126,25 @@ fn opened_at(root: &Path, data: &Path) -> Opened {
 }
 
 fn show(
+    opened: Opened,
+    root: TempDir,
+    data: TempDir,
+    runtime: Runtime,
+    cx: &mut TestAppContext,
+) -> Opening {
+    // Not the config of whoever runs the tests
+    show_through(
+        ssh::tool_at("/dev/null".into()),
+        opened,
+        root,
+        data,
+        runtime,
+        cx,
+    )
+}
+
+fn show_through(
+    ssh: SshTool,
     mut opened: Opened,
     root: TempDir,
     data: TempDir,
@@ -135,6 +156,7 @@ fn show(
     let shared = app::Runtime {
         tokio: runtime.handle().clone(),
         keyring: keyring.clone(),
+        ssh,
     };
     cx.update(|cx| {
         app::init(shared, cx);
@@ -481,7 +503,7 @@ fn open_refused(cx: &mut TestAppContext) -> (Opening, impl FnOnce() + use<>) {
     });
     let data = tempfile::tempdir().unwrap();
     let address = format!("postgres://ann@127.0.0.1:{port}/shop");
-    let mut opened = Opened::quick(&address).unwrap();
+    let mut opened = Opened::quick(&address, None).unwrap();
     opened.password = Some("typed".into());
     opened.scratchpad = data.path().join("scratchpad.sql");
     opened.history = History::new(Local::at(data.path()), "test");
@@ -956,7 +978,7 @@ fn open_table(script: &str, cx: &mut TestAppContext) -> Opening {
         .unwrap()
         .execute_batch(script)
         .unwrap();
-    let mut opened = Opened::quick(&format!("sqlite://{}", file.display())).unwrap();
+    let mut opened = Opened::quick(&format!("sqlite://{}", file.display()), None).unwrap();
     opened.scratchpad = data.path().join("scratchpad.sql");
     let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
     opening.show_orders(cx);
@@ -1327,7 +1349,7 @@ fn a_table_of_an_address_leads_to_allowing_writes(cx: &mut TestAppContext) {
         .unwrap()
         .execute_batch("create table items (id integer)")
         .unwrap();
-    let mut opened = Opened::quick(path.to_str().unwrap()).unwrap();
+    let mut opened = Opened::quick(path.to_str().unwrap(), None).unwrap();
     opened.connections[0].kind = ConnectionKind::Production;
     opened.scratchpad = data.path().join("scratchpad.sql");
     let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
@@ -1815,7 +1837,7 @@ fn a_command_moves_to_another_key(cx: &mut TestAppContext) {
 fn forgets_a_password(cx: &mut TestAppContext) {
     let opening = open(KEY_FILE, cx);
     let connection = Project::open(opening.root.path()).unwrap().connections()[0].clone();
-    let account = connection.keyring_account();
+    let account = connection.keyring_account(None);
     opening
         .keyring
         .set(&account, &Password::from("secret".to_string()))
@@ -1895,7 +1917,7 @@ fn runs_every_statement_of_a_long_script(cx: &mut TestAppContext) {
     let file = root.path().join("till.db");
     let table = rusqlite::Connection::open(&file).unwrap();
     table.execute("create table sales (n integer)", []).unwrap();
-    let mut opened = Opened::quick(&format!("sqlite://{}", file.display())).unwrap();
+    let mut opened = Opened::quick(&format!("sqlite://{}", file.display()), None).unwrap();
     let data = tempfile::tempdir().unwrap();
     opened.scratchpad = data.path().join("scratchpad.sql");
     opened.history = History::new(Local::at(data.path()), "test");
@@ -2337,7 +2359,7 @@ fn open_served_as(
         served.address.clone()
     };
 
-    let mut opened = Opened::quick(&address).unwrap();
+    let mut opened = Opened::quick(&address, None).unwrap();
     opened.scratchpad = data.path().join("scratchpad.sql");
     opened.history = served.history.clone();
     let root = tempfile::tempdir().unwrap();
@@ -2787,7 +2809,7 @@ fn open_sales(cx: &mut TestAppContext) -> (Opening, rusqlite::Connection, Histor
     let file = root.path().join("till.db");
     let table = rusqlite::Connection::open(&file).unwrap();
     table.execute("create table sales (n integer)", []).unwrap();
-    let mut opened = Opened::quick(&format!("sqlite://{}", file.display())).unwrap();
+    let mut opened = Opened::quick(&format!("sqlite://{}", file.display()), None).unwrap();
     let data = tempfile::tempdir().unwrap();
     let history = History::new(Local::at(data.path()), "test");
     opened.scratchpad = data.path().join("scratchpad.sql");
@@ -2963,4 +2985,200 @@ fn only_the_palette_shows_past_commands(cx: &mut TestAppContext) {
     opening.press("secondary-p", cx);
     opening.with(cx, |window, cx| window.input("select 41", cx));
     assert!(!opening.lists("select 41", cx));
+}
+
+// The way through SSH is typed on a page of its own.
+// GIVEN an SSH config with the host "bastion", and the form of a new connection to a server
+// WHEN "bastion" is picked from the hosts, a jump host is typed, and the connection is saved
+// THEN the project has both
+// AND a file has no such page
+#[gpui_kit::test]
+fn the_form_takes_an_ssh_host(cx: &mut TestAppContext) {
+    let (root, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let config = data.path().join("ssh_config");
+    fs::write(&config, "Host bastion\n").unwrap();
+    fs::create_dir(root.path().join("queries")).unwrap();
+    let opened = opened_at(root.path(), data.path());
+    let runtime = Runtime::new().unwrap();
+    let opening = show_through(ssh::tool_at(config), opened, root, data, runtime, cx);
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    opening.paste("postgres://ann@localhost/shop", cx);
+
+    opening.with(cx, |window, cx| window.click(("page", 1_usize), cx));
+    opening.with(cx, |window, cx| window.click("through-ssh", cx));
+    opening.with(cx, |window, cx| window.click("save", cx));
+    assert_eq!(opening.check(cx), "Enter an SSH host");
+    opening.with(cx, |window, cx| window.click("ssh-hosts", cx));
+    opening.press("down", cx);
+    opening.press("enter", cx);
+    assert_eq!(opening.value("SSH host", cx), "bastion");
+    opening.type_into("Jump host", "-oBad", cx);
+    opening.with(cx, |window, cx| window.click("save", cx));
+    assert!(opening.check(cx).contains("not an SSH host"));
+    opening.type_into("Jump host", "gate", cx);
+    opening.press("secondary-a", cx);
+    opening.with(cx, |window, cx| window.input("gate", cx));
+    opening.with(cx, |window, cx| window.click("save", cx));
+
+    let project = || Project::open(opening.root.path()).unwrap();
+    wait_until("not saved", || {
+        cx.run_until_parked();
+        !project().connections().is_empty()
+    });
+    let project = project();
+    let connection = &project.connections()[0];
+    let ssh = connection.ssh.as_ref().unwrap();
+    assert_eq!((ssh.host().as_str(), ssh.jump()), ("bastion", Some("gate")));
+    // Its localhost is not this computer
+    assert_eq!(connection.kind, ConnectionKind::Production);
+
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    opening.paste("sqlite:///a.db", cx);
+    opening.with(cx, |window, _| {
+        assert!(window.try_find(("page", 1_usize)).is_none());
+    });
+}
+
+fn open_through(lab: &Lab, cx: &mut TestAppContext) -> Opening {
+    let data = tempfile::tempdir().unwrap();
+    let address = "postgres://postgres:test@postgres/postgres?sslmode=require";
+    let mut opened = Opened::quick(address, Some(&lab.bastion)).unwrap();
+    opened.scratchpad = data.path().join("scratchpad.sql");
+    opened.history = History::new(Local::at(data.path()), "test");
+    let root = tempfile::tempdir().unwrap();
+
+    show_through(lab.tool(), opened, root, data, Runtime::new().unwrap(), cx)
+}
+
+// A window goes through SSH, and tells when the way is gone while nobody uses it.
+// GIVEN a server behind "bastion", whose key nobody has seen
+// WHEN the window opens, and the user trusts the key shown with its fingerprint
+// THEN the server is online
+// AND after ssh dies it is offline without a click, and Reconnect brings it back
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_window_connects_through_ssh(cx: &mut TestAppContext) {
+    let lab = Lab::new();
+    fs::write(lab.known(), "").unwrap();
+    let opening = open_through(&lab, cx);
+    wait_until("no question", || {
+        opening.with(cx, |window, _| window.try_find("ssh-text").is_some())
+    });
+    assert!(!opening.sees("SSH answer", cx));
+    opening.with(cx, |window, cx| window.click("accept", cx));
+    wait_until("still asking", || {
+        opening.with(cx, |window, _| window.try_find("ssh-text").is_none())
+    });
+    wait_until("not online", || opening.is_online(cx));
+    let known = fs::read_to_string(lab.known()).unwrap();
+    assert!(known.contains("ssh-ed25519"), "{known}");
+
+    lab.kill(&lab.bastion);
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+    opening.with(cx, |window, cx| window.click("reconnect", cx));
+    wait_until("no way back", || opening.is_online(cx));
+}
+
+// A refused host key is no connection, and nobody asks again by itself.
+// GIVEN a server behind "bastion", whose key nobody has seen
+// WHEN the user cancels the question
+// THEN the server is offline, and no other question comes
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_refused_host_key_stays_offline(cx: &mut TestAppContext) {
+    let lab = Lab::new();
+    fs::write(lab.known(), "").unwrap();
+    let opening = open_through(&lab, cx);
+    let is_asked = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| window.try_find("ssh-text").is_some())
+    };
+    wait_until("no question", || is_asked(cx));
+
+    opening.press("escape", cx);
+
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+    thread::sleep(Duration::from_millis(300));
+    assert!(!is_asked(cx));
+    assert_eq!(fs::read_to_string(lab.known()).unwrap(), "");
+}
+
+fn steps_shown(opening: &Opening, cx: &mut TestAppContext) -> Vec<String> {
+    let started = Instant::now();
+    loop {
+        let said = opening.with(cx, |window, _| {
+            let steps = window.try_find("steps")?;
+            steps.label().map(|label| label.to_string())
+        });
+        if let Some(said) = said {
+            return said.lines().map(str::to_string).collect();
+        }
+        assert!(started.elapsed() < PATIENCE, "{}", opening.check(cx));
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// Test tells which part of the way failed.
+// GIVEN the form of a connection through "bastion"
+// WHEN it is tested with a server that answers, a closed port, a wrong password, and a changed
+// host key
+// THEN three steps pass, the database fails after two, the sign in after one, and the host key
+// fails alone
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_test_tells_the_failed_step(cx: &mut TestAppContext) {
+    let lab = Lab::new();
+    let (root, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    fs::create_dir(root.path().join("queries")).unwrap();
+    let opened = opened_at(root.path(), data.path());
+    let runtime = Runtime::new().unwrap();
+    let opening = show_through(lab.tool(), opened, root, data, runtime, cx);
+    let steps = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, cx| window.click("test", cx));
+        steps_shown(&opening, cx)
+    };
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    opening.paste(
+        "postgres://postgres:test@postgres/postgres?sslmode=require",
+        cx,
+    );
+    opening.with(cx, |window, cx| window.click(("page", 1_usize), cx));
+    opening.with(cx, |window, cx| window.click("through-ssh", cx));
+    opening.type_into("SSH host", &lab.bastion, cx);
+
+    let said = steps(cx);
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert_eq!(
+        said[0],
+        format!("passed: {}, ED25519 key known", lab.bastion)
+    );
+    assert!(
+        said[1].starts_with("passed: signed in as deploy, "),
+        "{said:?}"
+    );
+    assert!(said[2].starts_with("passed: PostgreSQL 18"), "{said:?}");
+
+    opening.paste(
+        "postgres://postgres:test@postgres:1/postgres?sslmode=require",
+        cx,
+    );
+    let said = steps(cx);
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said[2].starts_with("failed: postgres:1 "), "{said:?}");
+
+    opening.with(cx, |window, cx| window.click(("page", 1_usize), cx));
+    opening.with(cx, |window, cx| window.click(("sign-in", 2_usize), cx));
+    opening.type_into("SSH password", "wrong", cx);
+    opening.with(cx, |window, cx| window.click("test", cx));
+    wait_until("no second question", || {
+        opening.with(cx, |window, _| window.try_find("ssh-text").is_some())
+    });
+    opening.press("escape", cx);
+    let said = steps_shown(&opening, cx);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[1].starts_with("failed: "), "{said:?}");
+
+    lab.know("other");
+    let said = steps(cx);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("IDENTIFICATION HAS CHANGED"), "{said:?}");
 }

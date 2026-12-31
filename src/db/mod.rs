@@ -1,3 +1,4 @@
+mod bridge;
 mod mysql;
 mod postgres;
 mod run;
@@ -5,6 +6,7 @@ mod sqlite;
 mod target;
 mod tls;
 
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Once};
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,7 @@ pub use target::{
 };
 pub use tls::{CertFile, ClientCert};
 
+use crate::ssh::Tunnel;
 use run::Sink;
 
 pub const MAX_CELL_BYTES: usize = 64 * 1024;
@@ -160,12 +163,15 @@ impl Db {
         password: Option<&Password>,
         access: Access,
         schema: Option<&str>,
+        socket: Option<&Path>,
     ) -> Result<Self, DbError> {
         match target {
-            Target::Postgres(server) => postgres::Postgres::open(server, password, access, schema)
-                .await
-                .map(Self::Postgres),
-            Target::MySql(server) => mysql::MySql::open(server, password, access, schema)
+            Target::Postgres(server) => {
+                postgres::Postgres::open(server, password, access, schema, socket)
+                    .await
+                    .map(Self::Postgres)
+            }
+            Target::MySql(server) => mysql::MySql::open(server, password, access, schema, socket)
                 .await
                 .map(Self::MySql),
             Target::Sqlite(path) => sqlite::Sqlite::open(path, access).map(Self::Sqlite),
@@ -211,6 +217,55 @@ impl Canceller {
     }
 }
 
+// How a session gets to its server
+struct Way {
+    tunnel: Option<Tunnel>,
+    host: String,
+    port: u16,
+    // What `ssh` had been refused before this session
+    refusals: u64,
+}
+
+impl Way {
+    fn new(target: &Target, tunnel: Option<Tunnel>) -> Self {
+        let (host, port) = target
+            .server()
+            .map(|server| (server.host.clone(), server.port))
+            .unwrap_or_default();
+
+        Self {
+            refusals: tunnel.as_ref().map_or(0, Tunnel::refusals),
+            tunnel,
+            host,
+            port,
+        }
+    }
+
+    async fn socket(&self) -> Result<Option<PathBuf>, DbError> {
+        match &self.tunnel {
+            None => Ok(None),
+            Some(tunnel) => tunnel
+                .forward(&self.host, self.port)
+                .await
+                .map(Some)
+                .map_err(|error| DbError::lost(error.text)),
+        }
+    }
+
+    // The driver only knows that the connection has closed
+    async fn explain(&self, error: DbError) -> DbError {
+        let Some(tunnel) = self.tunnel.as_ref().filter(|_| error.code.is_none()) else {
+            return error;
+        };
+
+        let place = format!("{}:{}", self.host, self.port);
+        match tunnel.reason(self.refusals, &place).await {
+            Some(message) => DbError { message, ..error },
+            None => error,
+        }
+    }
+}
+
 struct Job {
     sql: String,
     sink: Sink,
@@ -234,7 +289,7 @@ impl Session {
         password: Option<Password>,
         access: Access,
     ) -> Result<Self, DbError> {
-        Self::open_in(target, password, access, None).await
+        Self::open_in(target, password, access, None, None).await
     }
 
     // The schema that names without one belong to; SQLite has no such choice
@@ -243,6 +298,7 @@ impl Session {
         password: Option<Password>,
         access: Access,
         schema: Option<String>,
+        tunnel: Option<Tunnel>,
     ) -> Result<Self, DbError> {
         install_crypto();
 
@@ -254,7 +310,19 @@ impl Session {
         };
         let leaving = Leaving(session.open.subscribe());
         tokio::spawn(async move {
-            let open = Db::open(&target, password.as_ref(), access, schema.as_deref());
+            // Kept to the end of the session: a cancel goes through it too
+            let way = Way::new(&target, tunnel);
+            let open = async {
+                let socket = way.socket().await?;
+                Db::open(
+                    &target,
+                    password.as_ref(),
+                    access,
+                    schema.as_deref(),
+                    socket.as_deref(),
+                )
+                .await
+            };
             let opening = tokio::select! {
                 () = leaving.wait() => return,
                 opening = tokio::time::timeout(CONNECT_TIMEOUT, open) => opening,
@@ -262,6 +330,7 @@ impl Session {
             let mut db = match opening {
                 Ok(Ok(db)) => db,
                 Ok(Err(error)) => {
+                    let error = way.explain(error).await;
                     let _ = opened.send(Err(error.capped()));
                     return;
                 }
@@ -290,7 +359,7 @@ impl Session {
                     tokio::time::sleep(CANCEL_TIMEOUT).await;
                 };
                 let is_stuck = tokio::select! {
-                    () = perform(&mut db, job) => false,
+                    () = perform(&mut db, job, &way) => false,
                     () = too_long => true,
                 };
                 if is_stuck {
@@ -364,7 +433,7 @@ impl Session {
     }
 }
 
-async fn perform(db: &mut Db, job: Job) {
+async fn perform(db: &mut Db, job: Job, way: &Way) {
     let Job {
         sql,
         mut sink,
@@ -424,7 +493,7 @@ async fn perform(db: &mut Db, job: Job) {
 
     let end = match result {
         Ok(affected) if !sink.stopped() => End::Complete { affected },
-        Err(error) if error.connection_lost => End::Failed(error.capped()),
+        Err(error) if error.connection_lost => End::Failed(way.explain(error).await.capped()),
         _ if was_cancelled => End::Cancelled,
         _ if timed_out => {
             let seconds = timeout.map_or(0, |timeout| timeout.as_secs());

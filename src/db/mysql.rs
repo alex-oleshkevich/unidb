@@ -3,9 +3,13 @@ use mysql_async::prelude::Queryable as _;
 use mysql_async::{ClientIdentity, Conn, Error, Opts, OptsBuilder, SslOpts, Value};
 use secrecy::ExposeSecret as _;
 use std::borrow::Cow;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::sync::Arc;
 use tokio::time::timeout;
 
 use super::MAX_MESSAGE_CHARS;
+use super::bridge::Bridge;
 use super::run::{Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
 use super::{
     Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, PING_TIMEOUT, Password, Server, Tls,
@@ -17,11 +21,14 @@ const BINARY_CHARSET: u16 = 63;
 pub struct MySql {
     conn: Conn,
     access: Access,
+    bridge: Option<Arc<Bridge>>,
 }
 
 pub struct Canceller {
     opts: Opts,
     thread_id: u32,
+    // Its port is in the options
+    _bridge: Option<Arc<Bridge>>,
 }
 
 // The server shuts down, the session was killed (MariaDB, MySQL)
@@ -83,11 +90,27 @@ impl MySql {
         password: Option<&Password>,
         access: Access,
         schema: Option<&str>,
+        socket: Option<&Path>,
     ) -> Result<Self, DbError> {
         let ssl = tls::read_files(server, ssl_opts).await?;
+        let bridge = match socket {
+            None => None,
+            Some(socket) => {
+                let bridge = Bridge::new(socket.to_path_buf()).await;
+                let bridge = bridge
+                    .map_err(|error| DbError::lost(format!("cannot reach the tunnel: {error}")))?;
+                Some(Arc::new(bridge))
+            }
+        };
         let opts = OptsBuilder::default()
             .ip_or_hostname(&server.host)
-            .tcp_port(server.port)
+            .tcp_port(bridge.as_ref().map_or(server.port, |bridge| bridge.port))
+            // The name of the server stays, because TLS checks it
+            .resolved_ips(
+                bridge
+                    .as_ref()
+                    .map(|_| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+            )
             .user(Some(&server.user))
             .pass(password.map(|password| password.expose_secret()))
             .db_name(schema.or(server.database.as_deref()))
@@ -98,13 +121,18 @@ impl MySql {
 
         let conn = Conn::new(opts).await.map_err(|error| db_error(error, ""))?;
 
-        Ok(Self { conn, access })
+        Ok(Self {
+            conn,
+            access,
+            bridge,
+        })
     }
 
     pub fn canceller(&self) -> Canceller {
         Canceller {
             opts: self.conn.opts().clone(),
             thread_id: self.conn.id(),
+            _bridge: self.bridge.clone(),
         }
     }
 

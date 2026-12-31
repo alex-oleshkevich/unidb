@@ -18,14 +18,16 @@ The screenshot is the design mockup in `docs/mockups/index.html`, not a running 
 - Tables open in pages of 500 rows.
 - `WHERE` and `ORDER BY` fields with completion of columns, operators and enum values.
 - A side panel with the selected value (up to 8 MiB), its row and the related rows.
+- SSH tunnels through your own `ssh`: its config, agent, known hosts and jump hosts.
 
-Next: SSH tunnels through your own `ssh` setup, export, query history and settings.
+Next: export, query history and settings.
 
 ## Requirements
 
 - Linux with Wayland. X11 is not supported.
 - Rust 1.100.0, installed by `rustup` from `rust-toolchain.toml`.
 - [`just`](https://github.com/casey/just) to run the project recipes.
+- OpenSSH 8.4 or later for connections through SSH.
 - A system keyring (GNOME Keyring, KWallet or similar).
 
 ## Build and run

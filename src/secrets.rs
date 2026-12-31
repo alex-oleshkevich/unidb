@@ -7,7 +7,8 @@ use keyring::{Entry, Error};
 use secrecy::ExposeSecret as _;
 
 use crate::db::Password;
-use crate::project::Connection;
+use crate::project::{Connection, ssh_part};
+use crate::ssh::{Asks, Destination, Link, SignIn, Ssh, SshTool};
 
 const SERVICE: &str = "unidb";
 const MAX_ACCOUNTS: usize = 500;
@@ -21,6 +22,8 @@ pub enum SecretError {
     Refused(String),
     #[error("the keyring did not answer in time")]
     TimedOut,
+    #[error("{0}")]
+    NoDestination(String),
 }
 
 pub trait Keyring: Send + Sync {
@@ -31,32 +34,98 @@ pub trait Keyring: Send + Sync {
     fn accounts(&self) -> Result<Vec<String>, SecretError>;
 }
 
-// Which password opens a connection. The account is the one it was opened with: the kind
-// is a part of it, and changing the kind does not change who signs in
 #[derive(Clone, Debug)]
-pub enum Login {
+enum Source {
     Given(Password),
-    Stored(String),
+    // The one the login was made with: the kind is a part of the account, and changing the kind
+    // does not change who signs in
+    Stored(Box<Connection>),
+}
+
+// How to get into a connection: the password, and the way when it leads through SSH
+#[derive(Clone, Debug)]
+pub struct Login {
+    source: Source,
+    pub link: Option<Link>,
 }
 
 impl Login {
     pub fn of(connection: &Connection, password: Option<Password>) -> Self {
-        password.map_or_else(|| Self::Stored(connection.keyring_account()), Self::Given)
+        Self::through(connection, password, None, None)
+    }
+
+    pub fn through(
+        connection: &Connection,
+        password: Option<Password>,
+        ssh_secret: Option<Password>,
+        asks: Option<Asks>,
+    ) -> Self {
+        Self {
+            source: password.map_or_else(
+                || Source::Stored(Box::new(connection.clone())),
+                Source::Given,
+            ),
+            link: connection
+                .ssh
+                .clone()
+                .map(|ssh| Link::new(ssh, &connection.name, ssh_secret, asks)),
+        }
+    }
+
+    // The way stays: only the server has refused
+    pub fn with_password(&self, password: Password) -> Self {
+        Self {
+            source: Source::Given(password),
+            link: self.link.clone(),
+        }
     }
 
     pub fn given(&self) -> Option<&Password> {
-        match self {
-            Self::Given(password) => Some(password),
-            Self::Stored(_) => None,
+        match &self.source {
+            Source::Given(password) => Some(password),
+            Source::Stored(_) => None,
         }
     }
 
-    pub fn password(&self, keyring: &dyn Keyring) -> Result<Option<Password>, SecretError> {
-        match self {
-            Self::Given(password) => Ok(Some(password.clone())),
-            Self::Stored(account) => keyring.get(account),
+    pub fn password(
+        &self,
+        keyring: &dyn Keyring,
+        destination: Option<&Destination>,
+    ) -> Result<Option<Password>, SecretError> {
+        match &self.source {
+            Source::Given(password) => Ok(Some(password.clone())),
+            Source::Stored(connection) => keyring.get(&connection.keyring_account(destination)),
         }
     }
+
+    pub fn is_stored_as(&self, account: &str, destination: Option<&Destination>) -> bool {
+        matches!(&self.source, Source::Stored(connection)
+            if connection.keyring_account(destination) == account)
+    }
+}
+
+// Where the passwords of a connection are. It asks `ssh`, so it stays off the main thread
+pub fn destination(
+    connection: &Connection,
+    tool: &SshTool,
+    runtime: &tokio::runtime::Handle,
+) -> Result<Option<Destination>, SecretError> {
+    connection
+        .ssh
+        .as_ref()
+        .map(|ssh| runtime.block_on(tool.resolve(ssh)))
+        .transpose()
+        .map_err(|error| SecretError::NoDestination(error.text))
+}
+
+// Of the password or the passphrase that `ssh` wants
+pub fn ssh_account(ssh: &Ssh, destination: &Destination) -> String {
+    let secret = match ssh.sign_in() {
+        SignIn::Key(path) => format!("key {path:?}"),
+        SignIn::Agent | SignIn::Password => "password".to_string(),
+    };
+
+    format!("{} {secret}", ssh_part(destination))
 }
 
 pub struct SystemKeyring;

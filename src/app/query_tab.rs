@@ -58,6 +58,7 @@ use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, NewestFile
 use crate::secrets::Login;
 use crate::settings::{Setting, Settings};
 use crate::split::{statement_at, statements};
+use crate::ssh::{Link, SshError, Step, Tunnel};
 use crate::text;
 use crate::text::CellStyle;
 
@@ -2210,14 +2211,19 @@ pub async fn open(
     access: Access,
     schema: Option<String>,
 ) -> Result<Session, DbError> {
+    let tunnel = match &login.link {
+        None => None,
+        Some(link) => Some(tunnel(&runtime, link.clone()).await.map_err(ssh_lost)?),
+    };
     let is_file = connection.target.engine() == Engine::Sqlite;
     let (password, keyring_error) = if is_file {
         (None, None)
     } else {
         let keyring = runtime.keyring.clone();
+        let destination = tunnel.as_ref().map(|tunnel| tunnel.destination().clone());
         match runtime
             .tokio
-            .spawn_blocking(move || login.password(&*keyring))
+            .spawn_blocking(move || login.password(&*keyring, destination.as_ref()))
             .await
         {
             Ok(Ok(password)) => (password, None),
@@ -2226,14 +2232,9 @@ pub async fn open(
         }
     };
 
-    // Whoever gives up on the connection closes it: the set stops its task when it is dropped
-    let mut opening = JoinSet::new();
-    let session = Session::open_in(connection.target, password, access, schema);
-    opening.spawn_on(session, &runtime.tokio);
-    opening
-        .join_next()
+    let session = Session::open_in(connection.target, password, access, schema, tunnel);
+    abandonable(&runtime, session)
         .await
-        .and_then(Result::ok)
         .unwrap_or_else(|| {
             Err(DbError {
                 message: "the connection task stopped".to_string(),
@@ -2246,6 +2247,39 @@ pub async fn open(
             connection_lost: true,
             ..error
         })
+}
+
+// Whoever gives up on the work ends it: the set stops its task when it is dropped
+async fn abandonable<T: Send + 'static>(
+    runtime: &Runtime,
+    work: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let mut working = JoinSet::new();
+    working.spawn_on(work, &runtime.tokio);
+
+    working.join_next().await.and_then(Result::ok)
+}
+
+pub async fn tunnel(runtime: &Runtime, link: Link) -> Result<Tunnel, SshError> {
+    let tool = runtime.ssh.clone();
+    let keyring = runtime.keyring.clone();
+    let opening = async move { link.tunnel(&tool, &keyring).await };
+
+    abandonable(runtime, opening).await.unwrap_or_else(|| {
+        Err(SshError {
+            step: Step::HostKey,
+            text: "the connection task stopped".to_string(),
+        })
+    })
+}
+
+// Without a code, like a server that can not be reached
+fn ssh_lost(error: SshError) -> DbError {
+    DbError {
+        message: error.text,
+        connection_lost: true,
+        ..DbError::default()
+    }
 }
 
 pub fn engine_label(engine: Engine) -> &'static str {

@@ -4901,6 +4901,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -7886,6 +7887,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-link 0.101.0",
@@ -8309,6 +8311,7 @@ dependencies = [
  "csv",
  "directories",
  "futures-util",
+ "glob",
  "gpui-kit",
  "hex",
  "jiff 1.1.1",
@@ -8316,6 +8319,7 @@ dependencies = [
  "keyring-core",
  "lsp-types",
  "mysql_async",
+ "nix",
  "nucleo-matcher",
  "percent-encoding",
  "quick-xml 0.41.0",

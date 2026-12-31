@@ -13,5 +13,6 @@ pub mod project;
 pub mod secrets;
 pub mod settings;
 pub mod split;
+pub mod ssh;
 pub mod text;
 pub mod value;

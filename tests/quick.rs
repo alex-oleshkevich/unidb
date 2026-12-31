@@ -79,7 +79,7 @@ fn holds(dir: &Path, text: &str) -> bool {
 // THEN the remote one is production and read-only, the other two are local and writable
 #[test]
 fn a_remote_address_starts_read_only() {
-    let kind = |address: &str| Opened::quick(address).unwrap().connections[0].kind;
+    let kind = |address: &str| Opened::quick(address, None).unwrap().connections[0].kind;
 
     assert_eq!(kind(ADDRESS), ConnectionKind::Production);
     assert_eq!(kind(ADDRESS).default_access(), Access::ReadOnly);
@@ -95,7 +95,7 @@ fn a_remote_address_starts_read_only() {
 // THEN the first two share a scratchpad and the third has its own
 #[test]
 fn an_address_keeps_its_scratchpad() {
-    let scratchpad = |address: &str| Opened::quick(address).unwrap().scratchpad;
+    let scratchpad = |address: &str| Opened::quick(address, None).unwrap().scratchpad;
 
     assert_eq!(scratchpad(&with_password()), scratchpad(ADDRESS));
     assert_ne!(
@@ -110,7 +110,7 @@ fn an_address_keeps_its_scratchpad() {
 // THEN the path is absolute
 #[test]
 fn certificate_paths_do_not_depend_on_the_folder() {
-    let opened = Opened::quick(&format!("{ADDRESS}?sslrootcert=ca.pem")).unwrap();
+    let opened = Opened::quick(&format!("{ADDRESS}?sslrootcert=ca.pem"), None).unwrap();
 
     let Target::Postgres(server) = &opened.connections[0].target else {
         unreachable!();
@@ -132,7 +132,7 @@ fn saving_to_a_project_writes_no_password() {
     let data = tempfile::tempdir().unwrap();
     let local = Local::at(data.path());
     let keyring = Memory::default();
-    let opened = Opened::quick(&with_password()).unwrap();
+    let opened = Opened::quick(&with_password(), None).unwrap();
     let connection = &opened.connections[0];
 
     let refused = save_to_project(
@@ -142,6 +142,7 @@ fn saving_to_a_project_writes_no_password() {
         connection,
         Access::Write,
         &Login::of(connection, opened.password.clone()),
+        Ok(None),
     );
 
     assert_eq!(refused.unwrap(), None);
@@ -150,7 +151,7 @@ fn saving_to_a_project_writes_no_password() {
     let state = local.read().unwrap();
     let project_id = &state.projects[0].project_id;
     assert_eq!(state.access(project_id, connection), Access::Write);
-    let stored = keyring.get(&project.connections()[0].keyring_account());
+    let stored = keyring.get(&project.connections()[0].keyring_account(None));
     assert_eq!(stored.unwrap().unwrap().expose_secret(), PASSWORD);
     assert!(!holds(root.path(), PASSWORD));
     assert!(!holds(data.path(), PASSWORD));
@@ -164,7 +165,7 @@ fn saving_to_a_project_writes_no_password() {
 fn a_missing_keyring_still_saves_the_connection() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let opened = Opened::quick(&with_password()).unwrap();
+    let opened = Opened::quick(&with_password(), None).unwrap();
     let connection = &opened.connections[0];
 
     let refused = save_to_project(
@@ -174,6 +175,7 @@ fn a_missing_keyring_still_saves_the_connection() {
         connection,
         Access::ReadOnly,
         &Login::of(connection, opened.password.clone()),
+        Ok(None),
     );
 
     assert_eq!(refused.unwrap(), Some(SecretError::NoService));
@@ -192,13 +194,13 @@ fn a_changed_kind_keeps_the_password() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let keyring = Memory::default();
-    let mut connection = Opened::quick(ADDRESS).unwrap().connections.remove(0);
-    let production = connection.keyring_account();
+    let mut connection = Opened::quick(ADDRESS, None).unwrap().connections.remove(0);
+    let production = connection.keyring_account(None);
     keyring.set(&production, &PASSWORD.into()).unwrap();
     let login = Login::of(&connection, None);
 
     connection.kind = ConnectionKind::Staging;
-    let found = login.password(&keyring).unwrap().unwrap();
+    let found = login.password(&keyring, None).unwrap().unwrap();
     assert_eq!(found.expose_secret(), PASSWORD);
     let refused = save_to_project(
         root.path(),
@@ -207,10 +209,11 @@ fn a_changed_kind_keeps_the_password() {
         &connection,
         Access::ReadOnly,
         &login,
+        Ok(None),
     );
 
     assert_eq!(refused.unwrap(), None);
-    for account in [production, connection.keyring_account()] {
+    for account in [production, connection.keyring_account(None)] {
         let stored = keyring.get(&account).unwrap().unwrap();
         assert_eq!(stored.expose_secret(), PASSWORD, "{account}");
     }

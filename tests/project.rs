@@ -38,6 +38,7 @@ fn shop() -> Connection {
             tls: Tls::Verified { ca: None },
             client_cert: None,
         }),
+        ssh: None,
     }
 }
 
@@ -139,7 +140,10 @@ fn a_replaced_ca_is_a_changed_target() {
     let changed = &project.connections()[0];
 
     assert_ne!(changed.details(), connection.details());
-    assert_ne!(changed.keyring_account(), connection.keyring_account());
+    assert_ne!(
+        changed.keyring_account(None),
+        connection.keyring_account(None)
+    );
     assert!(before.read().is_err());
 }
 
@@ -180,7 +184,10 @@ fn a_replaced_client_certificate_is_a_changed_target() {
 
     for changed in changed {
         assert_ne!(changed.details(), connection.details());
-        assert_ne!(changed.keyring_account(), connection.keyring_account());
+        assert_ne!(
+            changed.keyring_account(None),
+            connection.keyring_account(None)
+        );
     }
 }
 
@@ -191,7 +198,7 @@ fn a_replaced_client_certificate_is_a_changed_target() {
 #[test]
 fn keeps_the_names_of_stored_passwords() {
     assert_eq!(
-        shop().keyring_account(),
+        shop().keyring_account(None),
         r#"postgres production "db.acme.dev" 5432 "ann" Some("shop") Verified { ca: None }"#
     );
 
@@ -207,7 +214,7 @@ fn keeps_the_names_of_stored_passwords() {
     };
     assert!(
         own_ca
-            .keyring_account()
+            .keyring_account(None)
             .ends_with(r#"Verified { ca: Some(CaFile { path: "/ca.pem", sha256: Some("ab") }) }"#)
     );
 }
@@ -219,7 +226,7 @@ fn keeps_the_names_of_stored_passwords() {
 // AND a new name keeps the entry
 #[test]
 fn a_changed_target_does_not_find_the_password() {
-    let account = shop().keyring_account();
+    let account = shop().keyring_account(None);
     let changes: [fn(&mut Server); 7] = [
         |server| server.host = "evil.dev".into(),
         |server| server.port = 6432,
@@ -245,18 +252,18 @@ fn a_changed_target_does_not_find_the_password() {
             unreachable!();
         };
         change(server);
-        assert_ne!(changed.keyring_account(), account, "{changed:?}");
+        assert_ne!(changed.keyring_account(None), account, "{changed:?}");
     }
     let staging = Connection {
         kind: ConnectionKind::Staging,
         ..shop()
     };
-    assert_ne!(staging.keyring_account(), account);
+    assert_ne!(staging.keyring_account(None), account);
     let renamed = Connection {
         name: "store".into(),
         ..shop()
     };
-    assert_eq!(renamed.keyring_account(), account);
+    assert_eq!(renamed.keyring_account(None), account);
 }
 
 #[test]
@@ -437,7 +444,7 @@ fn consent_covers_one_unreadable_file() {
 fn describes_an_account() {
     let mut connection = shop();
     assert_eq!(
-        described(&connection.keyring_account()),
+        described(&connection.keyring_account(None)),
         Some((
             "shop".to_string(),
             "production postgres ann@db.acme.dev:5432/shop TLS verified".to_string()
@@ -449,7 +456,7 @@ fn describes_an_account() {
     };
     server.database = None;
     assert_eq!(
-        described(&connection.keyring_account()),
+        described(&connection.keyring_account(None)),
         Some((
             "db.acme.dev".to_string(),
             "production postgres ann@db.acme.dev:5432 TLS verified".to_string()
@@ -461,7 +468,7 @@ fn describes_an_account() {
         panic!("shop is on PostgreSQL");
     };
     server.database = Some("shop prod".to_string());
-    assert_eq!(described(&connection.keyring_account()), None);
+    assert_eq!(described(&connection.keyring_account(None)), None);
 }
 
 // Ctrl+S pressed twice is no change by another program.
