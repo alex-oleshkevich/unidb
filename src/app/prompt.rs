@@ -91,6 +91,7 @@ impl Render for ThemedPrompt {
 
         div()
             .size_full()
+            .occlude()
             .absolute()
             .top_0()
             .left_0()

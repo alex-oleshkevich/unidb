@@ -4,7 +4,7 @@ pub mod catalog;
 pub mod completion;
 pub mod db;
 pub mod export;
-mod files;
+pub mod files;
 pub mod filter;
 pub mod local;
 pub mod project;

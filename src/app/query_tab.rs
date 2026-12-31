@@ -42,9 +42,8 @@ use super::{CopyCell, RunAll, RunCurrent, RunStatement, Runtime, SaveQuery};
 use crate::completion::{matched, table_fix};
 use crate::db::{Access, DbError, End, Engine, Event, LongValues, MAX_RESULT_LONG_BYTES, Session};
 use crate::export::{Format, Options};
-use crate::project::{
-    Connection, ConnectionKind, MAX_QUERY_MEGABYTES, replace_capped, replace_file,
-};
+use crate::files::{self, OnDisk};
+use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, NewestFile, save_query};
 use crate::secrets::Login;
 use crate::split::{statement_at, statements};
 use crate::text;
@@ -91,6 +90,12 @@ pub struct QueryTab {
     editor: Entity<EditorState>,
     saved: SharedString,
     is_dirty: bool,
+    scratchpad: Option<NewestFile>,
+    // Writes on their way: the file can still change under a tab that matches it
+    in_flight: usize,
+    // Of the scratchpad: writes started, and the newest one in the file
+    writes: u64,
+    landed: u64,
     needs_approval: bool,
     notice: Option<SharedString>,
     results: Vec<ResultPane>,
@@ -148,15 +153,11 @@ impl QueryTab {
             }
         })
         .detach();
-        cx.subscribe_in(
-            &editor,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.changed(window, cx);
-                }
-            },
-        )
+        cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.changed(cx);
+            }
+        })
         .detach();
         let output = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -194,6 +195,10 @@ impl QueryTab {
             saved: editor.read(cx).value(),
             editor,
             is_dirty: false,
+            scratchpad: None,
+            writes: 0,
+            in_flight: 0,
+            landed: 0,
             needs_approval: entry.is_changed(),
             notice: None,
             results: Vec::new(),
@@ -217,8 +222,13 @@ impl QueryTab {
         }
     }
 
+    // The file of a scratchpad has not the typed text, or a write on its way may still change it
+    pub fn needs_write(&self) -> bool {
+        (self.is_dirty || self.in_flight > 0) && matches!(self.source, Source::Scratchpad(_))
+    }
+
     pub fn is_dirty(&self) -> bool {
-        self.is_dirty && !matches!(self.source, Source::Scratchpad(_))
+        (self.is_dirty || self.in_flight > 0) && !matches!(self.source, Source::Scratchpad(_))
     }
 
     fn notify_error(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -226,7 +236,7 @@ impl QueryTab {
         cx.notify();
     }
 
-    fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn changed(&mut self, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, _| {
             if let Some(diagnostics) = editor.diagnostics_mut() {
                 diagnostics.clear();
@@ -244,46 +254,68 @@ impl QueryTab {
             self.is_dirty = is_dirty;
             cx.notify();
         }
-        if is_dirty && matches!(self.source, Source::Scratchpad(_)) {
-            self._autosave = Some(cx.spawn_in(window, async move |this, cx| {
+        self.autosave(cx);
+    }
+
+    fn autosave(&mut self, cx: &mut Context<Self>) {
+        if self.is_dirty && matches!(self.source, Source::Scratchpad(_)) {
+            self._autosave = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(AUTOSAVE).await;
-                this.update_in(cx, |this, window, cx| this.save(window, cx))
-                    .ok();
+                this.update(cx, |this, cx| {
+                    if let Some(work) = this.write_scratchpad(cx) {
+                        work.detach();
+                    }
+                })
+                .ok();
             }));
         }
     }
 
     // False for a tab that has no file yet
-    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let (path, checks_disk) = match &self.source {
+    pub fn save(&mut self, closes: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.write(None, closes, window, cx)
+    }
+
+    // Replaces only what the tab has read, or what the user agreed to lose
+    fn write(
+        &mut self,
+        agreed: Option<OnDisk>,
+        closes: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let path = match &self.source {
             Source::Untitled => return false,
-            Source::File(path) => (path.clone(), true),
-            Source::Scratchpad(path) => (path.clone(), false),
+            Source::File(path) => path.clone(),
+            Source::Scratchpad(_) => {
+                self.save_scratchpad(closes, window, cx);
+                return true;
+            }
         };
 
         let text = self.editor.read(cx).value();
         let before = self.saved.clone();
         let written = text.clone();
-        let work = cx.background_spawn(async move {
-            if !checks_disk {
-                return replace_file(&path, &written).map(|()| true);
-            }
-            if has_changed(&path, &before) {
-                return Ok(false);
-            }
-            replace_capped(&path, &written, MAX_QUERY_MEGABYTES).map(|()| true)
-        });
+        let work = cx
+            .background_spawn(async move { save_query(&path, &written, &before, agreed.as_ref()) });
+        self.in_flight += 1;
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(false) => this.ask_overwrite(window, cx),
-                Ok(true) => {
-                    this.is_dirty = this.editor.read(cx).value() != text;
-                    this.saved = text;
-                    this.notice = None;
-                    cx.notify();
+            this.update_in(cx, |this, window, cx| {
+                this.in_flight -= 1;
+                match result {
+                    Ok(Some(disk)) => this.ask_overwrite(disk, closes, window, cx),
+                    Ok(None) => {
+                        this.is_dirty = this.editor.read(cx).value() != text;
+                        this.saved = text;
+                        this.notice = None;
+                        if closes && !this.is_dirty() {
+                            this.close(window, cx);
+                        }
+                    }
+                    Err(error) => this.notify_error(format!("{error:#}"), cx),
                 }
-                Err(error) => this.notify_error(format!("{error:#}"), cx),
+                cx.notify();
             })
             .ok();
         })
@@ -292,66 +324,149 @@ impl QueryTab {
         true
     }
 
-    fn ask_overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Source::File(path) = &self.source else {
-            return;
-        };
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = self.shell.clone();
+        let tab_id = cx.entity_id();
+        // The window reads this tab while it closes it
+        window.defer(cx, move |window, cx| {
+            shell
+                .update(cx, |shell, cx| shell.remove_saved(tab_id, window, cx))
+                .ok();
+        });
+    }
 
-        let path = path.clone();
+    fn ask_overwrite(
+        &mut self,
+        disk: OnDisk,
+        closes: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_prompt() {
+            return;
+        }
+
+        self.close_menu(window, cx);
+        let mut buttons = vec![PromptButton::ok("Overwrite")];
+        let detail = match &disk {
+            OnDisk::Unreadable { error, .. } => Some(format!("The file can not be read: {error}")),
+            OnDisk::Text(_) | OnDisk::Gone => {
+                buttons.push(PromptButton::new("Reload"));
+                None
+            }
+        };
+        let cancel = buttons.len();
+        buttons.push(PromptButton::cancel("Cancel"));
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("{} changed on disk", self.title),
-            None,
-            &[
-                PromptButton::ok("Overwrite"),
-                PromptButton::new("Reload"),
-                PromptButton::cancel("Cancel"),
-            ],
+            detail.as_deref(),
+            &buttons,
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
-            if !matches!(answer, Ok(0 | 1)) {
-                return;
-            }
-
-            let disk = cx
-                .background_spawn(async move { std::fs::read_to_string(path) })
-                .await;
-            this.update_in(cx, |this, window, cx| match disk {
-                Ok(disk) => {
-                    this.saved = disk.clone().into();
-                    if answer == Ok(0) {
-                        this.save(window, cx);
-                    } else {
-                        this.editor
-                            .update(cx, |editor, cx| editor.set_value(disk, window, cx));
-                        this.changed(window, cx);
-                    }
+            this.update_in(cx, |this, window, cx| match (answer, disk) {
+                (Ok(0), disk) => {
+                    this.write(Some(disk), closes, window, cx);
                 }
-                Err(error) => this.notify_error(error.to_string(), cx),
+                (Ok(answer), OnDisk::Text(_)) if answer != cancel => this.reload(window, cx),
+                _ => {}
             })
             .ok();
         })
         .detach();
     }
 
-    // Before the tab goes away: a late background write would be lost with the program
-    pub fn flush(&mut self, cx: &App) -> anyhow::Result<()> {
-        if !self.is_dirty {
-            return Ok(());
+    // The file may have changed once more while the question was open
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Source::File(path) = &self.source else {
+            return;
+        };
+        let path = path.clone();
+        let before = self.editor.read(cx).value();
+        let work = cx.background_spawn(async move { files::read_text(&path, MAX_QUERY_MEGABYTES) });
+        cx.spawn_in(window, async move |this, cx| {
+            let text = work.await;
+            this.update_in(cx, |this, window, cx| match text {
+                // Typed after the answer, which did not cover it
+                Ok(text) if this.editor.read(cx).value() != before => {
+                    this.ask_overwrite(OnDisk::Text(text), false, window, cx);
+                }
+                Ok(text) => {
+                    this.saved = text.clone().into();
+                    this.editor
+                        .update(cx, |editor, cx| editor.set_value(text, window, cx));
+                    this.changed(cx);
+                }
+                Err(error) => this.notify_error(format!("cannot reload: {error}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn save_scratchpad(&mut self, closes: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(work) = self.write_scratchpad(cx) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let is_written = work.await;
+            this.update_in(cx, |this, window, cx| {
+                if closes && is_written && !this.needs_write() {
+                    this.close(window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // None when the file has the text already; the answer is false when it could not be written
+    pub fn write_scratchpad(&mut self, cx: &mut Context<Self>) -> Option<Task<bool>> {
+        let Source::Scratchpad(path) = &self.source else {
+            return None;
+        };
+        if !self.needs_write() {
+            return None;
         }
 
+        let file = self
+            .scratchpad
+            .get_or_insert_with(|| NewestFile::new(path.clone()))
+            .clone();
+        // This write has all the text a waiting autosave would bring
+        self._autosave = None;
+        self.writes += 1;
+        self.in_flight += 1;
+        let number = self.writes;
         let text = self.editor.read(cx).value();
-        match &self.source {
-            Source::Untitled => return Ok(()),
-            Source::File(path) => replace_unchanged(path, &self.saved, &text)?,
-            Source::Scratchpad(path) => replace_file(path, &text)?,
-        }
-        self.saved = text;
-        self.is_dirty = false;
+        let written = text.clone();
+        let work = cx.background_spawn(async move { file.write(number, &written) });
 
-        Ok(())
+        Some(cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let is_written = result.is_ok();
+            this.update(cx, |this, cx| {
+                this.in_flight -= 1;
+                match result {
+                    Ok(true) if number > this.landed => {
+                        this.landed = number;
+                        this.is_dirty = this.editor.read(cx).value() != text;
+                        this.saved = text;
+                        this.notice = None;
+                        // An undo during the write left the tab without a save of its own
+                        this.autosave(cx);
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(error) => this.notify_error(format!("{error:#}"), cx),
+                }
+            })
+            .ok();
+
+            is_written
+        }))
     }
 
     pub fn saved_as(&mut self, path: PathBuf, text: SharedString, cx: &mut Context<Self>) {
@@ -1738,18 +1853,6 @@ pub fn file_title(path: &Path) -> SharedString {
         .to_string_lossy()
         .into_owned()
         .into()
-}
-
-fn replace_unchanged(path: &Path, before: &str, text: &str) -> anyhow::Result<()> {
-    if has_changed(path, before) {
-        anyhow::bail!("{} changed on disk", file_title(path));
-    }
-
-    replace_capped(path, text, MAX_QUERY_MEGABYTES)
-}
-
-fn has_changed(path: &Path, before: &str) -> bool {
-    std::fs::read_to_string(path).is_ok_and(|now| now != before)
 }
 
 fn cut(text: &str, ranges: Vec<Range<usize>>) -> Vec<Statement> {
