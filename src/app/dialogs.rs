@@ -208,6 +208,7 @@ pub struct Changed {
     // None for a connection never opened on this computer
     approved: Option<Vec<(String, String)>>,
     password: Entity<InputState>,
+    approve_focus: FocusHandle,
     scroll: ScrollHandle,
 }
 
@@ -229,7 +230,13 @@ impl Changed {
                 .masked(true)
                 .placeholder(format!("Password for {}", short(host, TITLE_CHARS)))
         });
-        password.update(cx, |password, cx| password.focus(window, cx));
+        let approve_focus = cx.focus_handle();
+        // A file has no password, and keys do not reach the dialog from a field that is not there
+        if connection.target.server().is_some() {
+            password.update(cx, |password, cx| password.focus(window, cx));
+        } else {
+            approve_focus.focus(window, cx);
+        }
         cx.subscribe(&password, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.approve(cx);
@@ -241,6 +248,7 @@ impl Changed {
             connection,
             approved: approval.map(|approval| approval.target.clone()),
             password,
+            approve_focus,
             scroll: ScrollHandle::new(),
         }
     }
@@ -393,6 +401,7 @@ impl Render for Changed {
                     )
                     .child(
                         normal(Button::new("approve"))
+                            .track_focus(&self.approve_focus)
                             .primary()
                             .label("Approve and connect")
                             .on_click(cx.listener(|this, _, _, cx| this.approve(cx))),
