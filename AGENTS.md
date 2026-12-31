@@ -63,6 +63,9 @@ change that hash.
 - A release is the `version` in `Cargo.toml` and `Cargo.lock`, tagged
   `v<version>` on `master`: the same workflow builds both archives and publishes the GitHub
   release. A `-` in the tag marks a prerelease.
+- A pull request shows screenshots of what it changes in the interface, from the `screenshots`
+  branch and with invented data only, or says that the interface stays the same. Its issue in
+  Denrei gets the evidence before Done.
 
 ## Performance
 
