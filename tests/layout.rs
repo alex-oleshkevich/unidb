@@ -58,3 +58,60 @@ fn a_broken_layout_is_an_error() {
 
     assert!(file.read(&dir.path().join("scratchpad.sql")).is_err());
 }
+
+// A slow write does not pass for the newest one.
+// GIVEN two layouts on their way to the file
+// WHEN the newer one lands first
+// THEN the older one says that it did not land, and the file has the newer one
+#[test]
+fn a_late_layout_tells_that_it_is_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = LayoutFile::new(dir.path().join("shop.json"));
+    let newer = Layout {
+        untitled: 2,
+        ..Layout::default()
+    };
+
+    assert!(file.write(2, &newer).unwrap());
+    assert!(!file.write(1, &Layout::default()).unwrap());
+
+    assert_eq!(
+        file.read(&dir.path().join("scratchpad.sql")).unwrap(),
+        newer
+    );
+}
+
+// An unreadable scratchpad is not opened as an empty one, which would write itself over it.
+// GIVEN a layout with the scratchpad before the active query, and Latin-1 bytes in its file
+// WHEN the layout is read
+// THEN only the query is there, still active, and the layout says why
+#[test]
+fn an_unreadable_scratchpad_stays_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let query = |place: Place| {
+        SavedTab::Query(SavedQuery {
+            connection_id: "till".into(),
+            place,
+            text: "".into(),
+            saved: None,
+            line: 0,
+            column: 0,
+        })
+    };
+    let untitled = query(Place::Untitled("Query 1".into()));
+    let layout = Layout {
+        tabs: vec![query(Place::Scratchpad), untitled.clone()],
+        active: 1,
+        ..Layout::default()
+    };
+    let file = LayoutFile::new(dir.path().join("shop.json"));
+    file.write(1, &layout).unwrap();
+    let scratchpad = dir.path().join("scratchpad.sql");
+    fs::write(&scratchpad, b"select 'caf\xe9'").unwrap();
+
+    let read = file.read(&scratchpad).unwrap();
+
+    assert_eq!(read.tabs, [untitled]);
+    assert_eq!(read.active, 0);
+    assert!(read.problem.unwrap().contains("not UTF-8"));
+}

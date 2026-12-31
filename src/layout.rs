@@ -17,6 +17,9 @@ pub struct Layout {
     pub untitled: usize,
     pub tree: SavedPanel,
     pub value: SavedPanel,
+    // What could not be brought back
+    #[serde(skip)]
+    pub problem: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -73,6 +76,7 @@ impl Default for Layout {
                 is_open: false,
                 size: 372.,
             },
+            problem: None,
         }
     }
 }
@@ -88,14 +92,15 @@ impl SavedTab {
 
 impl SavedQuery {
     // A file nobody changed here shows what it holds now; a lost one keeps its last text, unsaved
-    fn read(&mut self, scratchpad: &Path) {
+    fn read(&mut self, scratchpad: &Path) -> Result<(), String> {
         match &self.place {
             Place::Untitled(_) => {}
-            Place::Scratchpad => {
-                if let Ok(text) = std::fs::read_to_string(scratchpad) {
-                    self.text = text.into();
-                }
-            }
+            Place::Scratchpad => match OnDisk::read(scratchpad, MAX_QUERY_MEGABYTES) {
+                OnDisk::Text(text) => self.text = text.into(),
+                OnDisk::Gone => {}
+                // An empty tab would write itself over the file
+                OnDisk::Unreadable { error, .. } => return Err(error),
+            },
             Place::File(path) if self.saved.is_none() => {
                 match OnDisk::read(path, MAX_QUERY_MEGABYTES) {
                     OnDisk::Text(text) => self.text = text.into(),
@@ -104,6 +109,8 @@ impl SavedQuery {
             }
             Place::File(_) => {}
         }
+
+        Ok(())
     }
 }
 
@@ -132,19 +139,27 @@ impl LayoutFile {
         };
         let mut layout: Layout =
             serde_json::from_str(&text).context("cannot read the tabs of the last run")?;
-        for tab in &mut layout.tabs {
-            if let SavedTab::Query(query) = tab {
-                query.read(scratchpad);
+        for place in (0..layout.tabs.len()).rev() {
+            let SavedTab::Query(query) = &mut layout.tabs[place] else {
+                continue;
+            };
+            if let Err(error) = query.read(scratchpad) {
+                layout.problem = Some(format!("cannot open the scratchpad: {error}"));
+                layout.tabs.remove(place);
+                if place < layout.active {
+                    layout.active -= 1;
+                }
             }
         }
 
         Ok(layout)
     }
 
-    pub fn write(&self, number: u64, layout: &Layout) -> Result<()> {
+    // False when the file has a newer layout already
+    pub fn write(&self, number: u64, layout: &Layout) -> Result<bool> {
         let text = serde_json::to_string(layout)?;
         files::check_size(text.len(), MAX_MEGABYTES).context("cannot keep the tabs")?;
 
-        self.newest.write(number, &text).map(|_| ())
+        self.newest.write(number, &text)
     }
 }

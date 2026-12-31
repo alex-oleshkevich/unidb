@@ -1045,7 +1045,8 @@ fn a_setting_turns_the_restore_off(cx: &mut TestAppContext) {
 // A condition of the user is their SQL, and it does not run by itself.
 // GIVEN the table "items" open in a tab
 // WHEN the program starts again and the schema loads
-// THEN the tab waits with "Load rows", and a click on it reads the rows
+// THEN the tab waits with "Load rows", also after another tab closes over it
+// AND a click on it reads the rows
 #[gpui_kit::test]
 fn a_table_waits_for_the_user_after_a_restart(cx: &mut TestAppContext) {
     let mut opening = open(SQLITE_FILE, cx);
@@ -1061,6 +1062,10 @@ fn a_table_waits_for_the_user_after_a_restart(cx: &mut TestAppContext) {
     opening.wait_for_table("items", cx);
     opening.press("escape", cx);
 
+    assert!(opening.sees("Load rows", cx));
+    // A tab that closes over it does not ask for its rows either
+    opening.press("secondary-t", cx);
+    opening.press("secondary-w", cx);
     assert!(opening.sees("Load rows", cx));
     opening.with(cx, |window, cx| window.click("again", cx));
     assert!(!opening.sees("Load rows", cx));
