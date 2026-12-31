@@ -34,6 +34,7 @@ use super::cell_menu::{
 use super::controls::{menu_item, normal, segments, small, text_input};
 use super::exporter::{Asked, Exporter, Scope, Wanted};
 use super::grid::{Grid, GridView};
+use super::history_panel::HistoryPanel;
 use super::result::{Closed, Offer, ResultPane, RunState, Statement, grouped};
 use super::shell::{Entry, Shell};
 use super::suggest::{SharedCatalog, SqlCompletion, accept};
@@ -43,6 +44,7 @@ use crate::completion::{matched, table_fix};
 use crate::db::{Access, DbError, End, Engine, Event, LongValues, MAX_RESULT_LONG_BYTES, Session};
 use crate::export::{Format, Options};
 use crate::files::{self, OnDisk};
+use crate::history::{Command, Outcome, now};
 use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, NewestFile, save_query};
 use crate::secrets::Login;
 use crate::split::{statement_at, statements};
@@ -114,6 +116,9 @@ pub struct QueryTab {
     unlock_open: bool,
     unlock_name: Entity<InputState>,
     allow_focus: FocusHandle,
+    history: Entity<HistoryPanel>,
+    // The statement that runs now, kept until its result is known
+    sent: Option<Command>,
     _run: Option<Task<()>>,
     _output: Option<Task<()>>,
     _fix: Option<Task<()>>,
@@ -181,6 +186,17 @@ impl QueryTab {
             }
         })
         .detach();
+        cx.on_release(|this, cx| this.record_running(cx)).detach();
+        // The system can end the program without closing its windows first
+        cx.on_app_quit(|this, cx| {
+            this.record_running(cx);
+            let history = this.history.read(cx).history().clone();
+            let work = cx.background_spawn(async move { history.flush() });
+            async move {
+                work.await.ok();
+            }
+        })
+        .detach();
 
         Self {
             title: title.into(),
@@ -214,6 +230,8 @@ impl QueryTab {
             unlock_open: false,
             unlock_name,
             allow_focus: cx.focus_handle(),
+            history: entry.history.clone(),
+            sent: None,
             _run: None,
             _output: None,
             _fix: None,
@@ -500,6 +518,7 @@ impl QueryTab {
     }
 
     fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_running(cx);
         self.exporter.update(cx, Exporter::close);
         self.session = None;
         // Dropping the task stops its query, and a connection still opening is never stored
@@ -964,7 +983,36 @@ impl QueryTab {
         cx.notify();
     }
 
+    fn record(&mut self, outcome: Outcome, millis: u128, cx: &mut App) {
+        if let Some(command) = self.sent.take() {
+            let command = Command {
+                outcome,
+                millis,
+                ..command
+            };
+            self.history
+                .update(cx, |history, cx| history.record(command, cx));
+        }
+    }
+
+    // For a tab that lets go of its query: the end of it is never told
+    fn record_running(&mut self, cx: &mut App) {
+        let is_sent = |pane: &&ResultPane| matches!(pane.state, RunState::Running { .. });
+        let running = self.results.iter().find(is_sent);
+        let millis = running.map_or(0, |pane| elapsed(&pane.state));
+        self.record(Outcome::Stopped, millis, cx);
+    }
+
     fn begin(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.sent = Some(Command {
+            connection_id: self.connection.connection_id.clone(),
+            connection_name: self.connection.name.clone(),
+            is_production: self.connection.kind == ConnectionKind::Production,
+            at: now(),
+            millis: 0,
+            outcome: Outcome::Stopped,
+            sql: self.results[index].statement.sql.clone(),
+        });
         self.shown = index;
         self.results[index].state = RunState::Running {
             since: Instant::now(),
@@ -997,9 +1045,9 @@ impl QueryTab {
                     Some(control) if pane.loads_all && has_room => control.more(),
                     _ => {
                         pane.loads_all = false;
-                        pane.state = RunState::AtLimit {
-                            millis: elapsed(&pane.state),
-                        };
+                        let millis = elapsed(&pane.state);
+                        pane.state = RunState::AtLimit { millis };
+                        self.record(Outcome::Done, millis, cx);
                         self.refresh_output(window, cx);
                     }
                 }
@@ -1027,6 +1075,11 @@ impl QueryTab {
         pane.grid
             .update(cx, |grid, _| grid.delegate_mut().is_done = true);
         let millis = elapsed(&pane.state);
+        let outcome = match &end {
+            End::Complete { .. } | End::Stopped => Outcome::Done,
+            End::Cancelled => Outcome::Stopped,
+            End::Failed(_) => Outcome::Failed,
+        };
         if let End::Failed(error) = &end {
             // The offers under an error are drawn with it, not in the text views
             self.view = View::Rows;
@@ -1053,6 +1106,7 @@ impl QueryTab {
             },
             end => RunState::Finished { end, millis },
         };
+        self.record(outcome, millis, cx);
         self.find_rename(cx);
         self.refresh_output(window, cx);
         cx.notify();
