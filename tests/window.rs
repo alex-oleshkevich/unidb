@@ -3182,3 +3182,29 @@ fn a_test_tells_the_failed_step(cx: &mut TestAppContext) {
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("IDENTIFICATION HAS CHANGED"), "{said:?}");
 }
+
+// What happens behind a question of ssh does not take the keyboard from it.
+// GIVEN a server behind "bastion" that wants a password, and a query on the screen
+// WHEN ssh asks, the user opens another query behind the question, and types the password
+// THEN the password reaches ssh, the server is online, and no query has it
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_question_of_ssh_keeps_the_focus(cx: &mut TestAppContext) {
+    let lab = Lab::with("PubkeyAuthentication no");
+    let opening = open_through(&lab, cx);
+    wait_until("no question", || {
+        opening.with(cx, |window, _| window.try_find("ssh-text").is_some())
+    });
+
+    opening.press("secondary-t", cx);
+    opening.press("secondary-p", cx);
+    opening.with(cx, |window, cx| window.input("test", cx));
+    opening.press("enter", cx);
+
+    wait_until("still asking", || {
+        opening.with(cx, |window, _| window.try_find("ssh-text").is_none())
+    });
+    wait_until("not online", || opening.is_online(cx));
+    opening.with(cx, |window, cx| window.input("select 2", cx));
+    assert_eq!(opening.text(cx).as_deref(), Some("select 2"));
+}

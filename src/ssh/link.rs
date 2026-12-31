@@ -19,14 +19,10 @@ struct Inner {
     asks: Option<Asks>,
     // Given in the form, or typed when `ssh` asked
     secret: Mutex<Option<Password>>,
-    slot: tokio::sync::Mutex<Slot>,
+    tunnel: Mutex<Option<Tunnel>>,
+    // Held while connecting, so that a second caller waits for the same tunnel
+    failure: tokio::sync::Mutex<Option<SshError>>,
     attempts: AtomicU64,
-}
-
-#[derive(Default)]
-struct Slot {
-    tunnel: Option<Tunnel>,
-    failure: Option<SshError>,
 }
 
 impl fmt::Debug for Link {
@@ -47,7 +43,8 @@ impl Link {
             about: about.into(),
             asks,
             secret: Mutex::new(secret),
-            slot: Default::default(),
+            tunnel: Mutex::new(None),
+            failure: Default::default(),
             attempts: AtomicU64::new(0),
         }))
     }
@@ -66,11 +63,10 @@ impl Link {
         keyring: &Arc<dyn Keyring>,
     ) -> Result<Tunnel, SshError> {
         let seen = self.0.attempts.load(Ordering::SeqCst);
-        // Held while connecting, so that a second caller waits for the same tunnel
-        let mut slot = self.0.slot.lock().await;
-        if let Some(tunnel) = &slot.tunnel {
+        let mut last_failure = self.0.failure.lock().await;
+        if let Some(tunnel) = self.current() {
             return match tunnel.broken() {
-                None => Ok(tunnel.clone()),
+                None => Ok(tunnel),
                 Some(text) => Err(SshError {
                     step: Step::HostKey,
                     text,
@@ -79,7 +75,7 @@ impl Link {
         }
         // Another caller has failed while this one waited, and nobody is asked twice
         if self.0.attempts.load(Ordering::SeqCst) != seen
-            && let Some(failure) = &slot.failure
+            && let Some(failure) = &*last_failure
         {
             return Err(failure.clone());
         }
@@ -88,12 +84,12 @@ impl Link {
         self.0.attempts.fetch_add(1, Ordering::SeqCst);
         match opened {
             Ok(tunnel) => {
-                slot.failure = None;
-                slot.tunnel = Some(tunnel.clone());
+                *last_failure = None;
+                *self.lock_tunnel() = Some(tunnel.clone());
                 Ok(tunnel)
             }
             Err(error) => {
-                slot.failure = Some(error.clone());
+                *last_failure = Some(error.clone());
                 Err(error)
             }
         }
@@ -133,16 +129,18 @@ impl Link {
             .flatten()
     }
 
+    fn lock_tunnel(&self) -> std::sync::MutexGuard<'_, Option<Tunnel>> {
+        self.0.tunnel.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     // The open tunnel, without waiting for one
     pub fn current(&self) -> Option<Tunnel> {
-        self.0.slot.try_lock().ok()?.tunnel.clone()
+        self.lock_tunnel().clone()
     }
 
     // Asked for by the user: the next session opens a new tunnel in place of a broken one
     pub fn retry(&self) {
-        // Taken only while a new one is being opened
-        if let Ok(mut slot) = self.0.slot.try_lock() {
-            slot.tunnel.take_if(|tunnel| tunnel.broken().is_some());
-        }
+        self.lock_tunnel()
+            .take_if(|tunnel| tunnel.broken().is_some());
     }
 }

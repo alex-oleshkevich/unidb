@@ -189,6 +189,12 @@ struct Tight {
     tree_comes_back: bool,
 }
 
+struct Asked {
+    dialog: Entity<SshQuestion>,
+    focus_before: FocusHandle,
+    _subscription: Subscription,
+}
+
 pub struct Shell {
     name: SharedString,
     pub settings: Entity<Settings>,
@@ -201,7 +207,7 @@ pub struct Shell {
     overlay: Option<(Overlay, Subscription)>,
     focus_before: Option<FocusHandle>,
     // Above everything else: `ssh` waits for the answer
-    question: Option<(Entity<SshQuestion>, Subscription, Option<FocusHandle>)>,
+    question: Option<Asked>,
     asks: Asks,
     // The login was refused while something else had the window
     waits_to_ask: bool,
@@ -338,7 +344,7 @@ impl Shell {
             .detach();
         // A closed question gives the focus back to a place that may be hidden by now
         cx.on_focus_lost(window, |this, window, cx| {
-            if this.overlay.is_none() && !window.has_active_prompt() {
+            if !this.has_dialog() && !window.has_active_prompt() {
                 this.focus_tab(window, cx);
                 window.defer(cx, |window, _| window.refresh());
             }
@@ -806,7 +812,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.close_menu(window, cx);
-        let before = window.focused(cx);
+        let focus_before = window.focused(cx).unwrap_or(self.focus.clone());
         let dialog = cx.new(|cx| SshQuestion::new(question, window, cx));
         let mut answered = Some(answered);
         let subscription = cx.subscribe(&dialog, move |_, _, answer: &Option<Password>, _| {
@@ -814,13 +820,20 @@ impl Shell {
                 let _ = answered.send(answer.clone());
             }
         });
-        self.question = Some((dialog, subscription, before));
+        self.question = Some(Asked {
+            dialog,
+            focus_before,
+            _subscription: subscription,
+        });
         cx.notify();
     }
 
     fn close_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, _, before)) = self.question.take() {
-            before.unwrap_or(self.focus.clone()).focus(window, cx);
+        if let Some(question) = self.question.take() {
+            question.focus_before.focus(window, cx);
+        }
+        if self.overlay.is_none() {
+            self.ask_waiting(window, cx);
         }
         cx.notify();
     }
@@ -881,9 +894,13 @@ impl Shell {
         }
     }
 
+    fn has_dialog(&self) -> bool {
+        self.overlay.is_some() || self.question.is_some()
+    }
+
     // None while a dialog is open: what is typed in it, or waits for it, is not lost to another one
     fn make_way(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
-        if self.overlay.is_some() {
+        if self.has_dialog() {
             return None;
         }
 
@@ -919,10 +936,11 @@ impl Shell {
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = None;
-        self.focus_before
-            .take()
-            .unwrap_or(self.focus.clone())
-            .focus(window, cx);
+        let before = self.focus_before.take().unwrap_or(self.focus.clone());
+        match &mut self.question {
+            Some(question) => question.focus_before = before,
+            None => before.focus(window, cx),
+        }
         self.ask_waiting(window, cx);
         cx.notify();
     }
@@ -941,7 +959,7 @@ impl Shell {
         cx: &mut Context<Self>,
         focus: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
     ) {
-        let is_dialog_open = self.overlay.is_some() || window.has_active_prompt();
+        let is_dialog_open = self.has_dialog() || window.has_active_prompt();
         let in_dialog = window.focused(cx);
         focus(self, window, cx);
         if !is_dialog_open {
@@ -950,6 +968,8 @@ impl Shell {
 
         if self.overlay.is_some() {
             self.focus_before = window.focused(cx);
+        } else if let (Some(question), Some(focused)) = (&mut self.question, window.focused(cx)) {
+            question.focus_before = focused;
         }
         match in_dialog {
             Some(in_dialog) => in_dialog.focus(window, cx),
@@ -1017,7 +1037,7 @@ impl Shell {
         if matches!(self.overlay, Some((Overlay::SignIn(_), _))) {
             return;
         }
-        if self.overlay.is_some() || window.has_active_prompt() {
+        if self.has_dialog() || window.has_active_prompt() {
             self.waits_to_ask = true;
             return;
         }
@@ -1739,7 +1759,7 @@ impl Shell {
     }
 
     fn toggle_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() {
+        if self.has_dialog() {
             return;
         }
         if self.left == LeftPanel::History || !self.workbench.read(cx).panels().left.open {
@@ -1996,9 +2016,10 @@ impl Shell {
             Side::Left | Side::Bottom => &self.left_focus,
         };
         // Behind a dialog, it is where the focus goes when the dialog closes
-        let focused = match &self.overlay {
-            Some(_) => self.focus_before.clone(),
-            None => window.focused(cx),
+        let focused = match (&self.overlay, &self.question) {
+            (Some(_), _) => self.focus_before.clone(),
+            (None, Some(question)) => Some(question.focus_before.clone()),
+            (None, None) => window.focused(cx),
         };
         let has_focus = focused.is_some_and(|focused| panel.contains(&focused, window));
         self.workbench
@@ -2492,7 +2513,7 @@ impl Shell {
 
     // Tab indents in the editor, so the keyboard needs another way out of it
     fn next_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() {
+        if self.has_dialog() {
             return;
         }
 
@@ -3522,7 +3543,7 @@ impl Render for Shell {
                     })
                     .child(view)
             }))
-            .children(self.question.as_ref().map(|(dialog, _, _)| {
+            .children(self.question.as_ref().map(|question| {
                 h_flex()
                     .absolute()
                     .inset_0()
@@ -3530,7 +3551,7 @@ impl Render for Shell {
                     .items_center()
                     .p(px(16.))
                     .occlude()
-                    .child(dialog.clone())
+                    .child(question.dialog.clone())
             }))
             .when_some(self.frame_stats.clone(), |root, stats| {
                 root.child(
