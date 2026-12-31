@@ -17,6 +17,7 @@ const MAX_SQL_BYTES: usize = 1024 * 1024;
 const MAX_COMMANDS: i64 = 10_000;
 const MAX_TOTAL_BYTES: i64 = 50 * 1024 * 1024;
 const MAX_RECENT: i64 = 1_000;
+const MAX_WAITING: usize = 1_000;
 const MAX_NAME_CHARS: usize = 200;
 const HEAD_CHARS: i64 = 300;
 const DAY: i64 = 24 * 60 * 60 * 1_000;
@@ -24,7 +25,7 @@ const DAY: i64 = 24 * 60 * 60 * 1_000;
 const PATIENCE: Duration = Duration::from_secs(5);
 
 const TABLE: &str = "create table if not exists commands (
-    command_id integer primary key,
+    command_id integer primary key autoincrement,
     project_id text not null,
     connection_id text not null,
     connection_name text not null,
@@ -155,14 +156,21 @@ impl History {
             return Ok(false);
         }
 
-        self.with(|db, settings| {
+        let stored = self.with(|db, settings| {
             for command in &commands {
                 self.insert(db, settings, command)?;
             }
             prune(db, settings)
-        })?;
+        });
+        if stored.is_err() {
+            // They wait for the next write
+            let mut queue = lock(&self.queue);
+            queue.splice(0..0, commands);
+            let left_out = queue.len().saturating_sub(MAX_WAITING);
+            queue.drain(..left_out);
+        }
 
-        Ok(true)
+        stored.map(|()| true)
     }
 
     fn insert(
@@ -389,6 +397,7 @@ fn has_password(sql: &str, scan: &mut Scan, engine: Engine) -> bool {
     let mut first = None;
     let mut has_secret = false;
     let mut has_string = false;
+    let mut has_number = false;
     // Only symbols stand between a secret word and this place, as in "password = ("
     let mut follows_secret = false;
 
@@ -416,13 +425,18 @@ fn has_password(sql: &str, scan: &mut Scan, engine: Engine) -> bool {
         }
         follows_secret = names_secret(text);
         has_secret |= follows_secret;
-        has_string |= is_value && !text.starts_with(|first: char| first.is_ascii_digit());
+        let is_number = text.starts_with(|first: char| first.is_ascii_digit());
+        has_string |= is_value && !is_number;
+        has_number |= is_number;
     }
 
-    let only_reads =
-        first.is_some_and(|word| READS.iter().any(|read| word.eq_ignore_ascii_case(read)));
+    let starts_with = |words: &[&str]| {
+        first.is_some_and(|first| words.iter().any(|word| first.eq_ignore_ascii_case(word)))
+    };
+    // Elsewhere a number is a length or a limit, as in "password varchar(255)"
+    let has_value = has_string || (has_number && starts_with(&["insert", "replace"]));
 
-    !only_reads && has_secret && has_string
+    !starts_with(&READS) && has_secret && has_value
 }
 
 fn names_secret(text: &str) -> bool {

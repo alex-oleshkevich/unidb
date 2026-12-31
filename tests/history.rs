@@ -167,6 +167,10 @@ fn a_command_with_a_password_is_not_stored() {
             "/*!50000 create user ann identified by 'hunter2' */",
         ),
         (Engine::MySql, "change master to master_password='hunter2'"),
+        (
+            Engine::Sqlite,
+            "insert into users (password) values (123456)",
+        ),
         (Engine::Sqlite, "update users set password = \"hunter2\""),
         (Engine::Sqlite, "update users set [password] = 'hunter2'"),
     ];
@@ -193,7 +197,7 @@ fn a_password_column_alone_is_no_password() {
     for sql in [
         "select id, password from users where name = 'ann'",
         "select column_name from information_schema.columns where column_name = 'password'",
-        "create table users (id int, password text not null)",
+        "create table users (id int, password varchar(255) not null)",
         "alter table users drop column password",
         "-- who has no password yet\nselect * from users where password is null",
         "update orders set status = 'paid' where id = 7",
@@ -332,4 +336,41 @@ fn finds_a_command_by_any_part() {
     let text = history.text(found[0].command_id).unwrap().unwrap();
     assert_eq!(text.sql, long);
     assert_eq!(history.recent().unwrap().len(), 2);
+}
+
+// A row of an old list never opens another command.
+// GIVEN a list with one command, read before the history was cleared
+// WHEN another command is stored and the old row is opened
+// THEN there is no such command
+#[test]
+fn an_old_row_opens_nothing_else() {
+    let (_dir, local) = scratch();
+    let history = History::new(local, "shop");
+    store(&history, command("select 'old'"));
+    let old = history.list("").unwrap().remove(0);
+
+    history.clear().unwrap();
+    store(&history, command("delete from orders"));
+
+    assert_eq!(history.text(old.command_id).unwrap(), None);
+}
+
+// A command that could not be written waits for the next time.
+// GIVEN settings that can not be read
+// WHEN a command is written, and written again once the settings are back
+// THEN the first time fails, and then the command is in the list
+#[test]
+fn a_failed_write_keeps_the_command() {
+    let (_dir, local) = scratch();
+    let settings = local.dir().join("local.json");
+    fs::create_dir_all(local.dir()).unwrap();
+    fs::write(&settings, "{ broken").unwrap();
+    let history = History::new(local, "shop");
+    history.push(command("select 1"));
+
+    assert!(history.flush().is_err());
+    fs::remove_file(&settings).unwrap();
+    history.flush().unwrap();
+
+    assert_eq!(heads(&history), [Some("select 1".to_string())]);
 }
