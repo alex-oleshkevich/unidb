@@ -981,7 +981,7 @@ fn the_filter_shows_the_tree(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_restart_brings_the_tabs_back(cx: &mut TestAppContext) {
     let (mut opening, path) = open_changed_query(cx);
-    opening.press("secondary-n", cx);
+    opening.press("secondary-t", cx);
     opening.with(cx, |window, cx| window.input("select 7", cx));
     opening.press("home", cx);
 
