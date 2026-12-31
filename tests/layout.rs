@@ -115,3 +115,25 @@ fn an_unreadable_scratchpad_stays_closed() {
     assert_eq!(read.active, 0);
     assert!(read.problem.unwrap().contains("not UTF-8"));
 }
+
+// A query file that can not be read is told, and its tab keeps the text.
+// GIVEN a clean tab whose file became Latin-1
+// WHEN the layout is read
+// THEN the tab has its last text, unsaved, and the layout names the file
+#[test]
+fn an_unreadable_query_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sql");
+    let layout = Layout {
+        tabs: vec![query(&path, "mine", None)],
+        ..Layout::default()
+    };
+    let file = LayoutFile::new(dir.path().join("shop.json"));
+    file.write(1, &layout).unwrap();
+    fs::write(&path, b"select 'caf\xe9'").unwrap();
+
+    let read = file.read(&dir.path().join("scratchpad.sql")).unwrap();
+
+    assert_eq!(read.tabs, [query(&path, "mine", Some(""))]);
+    assert!(read.problem.unwrap().contains("a.sql"));
+}

@@ -54,7 +54,10 @@ const STOP_AFTER: Duration = Duration::from_millis(300);
 enum Load {
     Idle,
     // Back from the last run: only the user sends its query
-    Restored,
+    Restored {
+        // Pressed before the connection was approved
+        is_asked: bool,
+    },
     Running {
         since: Instant,
         page: Page,
@@ -232,7 +235,7 @@ impl TableTab {
             ..Page::default()
         };
         let mut this = Self::new(table, first, entry, shell, window, cx);
-        this.load = Load::Restored;
+        this.load = Load::Restored { is_asked: false };
 
         this
     }
@@ -250,7 +253,7 @@ impl TableTab {
     }
 
     pub fn open(&mut self) {
-        if matches!(self.load, Load::Restored) {
+        if matches!(self.load, Load::Restored { .. }) {
             self.load = Load::Idle;
         }
     }
@@ -367,7 +370,11 @@ impl TableTab {
         self.reader = entry.reader.clone();
         // Rows of the old address must not stand under the new one
         self._load = None;
-        if !matches!(self.load, Load::Restored) {
+        let waits = match self.load {
+            Load::Restored { is_asked } => !is_asked || self.needs_approval,
+            _ => false,
+        };
+        if !waits {
             self.load = Load::Idle;
         }
         self.grid.update(cx, |grid, cx| {
@@ -611,6 +618,9 @@ impl TableTab {
 
     fn load(&mut self, mut page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.needs_approval {
+            if let Load::Restored { is_asked } = &mut self.load {
+                *is_asked = true;
+            }
             let shell = self.shell.clone();
             let connection_id = self.connection.connection_id.clone();
             window.defer(cx, move |window, cx| {
@@ -1173,7 +1183,7 @@ impl TableTab {
         let (message, color) = match &self.load {
             Load::Failed { message, .. } => (Some(message.clone()), palette.error),
             Load::Stopped => (Some("Stopped".into()), palette.muted),
-            Load::Restored => (None, palette.muted),
+            Load::Restored { .. } => (None, palette.muted),
             Load::Idle | Load::Running { .. } | Load::Ready => {
                 return div().into_any_element();
             }
@@ -1198,7 +1208,7 @@ impl TableTab {
             .child(
                 normal(Button::new("again"))
                     .icon(Lucide::RefreshCw)
-                    .label(if matches!(self.load, Load::Restored) {
+                    .label(if matches!(self.load, Load::Restored { .. }) {
                         "Load rows"
                     } else {
                         "Reload"
