@@ -256,12 +256,21 @@ pub fn misread_name(
     table: &Table,
     columns: &[String],
 ) -> Option<DbError> {
+    // A search table has more columns than it tells
+    if table.has_hidden_columns {
+        return None;
+    }
+    let rowids: &[&str] = if table.has_rowid {
+        &["rowid", "_rowid_", "oid"]
+    } else {
+        &[]
+    };
     let known: Vec<&str> = table
         .columns
         .iter()
         .map(|column| column.name.as_str())
         .chain(columns.iter().map(String::as_str))
-        .chain(["rowid", "_rowid_", "oid"])
+        .chain(rowids.iter().copied())
         .collect();
 
     [Field::Filter, Field::Order].into_iter().find_map(|field| {
@@ -287,7 +296,7 @@ pub fn misread_name(
             let before = at.checked_sub(1);
             let is_other = is_symbol(at + 1, '.')
                 || is_symbol(at + 1, '(')
-                || before.is_some_and(|at| is_symbol(at, '.') || is_word(at, &["collate", "as"]));
+                || before.is_some_and(|at| is_symbol(at, '.') || is_word(at, &["collate", "as", "in"]));
             let word = &text[range.clone()];
             let is_unknown = word.starts_with('"')
                 && !known.iter().any(|name| name.eq_ignore_ascii_case(&unquoted(word)));

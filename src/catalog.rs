@@ -35,6 +35,8 @@ pub struct Table {
     pub estimated_rows: Option<u64>,
     // Only SQLite has it, and not in every table
     pub has_rowid: bool,
+    // Columns of a virtual table that a condition can name and * leaves out
+    pub has_hidden_columns: bool,
     pub columns: Vec<TableColumn>,
 }
 
@@ -130,6 +132,7 @@ impl Catalog {
             has_rowid,
             is_invisible,
             has_order,
+            has_hidden_columns,
         ] in read(session, queries.columns).await?
         {
             let is_same = tables
@@ -146,6 +149,7 @@ impl Catalog {
                     },
                     estimated_rows: rows.parse().ok(),
                     has_rowid: has_rowid == "1",
+                    has_hidden_columns: has_hidden_columns == "1",
                     columns: Vec::new(),
                 });
             }
@@ -294,7 +298,7 @@ const POSTGRES: Queries = Queries {
     current_schema: "select coalesce(pg_catalog.current_schema(), 'public')",
     // An array and a domain sort when what they are made of does
     columns: "with recursive parts(type_id, part_id) as (
-  select t.oid, t.oid from pg_catalog.pg_type t
+  select distinct a.atttypid, a.atttypid from pg_catalog.pg_attribute a where a.attnum > 0
   union all
   select p.type_id, case t.typtype when 'd' then t.typbasetype else t.typelem end
   from parts p join pg_catalog.pg_type t on t.oid = p.part_id
@@ -320,7 +324,7 @@ select n.nspname, c.relname,
           select e.enumlabel, e.enumsortorder from pg_catalog.pg_enum e
           where e.enumtypid = a.atttypid order by e.enumsortorder limit 400) v),
        null, null,
-       case when a.atttypid in (select s.type_id from sortable s) then 1 else 0 end
+       case when a.atttypid in (select s.type_id from sortable s) then 1 else 0 end, null
 from pg_catalog.pg_class c
 join pg_catalog.pg_namespace n on n.oid = c.relnamespace
 left join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
@@ -364,7 +368,7 @@ const MYSQL: Queries = Queries {
        case when t.table_type like '%VIEW' then 'view' else 'table' end,
        t.table_rows, c.column_name, c.column_type,
        case when c.is_nullable = 'YES' then 1 else 0 end,
-       k.ordinal_position, null, null, c.extra like '%INVISIBLE%', null
+       k.ordinal_position, null, null, c.extra like '%INVISIBLE%', null, null
 from information_schema.tables t
 left join information_schema.columns c
   on c.table_schema = t.table_schema and c.table_name = t.table_name
@@ -390,7 +394,8 @@ const SQLITE: Queries = Queries {
     current_schema: "select 'main'",
     columns: "select 'main', t.name, t.type, null, c.name, lower(c.type),
        case when c.\"notnull\" = 0 and c.pk = 0 then 1 else 0 end,
-       nullif(c.pk, 0), null, (select 1 - l.wr from pragma_table_list(t.name) l), null, null
+       nullif(c.pk, 0), null, (select 1 - l.wr from pragma_table_list(t.name) l), null, null,
+       exists (select 1 from pragma_table_xinfo(t.name) h where h.hidden = 1)
 from sqlite_schema t left join pragma_table_xinfo(t.name) c on c.hidden <> 1
 where t.type in ('table', 'view') and t.name not like 'sqlite\\_%' escape '\\'
 order by t.name, c.cid",

@@ -11,6 +11,7 @@ fn table(schema: &str, name: &str, columns: &[&str]) -> Table {
         kind: ObjectKind::Table,
         estimated_rows: None,
         has_rowid: true,
+        has_hidden_columns: false,
         columns: columns
             .iter()
             .map(|column| TableColumn {

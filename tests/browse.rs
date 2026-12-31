@@ -15,6 +15,7 @@ fn table(key: &[(&str, u32)]) -> Table {
         kind: ObjectKind::Table,
         estimated_rows: None,
         has_rowid: true,
+        has_hidden_columns: false,
         columns: ["id", "line", "total"]
             .iter()
             .map(|name| TableColumn {

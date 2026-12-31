@@ -25,6 +25,7 @@ fn orders() -> Table {
         kind: ObjectKind::Table,
         estimated_rows: None,
         has_rowid: true,
+        has_hidden_columns: false,
         columns: vec![
             column("id", &[]),
             column("status", &STATUS),
@@ -447,7 +448,38 @@ fn reports_a_quoted_name_that_is_no_column() {
         "\"STATUS\" = 'nosuch' and \"Placed At\" > 1 and \"added\" = 1 and \"rowid\" = 1",
         "\"orders\".\"status\" = 'x' and \"lower\"(status) = 'x' collate \"nocase\"",
         "id in (select \"order_id\" from lines)",
+        "id in \"allowed_ids\"",
     ] {
         assert_eq!(read(filter, ""), None, "{filter}");
     }
+}
+
+// SQLite has a row id only in some tables, and a search table does not tell all its columns.
+// GIVEN a table without a row id, and a search table
+// WHEN their WHERE fields hold "oid" = 1 and "rank" < 0
+// THEN only the first is reported
+#[test]
+fn knows_the_names_a_table_does_not_list() {
+    let read = |table: &Table, filter: &str| {
+        let page = Page {
+            filter: filter.into(),
+            ..Page::default()
+        };
+        let sql = PageSql::new(table, Engine::Sqlite, &page).unwrap();
+        misread_name(&sql, &page, table, &[]).map(|error| error.message)
+    };
+    let keyed = Table {
+        has_rowid: false,
+        ..orders()
+    };
+    let search = Table {
+        has_hidden_columns: true,
+        ..orders()
+    };
+
+    assert_eq!(
+        read(&keyed, "\"oid\" = 1"),
+        Some("no such column: oid".into())
+    );
+    assert_eq!(read(&search, "\"rank\" < 0"), None);
 }

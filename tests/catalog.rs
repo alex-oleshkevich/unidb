@@ -95,6 +95,7 @@ fn finds_a_table_by_the_rules_of_the_engine() {
             kind: ObjectKind::Table,
             estimated_rows: None,
             has_rowid: true,
+            has_hidden_columns: false,
             columns: Vec::new(),
         }],
         ..Catalog::default()

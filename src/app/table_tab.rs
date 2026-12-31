@@ -494,11 +494,16 @@ impl TableTab {
         self.set_order(order, window, cx);
     }
 
-    // The tree can be older than the table, and then the server has the last word
+    // Of a column newer than the tree nothing is known, and only PostgreSQL can refuse
     fn can_sort(&self, name: &str) -> bool {
-        let mut columns = self.table.columns.iter();
-
-        columns.all(|column| column.name != name || column.has_order)
+        self.table
+            .columns
+            .iter()
+            .find(|column| column.name == name)
+            .map_or(
+                self.connection.target.engine() != Engine::Postgres,
+                |column| column.has_order,
+            )
     }
 
     fn set_order(&mut self, order: String, window: &mut Window, cx: &mut Context<Self>) {

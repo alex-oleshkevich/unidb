@@ -88,6 +88,7 @@ fn table(name: &str, columns: &[(&str, &str, Option<u32>)]) -> Table {
         kind: ObjectKind::Table,
         estimated_rows: None,
         has_rowid: true,
+        has_hidden_columns: false,
         columns: columns
             .iter()
             .map(|(name, type_name, key_place)| TableColumn {

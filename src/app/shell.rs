@@ -1628,6 +1628,11 @@ impl Shell {
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = index;
+        // It orders the columns of the tab that was here
+        if matches!(self.overlay, Some((Overlay::Columns(_), _))) {
+            self.overlay = None;
+            self.focus_before = None;
+        }
         self.focus_behind(window, cx, |this, window, cx| match this.tabs.get(index) {
             Some(tab) => tab.focus(window, cx),
             None => this.focus.focus(window, cx),
