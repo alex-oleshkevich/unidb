@@ -2,7 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use unidb::db::{Access, CertFile, ClientCert, Server, Target, Tls};
-use unidb::project::{Connection, ConnectionKind, Project, query_texts};
+use unidb::files::OnDisk;
+use unidb::project::{Connection, ConnectionKind, NewestFile, Project, query_texts, save_query};
 
 const FILE: &str = r#"# shared with the team
 [[connections]]
@@ -365,4 +366,40 @@ fn reads_no_more_than_the_palette_may_hold() {
 
     assert_eq!(texts.iter().flatten().count(), 64);
     assert_eq!(texts[64], None);
+}
+
+// A save replaces only what it knows.
+// GIVEN a file that says "theirs", and a tab that read "before"
+// WHEN the tab saves "mine", and then saves it again with the user's consent to lose "theirs"
+// THEN the first save tells what is there and leaves the folder as it was, and the second writes
+#[test]
+fn a_save_tells_what_it_would_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sql");
+    fs::write(&path, "theirs").unwrap();
+
+    let found = save_query(&path, "mine", "before", None).unwrap();
+    assert_eq!(found, Some(OnDisk::Text("theirs".into())));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "theirs");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    let found = save_query(&path, "mine", "before", found.as_ref()).unwrap();
+    assert_eq!(found, None);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+}
+
+// A slow write does not bring an old text back.
+// GIVEN a file with two writes on their way
+// WHEN the newer one lands first
+// THEN the file keeps its text
+#[test]
+fn a_late_write_loses_to_a_newer_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scratchpad.sql");
+    let file = NewestFile::new(path.clone());
+
+    file.clone().write(2, "newer").unwrap();
+    file.write(1, "older").unwrap();
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), "newer");
 }

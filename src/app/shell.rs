@@ -20,7 +20,7 @@ use gpui_kit::{
     AnyView, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
     Focusable as _, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     PathPromptOptions, PromptButton, PromptLevel, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div, px,
 };
 use rever_ui::{
     Palette, Panel, Panels, PanelsChanged, Side, WorkbenchState, empty_state, icon_button,
@@ -62,6 +62,7 @@ const MESSAGE_CHARS: usize = 500;
 const PATH_CHARS: usize = 28;
 const ROW_HEIGHT: f32 = 26.;
 const SAVE_LAYOUT: Duration = Duration::from_secs(1);
+const MAX_PROJECTS: usize = 50;
 const QUERIES_MAX_HEIGHT: f32 = 220.;
 // Narrower than this the tree gives its place to the right panel
 const BESIDE_PANEL_WIDTH: f32 = 940.;
@@ -285,7 +286,7 @@ impl Shell {
             queries: opened.queries,
             home,
             scratchpad: opened.scratchpad,
-            projects: state.projects,
+            projects: state.projects.into_iter().take(MAX_PROJECTS).collect(),
             project_menu,
             overlay: None,
             focus_before: None,
@@ -398,41 +399,43 @@ impl Shell {
         self.waits_to_save = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_LAYOUT).await;
-            let work = this.update(cx, |this, cx| {
+            this.update(cx, |this, cx| {
                 this.waits_to_save = false;
-                let file = this.layout_file.clone()?;
-                let layout = this.current_layout(cx);
-                if this.layout.as_ref() == Some(&layout) {
-                    return None;
+                if let Some(work) = this.write_layout(cx) {
+                    work.detach();
                 }
-                this.layout = Some(layout.clone());
-                this.layout_number += 1;
-                let number = this.layout_number;
-                Some(cx.background_spawn(async move { file.write(number, &layout) }))
-            });
-            let Ok(Some(work)) = work else {
-                return;
-            };
-            if let Err(error) = work.await {
-                this.update(cx, |this, cx| {
-                    this.layout = None;
-                    this.show(format!("{error:#}"), cx);
-                })
-                .ok();
-            }
+            })
+            .ok();
         })
         .detach();
     }
 
-    // True when the next start brings every tab back
-    fn save_layout(&mut self, cx: &App) -> bool {
-        let Some(file) = self.layout_file.clone() else {
-            return false;
-        };
+    // None when there is nothing new to write; the answer is false when it could not be written
+    fn write_layout(&mut self, cx: &mut Context<Self>) -> Option<Task<bool>> {
+        let file = self.layout_file.clone()?;
+        let layout = self.current_layout(cx);
+        if self.layout.as_ref() == Some(&layout) {
+            return None;
+        }
 
         self.layout_number += 1;
-        file.write(self.layout_number, &self.current_layout(cx))
-            .is_ok()
+        let number = self.layout_number;
+        let work = cx.background_spawn(async move {
+            file.write(number, &layout)?;
+            anyhow::Ok(layout)
+        });
+
+        Some(cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let is_written = result.is_ok();
+            this.update(cx, |this, cx| match result {
+                Ok(layout) => this.layout = Some(layout),
+                Err(error) => this.show(format!("{error:#}"), cx),
+            })
+            .ok();
+
+            is_written
+        }))
     }
 
     fn current_layout(&self, cx: &App) -> Layout {
@@ -855,6 +858,7 @@ impl Shell {
         let work = cx.background_spawn(async {
             let mut projects = Local::system()?.read()?.projects;
             projects.retain(|known| known.root.is_dir());
+            projects.truncate(MAX_PROJECTS);
             anyhow::Ok(projects)
         });
         cx.spawn(async move |this, cx| {
@@ -1608,7 +1612,7 @@ impl Shell {
                     tab.update(cx, |tab, cx| tab.saved_as(path, text, cx));
                     this.mark_query(cx);
                     this.close_overlay(window, cx);
-                    if closes {
+                    if closes && !tab.read(cx).is_dirty() {
                         let place = this
                             .tabs
                             .iter()
@@ -1628,17 +1632,63 @@ impl Shell {
     }
 
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let is_kept = self.save_layout(cx);
+        let tabs = self.tabs.clone();
+        let scratchpad = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
+        let layout = self.write_layout(cx);
+        if scratchpad.is_none() && layout.is_none() {
+            return self.ask_unsaved(true, window, cx);
+        }
+
+        cx.spawn_in(window, async move |this, cx| {
+            let has_scratchpad = match scratchpad {
+                Some(written) => written.await,
+                None => true,
+            };
+            let has_layout = match layout {
+                Some(written) => written.await,
+                None => true,
+            };
+            this.update_in(cx, |this, window, cx| {
+                let closes = if has_scratchpad && has_layout {
+                    this.may_close(window, cx)
+                } else {
+                    this.ask_unsaved(has_scratchpad, window, cx)
+                };
+                if closes {
+                    window.remove_window();
+                }
+            })
+            .ok();
+        })
+        .detach();
+
+        false
+    }
+
+    fn ask_unsaved(
+        &mut self,
+        has_scratchpad: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // The next start brings back what the layout has
+        let is_kept =
+            self.layout_file.is_some() && self.layout.as_ref() == Some(&self.current_layout(cx));
         let unsaved: Vec<String> = self
             .tabs
             .iter()
-            .filter_map(|tab| {
-                let is_unsaved = tab.flush(cx).is_err() || (tab.is_dirty(cx) && !is_kept);
-                is_unsaved.then(|| tab.title(cx).to_string())
+            .filter(|tab| {
+                let is_scratchpad = matches!(tab.source(cx), Some(Source::Scratchpad(_)));
+                (tab.is_dirty(cx) && !is_kept) || (is_scratchpad && !has_scratchpad)
             })
+            .map(|tab| tab.title(cx).to_string())
             .collect();
         if unsaved.is_empty() {
             return true;
+        }
+        // Closing the window twice asks once
+        if window.has_active_prompt() {
+            return false;
         }
 
         window.activate_window();
@@ -1900,10 +1950,11 @@ impl Shell {
             return;
         };
         if !tab.is_dirty(cx) {
-            let flushed = tab.flush(cx);
-            match flushed {
-                Ok(()) => self.remove_tab(index, window, cx),
-                Err(error) => self.show(format!("{error:#}"), cx),
+            match tab.query().filter(|_| tab.needs_write(cx)).cloned() {
+                Some(tab) => {
+                    tab.update(cx, |tab, cx| tab.save(true, window, cx));
+                }
+                None => self.remove_tab(index, window, cx),
             }
             return;
         }
@@ -1946,9 +1997,7 @@ impl Shell {
     pub fn remove_saved(&mut self, tab_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.tabs.iter().position(|tab| tab.entity_id() == tab_id);
         if let Some(index) = index {
-            self.focus_behind(window, cx, |this, window, cx| {
-                this.remove_tab(index, window, cx);
-            });
+            self.remove_tab(index, window, cx);
         }
     }
 
@@ -2008,14 +2057,25 @@ impl Shell {
         else {
             return;
         };
+        let writes: Vec<OpenTab> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(place, tab)| !range.contains(place) && tab.needs_write(cx))
+            .map(|(_, tab)| tab.clone())
+            .collect();
         let mut place = 0;
         self.tabs.retain(|tab| {
-            let stays = range.contains(&place) || tab.is_dirty(cx) || tab.flush(cx).is_err();
+            let stays = range.contains(&place) || tab.is_dirty(cx) || writes.contains(tab);
             place += 1;
             stays
         });
         let active = self.tabs.iter().position(|tab| *tab == kept).unwrap_or(0);
         self.activate(active, window, cx);
+        // Each closes once its text is on the disk
+        for tab in writes.iter().filter_map(OpenTab::query) {
+            tab.update(cx, |tab, cx| tab.save(true, window, cx));
+        }
     }
 
     fn tree(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

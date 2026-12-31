@@ -142,3 +142,19 @@ fn a_scratchpad_has_one_window() {
     drop(first);
     assert!(Claim::new(&scratchpad).is_ok());
 }
+
+// The id of a project names its scratchpad, so it is never forgotten.
+// GIVEN a project, and 60 others opened after it
+// WHEN it is opened again
+// THEN it has the same id
+#[test]
+fn a_project_keeps_its_id_after_many_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Local::at(dir.path());
+    let shop = local.opened("/work/shop".as_ref()).unwrap();
+    for number in 0..60 {
+        local.opened(format!("/work/{number}").as_ref()).unwrap();
+    }
+
+    assert_eq!(local.opened("/work/shop".as_ref()).unwrap(), shop);
+}

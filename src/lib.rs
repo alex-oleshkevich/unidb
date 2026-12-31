@@ -3,7 +3,7 @@ pub mod browse;
 pub mod catalog;
 pub mod completion;
 pub mod db;
-mod files;
+pub mod files;
 pub mod filter;
 pub mod layout;
 pub mod local;

@@ -13,7 +13,6 @@ use crate::project::{Connection, replace_file};
 
 const FILE: &str = "local.json";
 const LOCK: &str = "local.lock";
-const MAX_PROJECTS: usize = 50;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("it is open in another window")]
@@ -100,7 +99,7 @@ impl Default for Settings {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
-    // The one opened last comes first
+    // The one opened last comes first. None is dropped: its id names its scratchpad
     pub projects: Vec<KnownProject>,
     pub settings: Settings,
     approvals: BTreeMap<String, Approval>,
@@ -174,7 +173,6 @@ impl Local {
                 },
             };
             state.projects.insert(0, project.clone());
-            state.projects.truncate(MAX_PROJECTS);
 
             project
         })

@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::files::{self, OnDisk};
-use crate::project::{MAX_QUERY_MEGABYTES, replace_capped};
+use crate::project::{MAX_QUERY_MEGABYTES, NewestFile};
 
 const MAX_MEGABYTES: u64 = 256;
 
@@ -111,15 +111,14 @@ impl SavedQuery {
 #[derive(Clone)]
 pub struct LayoutFile {
     path: PathBuf,
-    // The newest layout written, so that a late write does not replace a newer one
-    written: Arc<Mutex<u64>>,
+    newest: NewestFile,
 }
 
 impl LayoutFile {
     pub fn new(path: PathBuf) -> Self {
         Self {
+            newest: NewestFile::new(path.clone()),
             path,
-            written: Arc::default(),
         }
     }
 
@@ -143,14 +142,9 @@ impl LayoutFile {
     }
 
     pub fn write(&self, number: u64, layout: &Layout) -> Result<()> {
-        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
-        if number <= *written {
-            return Ok(());
-        }
+        let text = serde_json::to_string(layout)?;
+        files::check_size(text.len(), MAX_MEGABYTES).context("cannot keep the tabs")?;
 
-        replace_capped(&self.path, &serde_json::to_string(layout)?, MAX_MEGABYTES)?;
-        *written = number;
-
-        Ok(())
+        self.newest.write(number, &text)
     }
 }

@@ -71,6 +71,10 @@ pub fn forget(cx: &mut App, window_id: WindowId) {
 
 pub fn open_project(root: PathBuf, cx: &mut App, failed: impl FnOnce(String, &mut App) + 'static) {
     let place = Some(root.clone());
+    if activate(&place, cx) {
+        return;
+    }
+
     let work = cx.background_executor().spawn(async move {
         let mut opened = Opened::project(root)?;
         let claim = opened
