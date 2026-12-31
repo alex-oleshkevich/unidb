@@ -125,6 +125,13 @@ impl OpenTab {
         }
     }
 
+    pub fn close_menu(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Query(tab) => tab.update(cx, |tab, cx| tab.close_menu(window, cx)),
+            Self::Table(tab) => tab.update(cx, |tab, cx| tab.close_menu(window, cx)),
+        }
+    }
+
     // False when no rows are shown, or when they have the focus already
     pub fn focus_result(&self, window: &mut Window, cx: &mut App) -> bool {
         match self {

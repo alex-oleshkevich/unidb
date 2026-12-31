@@ -13,6 +13,7 @@ use super::grid::{Grid, whole};
 pub struct CellMenu {
     menu: Entity<PopupMenu>,
     position: Point<Pixels>,
+    focus: FocusHandle,
     _closed: Subscription,
 }
 
@@ -26,12 +27,13 @@ impl CellMenu {
         cx: &mut Context<V>,
         closed: fn(&mut V, &mut Context<V>),
     ) -> Self {
+        let focus_before = focus.clone();
         let subscription = cx.subscribe_in(
             &menu,
             window,
             move |this, _, _: &DismissEvent, window, cx| {
                 closed(this, cx);
-                focus.focus(window, cx);
+                focus_before.focus(window, cx);
                 cx.notify();
             },
         );
@@ -41,8 +43,13 @@ impl CellMenu {
         Self {
             menu,
             position,
+            focus,
             _closed: subscription,
         }
+    }
+
+    pub fn close(self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
     }
 
     pub fn layer(&self) -> impl IntoElement + use<> {

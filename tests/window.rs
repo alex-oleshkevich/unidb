@@ -1,0 +1,497 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, ClipboardItem, ElementId, InputEvent as _, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, Window, point, px,
+    size,
+};
+use secrecy::ExposeSecret as _;
+use tempfile::TempDir;
+use tokio::runtime::Runtime;
+use unidb::app::{self, Opened, OpenedProject};
+use unidb::db::Password;
+use unidb::local::Local;
+use unidb::project::Project;
+use unidb::secrets::{Keyring, SecretError};
+
+const PATIENCE: Duration = Duration::from_secs(10);
+const KEY_FILE: &str = r#"
+[[connections]]
+id = "shop"
+name = "shop"
+engine = "postgres"
+host = "127.0.0.1"
+port = 1
+user = "ann"
+tls = "unverified"
+cert = "ann.pem"
+key = "ann.key"
+"#;
+
+#[derive(Default)]
+struct Memory(Mutex<BTreeMap<String, String>>);
+
+impl Keyring for Memory {
+    fn get(&self, account: &str) -> Result<Option<Password>, SecretError> {
+        let stored = self.0.lock().unwrap().get(account).cloned();
+        Ok(stored.map(Password::from))
+    }
+
+    fn set(&self, account: &str, password: &Password) -> Result<(), SecretError> {
+        let password = password.expose_secret().to_string();
+        self.0.lock().unwrap().insert(account.into(), password);
+        Ok(())
+    }
+
+    fn delete(&self, account: &str) -> Result<(), SecretError> {
+        self.0.lock().unwrap().remove(account);
+        Ok(())
+    }
+}
+
+struct Opening {
+    window: AnyWindowHandle,
+    root: TempDir,
+    keyring: Arc<Memory>,
+    _data: TempDir,
+    _runtime: Runtime,
+}
+
+fn open(file: &str, cx: &mut TestAppContext) -> Opening {
+    let runtime = Runtime::new().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    if !file.is_empty() {
+        fs::write(root.path().join("unidb.toml"), file).unwrap();
+    }
+    let local = Local::at(data.path());
+    let known = local.opened(root.path()).unwrap();
+    let project = Project::open(root.path()).unwrap();
+    let opened = Opened {
+        name: "test".into(),
+        connections: project.connections().to_vec(),
+        queries: Vec::new(),
+        password: None,
+        scratchpad: local.scratchpad(&known.project_id),
+        project: Some(OpenedProject {
+            state: local.read().unwrap(),
+            project,
+            known,
+            local,
+        }),
+    };
+
+    show(opened, root, data, runtime, cx)
+}
+
+fn show(
+    opened: Opened,
+    root: TempDir,
+    data: TempDir,
+    runtime: Runtime,
+    cx: &mut TestAppContext,
+) -> Opening {
+    cx.executor().allow_parking();
+    let keyring = Arc::new(Memory::default());
+    let shared = app::Runtime {
+        tokio: runtime.handle().clone(),
+        keyring: keyring.clone(),
+    };
+    cx.update(|cx| {
+        app::init(shared, cx);
+        app::open(opened, cx);
+    });
+    cx.run_until_parked();
+
+    Opening {
+        window: cx.windows()[0],
+        root,
+        keyring,
+        _data: data,
+        _runtime: runtime,
+    }
+}
+
+impl Opening {
+    fn with<T>(&self, cx: &mut TestAppContext, act: impl FnOnce(&mut Window, &mut App) -> T) -> T {
+        cx.run_until_parked();
+        cx.update_window(self.window, |_, window, cx| {
+            window.render_frame(cx);
+            act(window, cx)
+        })
+        .unwrap()
+    }
+
+    fn check(&self, cx: &mut TestAppContext) -> String {
+        self.with(cx, |window, _| {
+            window.find("check").label().unwrap_or_default().to_string()
+        })
+    }
+
+    // Connecting runs on real threads, which the test clock does not wait for
+    fn wait_for_check(&self, text: &str, cx: &mut TestAppContext) {
+        let started = Instant::now();
+        loop {
+            let check = self.check(cx);
+            if check.contains(text) {
+                return;
+            }
+            assert!(started.elapsed() < PATIENCE, "{check:?} is not {text:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn value(&self, label: &str, cx: &mut TestAppContext) -> String {
+        self.with(cx, |window, _| {
+            let input = window.find_by_label(label);
+            input.value().unwrap_or_default().to_string()
+        })
+    }
+
+    fn type_into(&self, label: &str, text: &str, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| {
+            // Every input has the same last name, so the one around it tells them apart
+            let path: Vec<ElementId> = window.find_by_label(label).path().to_vec();
+            let [.., input, _, state] = &path[..] else {
+                panic!("{path:?}");
+            };
+            window.within(input.clone()).click(state.clone(), cx);
+            window.input(text, cx);
+        });
+    }
+
+    fn paste(&self, address: &str, cx: &mut TestAppContext) {
+        cx.write_to_clipboard(ClipboardItem::new_string(address.to_string()));
+        self.with(cx, |window, cx| window.press("secondary-v", cx));
+    }
+}
+
+fn sqlite_address(root: &Path) -> String {
+    let file = root.join("till.db");
+    // An empty file is an empty database
+    fs::write(&file, "").unwrap();
+    format!("sqlite://{}", file.display())
+}
+
+// A password being typed never lands in a tab that opens behind the dialog.
+// GIVEN a dialog that waits for a password
+// WHEN a query opens behind it and the user types on
+// THEN the password field still has the focus
+// AND closing the dialog gives the focus to the query
+#[gpui_kit::test]
+fn a_dialog_keeps_the_focus(cx: &mut TestAppContext) {
+    let opening = open(KEY_FILE, cx);
+    let is_focused = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| {
+            window.find_by_label("Password").focused() == Some(true)
+        })
+    };
+    assert!(is_focused(cx));
+
+    opening.with(cx, |window, cx| {
+        window.press("secondary-t", cx);
+        window.input("typed", cx);
+    });
+
+    assert!(is_focused(cx));
+    opening.with(cx, |window, cx| window.press("escape", cx));
+    opening.with(cx, |window, cx| {
+        assert!(window.try_find_by_label("Password").is_none());
+        window.input("select", cx);
+    });
+    opening.with(cx, |window, cx| window.press("secondary-w", cx));
+    // Only a query with text in it asks before it closes
+    opening.with(cx, |window, _| assert!(window.has_active_prompt()));
+}
+
+// A database opened by its address, whose server refuses the password once it is told to
+fn open_refused(cx: &mut TestAppContext) -> (Opening, impl FnOnce() + use<>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (refuse, wait_refuse) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        wait_refuse.recv().unwrap();
+        let fields = b"SFATAL\0VFATAL\0C28P01\0Mno such password\0\0";
+        stream.write_all(b"E").unwrap();
+        let length = u32::try_from(fields.len() + 4).unwrap();
+        stream.write_all(&length.to_be_bytes()).unwrap();
+        stream.write_all(fields).unwrap();
+        let _ = stream.read_to_end(&mut Vec::new());
+    });
+    let data = tempfile::tempdir().unwrap();
+    let address = format!("postgres://ann@127.0.0.1:{port}/shop");
+    let mut opened = Opened::quick(&address).unwrap();
+    opened.password = Some("typed".into());
+    opened.scratchpad = data.path().join("scratchpad.sql");
+    let root = tempfile::tempdir().unwrap();
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+
+    (opening, move || {
+        refuse.send(()).unwrap();
+        server.join().unwrap();
+    })
+}
+
+// A refused login is told even when the palette was open at that moment.
+// GIVEN a database opened by its address, and the palette open while the server thinks
+// WHEN the server refuses the password
+// THEN nothing covers the palette, and the question comes once the palette is closed
+// AND after "Escape" it does not come again
+#[gpui_kit::test]
+fn a_refused_login_waits_for_the_palette(cx: &mut TestAppContext) {
+    let (opening, refuse) = open_refused(cx);
+    let asks = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| {
+            window.try_find_by_label("Password").is_some()
+        })
+    };
+
+    opening.with(cx, |window, cx| window.press("secondary-p", cx));
+    refuse();
+    // The answer crosses from the server's thread to the window
+    for _ in 0..30 {
+        assert!(!asks(cx));
+        thread::sleep(Duration::from_millis(10));
+    }
+    opening.with(cx, |window, cx| window.press("escape", cx));
+    assert!(asks(cx));
+
+    opening.with(cx, |window, cx| window.press("escape", cx));
+    assert!(!asks(cx));
+}
+
+// A menu left open does not take a password into the SQL.
+// GIVEN a database opened by its address, and the menu of its SQL open while the server thinks
+// WHEN the server refuses the password, and the user clicks into the question and types
+// THEN the menu is gone, and the question has the focus
+// AND "Escape" gives the focus back to the SQL, which is still empty
+#[gpui_kit::test]
+fn a_question_closes_the_menu_behind_it(cx: &mut TestAppContext) {
+    let (opening, refuse) = open_refused(cx);
+    let sees = |label: &str, cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| window.try_find_by_label(label).is_some())
+    };
+    opening.with(cx, |window, cx| window.press("shift-f10", cx));
+    assert!(sees("Select all", cx));
+
+    refuse();
+    let started = Instant::now();
+    while !sees("Password", cx) {
+        assert!(started.elapsed() < PATIENCE);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!sees("Select all", cx));
+    opening.type_into("Password", "secret", cx);
+    opening.with(cx, |window, _| {
+        assert_eq!(window.find_by_label("Password").focused(), Some(true));
+    });
+
+    opening.with(cx, |window, cx| window.press("escape", cx));
+    assert!(!sees("Password", cx));
+    opening.with(cx, |window, cx| {
+        window.input("select", cx);
+        window.press("secondary-a", cx);
+        window.press("secondary-c", cx);
+    });
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("select"));
+}
+
+// A long project file can not push a row out of sight and have it approved unseen.
+// GIVEN a small window and a connection whose host, user and key path are very long
+// WHEN the user presses Enter in the approval dialog again and again
+// THEN each press shows the next page, and only the one after the last page approves
+#[gpui_kit::test]
+fn hidden_rows_are_shown_before_they_are_approved(cx: &mut TestAppContext) {
+    let long = "long/".repeat(500);
+    let file = KEY_FILE
+        .replace("ann.pem", &format!("{long}ann.pem"))
+        .replace("ann.key", &format!("{long}ann.key"))
+        .replace("127.0.0.1", &long)
+        .replace("\"ann\"", &format!("{long:?}"));
+    let opening = open(&file, cx);
+    cx.simulate_window_resize(opening.window, size(px(800.), px(340.)));
+
+    let mut presses = 0;
+    while opening.with(cx, |window, _| {
+        window.try_find_by_label("Password").is_some()
+    }) {
+        opening.with(cx, |window, cx| window.press("enter", cx));
+        presses += 1;
+        assert!(presses < 20);
+    }
+
+    assert!(presses > 2, "{presses}");
+}
+
+fn click(window: &mut Window, y: f32, button: MouseButton, cx: &mut App) {
+    let position = point(px(70.), px(y));
+    let moved = MouseMoveEvent {
+        position,
+        ..Default::default()
+    };
+    window.dispatch_event(moved.to_platform_input(), cx);
+    window.render_frame(cx);
+    let down = MouseDownEvent {
+        button,
+        position,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    window.dispatch_event(down.to_platform_input(), cx);
+    let up = MouseUpEvent {
+        button,
+        position,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    };
+    window.dispatch_event(up.to_platform_input(), cx);
+    window.render_frame(cx);
+}
+
+// A password goes to the connection the dialog showed, and to no other.
+// GIVEN three connections, and the first one being removed while the keyring takes its time
+// WHEN the dialog of the second one opens, the first one disappears, and the user approves
+// THEN the password is stored for the second one alone
+#[gpui_kit::test]
+fn approves_the_connection_that_was_shown(cx: &mut TestAppContext) {
+    let plain = |name: &str, port: u16| {
+        format!(
+            "[[connections]]
+id = {name:?}
+name = {name:?}
+engine = \"postgres\"
+host = \"127.0.0.1\"
+port = {port}
+user = \"ann\"
+tls = \"off\"
+"
+        )
+    };
+    let file = format!("{}{KEY_FILE}{}", plain("first", 2), plain("third", 3));
+    let opening = open(&file, cx);
+    let frame = |cx: &mut TestAppContext, act: &dyn Fn(&mut Window, &mut App)| {
+        cx.update_window(opening.window, |_, window, cx| {
+            window.render_frame(cx);
+            act(window, cx);
+        })
+        .unwrap();
+    };
+
+    opening.with(cx, |window, cx| click(window, 79., MouseButton::Right, cx));
+    opening.with(cx, |window, cx| window.press("up", cx));
+    opening.with(cx, |window, cx| window.press("enter", cx));
+    opening.with(cx, |window, _| assert!(window.has_active_prompt()));
+    // No waiting from here on, so the removal can not finish before the dialog opens
+    frame(cx, &|window, cx| window.press("enter", cx));
+    frame(cx, &|window, cx| click(window, 105., MouseButton::Left, cx));
+    frame(cx, &|window, _| {
+        window.find_by_label("Password");
+    });
+    assert_eq!(
+        Project::open(opening.root.path())
+            .unwrap()
+            .connections()
+            .len(),
+        3
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        Project::open(opening.root.path())
+            .unwrap()
+            .connections()
+            .len(),
+        2
+    );
+    opening.with(cx, |window, cx| window.input("typed", cx));
+    opening.with(cx, |window, cx| window.press("enter", cx));
+    cx.run_until_parked();
+
+    let stored = opening.keyring.0.lock().unwrap().clone();
+    let accounts: Vec<&String> = stored.keys().collect();
+    assert_eq!(accounts.len(), 1, "{accounts:?}");
+    assert!(accounts[0].contains("\"127.0.0.1\" 1 "), "{accounts:?}");
+}
+
+// "It works" is said about the values on screen and about nothing else.
+// GIVEN a SQLite file that was tested
+// WHEN one letter of its path changes
+// THEN the answer is gone
+#[gpui_kit::test]
+fn an_edit_takes_the_answer_back(cx: &mut TestAppContext) {
+    let opening = open("", cx);
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    opening.paste(&sqlite_address(opening.root.path()), cx);
+    opening.with(cx, |window, cx| window.click("test", cx));
+    opening.wait_for_check("SQLite", cx);
+
+    opening.type_into("File", "x", cx);
+
+    assert_eq!(opening.check(cx), "");
+}
+
+// A test that is still running does not answer for values typed after it began.
+// GIVEN a server that accepts and says nothing, and a test of it
+// WHEN the password is edited
+// THEN the connection is closed at once and no answer appears
+#[gpui_kit::test]
+fn an_edit_stops_a_running_test(cx: &mut TestAppContext) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (accepted, wait_accepted) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        accepted.send(()).unwrap();
+        // Ends when the client gives up
+        let _ = stream.read_to_end(&mut Vec::new());
+    });
+    let opening = open("", cx);
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    let user = ["ann", "typed"].join(":");
+    opening.paste(&format!("postgres://{user}@127.0.0.1:{port}/shop"), cx);
+    opening.with(cx, |window, cx| window.click("test", cx));
+    let started = Instant::now();
+    while wait_accepted.try_recv().is_err() {
+        assert!(started.elapsed() < PATIENCE, "the test never connected");
+        assert_eq!(opening.check(cx), "Connecting…");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    opening.type_into("Password", "x", cx);
+    assert_eq!(opening.check(cx), "");
+
+    let edited = Instant::now();
+    server.join().unwrap();
+    assert!(edited.elapsed() < Duration::from_secs(5));
+    assert_eq!(opening.check(cx), "");
+}
+
+// Certificates named for one server are not shown to the next one.
+// GIVEN a new form with an address that names a CA, a certificate and a key
+// WHEN an address of another server without them is pasted
+// THEN the three fields are empty and the server is verified by the system
+#[gpui_kit::test]
+fn a_second_address_brings_no_certificates_of_the_first(cx: &mut TestAppContext) {
+    let opening = open("", cx);
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    let files = "sslrootcert=/tmp/ca.pem&sslcert=/tmp/ann.pem&sslkey=/tmp/ann.key";
+    opening.paste(&format!("postgres://ann@db.acme.dev/shop?{files}"), cx);
+    assert_eq!(opening.value("Client key", cx), "/tmp/ann.key");
+
+    opening.paste("postgres://ann@db.beta.dev/shop", cx);
+
+    assert_eq!(opening.value("Host", cx), "db.beta.dev");
+    for label in ["CA file", "Client cert", "Client key"] {
+        assert_eq!(opening.value(label, cx), "", "{label}");
+    }
+}

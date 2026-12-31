@@ -72,7 +72,8 @@ pub async fn to_limit(run: &mut Run) -> usize {
 }
 
 pub async fn open(address: &str, access: Access) -> Session {
-    let (target, password) = Target::parse(address).unwrap();
+    let (mut target, password) = Target::parse(address).unwrap();
+    target.hash_certificates();
 
     Session::open(target, password, access).await.unwrap()
 }

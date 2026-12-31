@@ -1,21 +1,27 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, div, px,
+    IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
 };
 use rever_ui::{Palette, icon_button};
 
 use super::CloseForm;
 use super::controls::{normal, text_input};
 use super::theme::Colors;
-use crate::db::{Engine, Password, Target};
+use crate::db::{Engine, Password};
 use crate::local::Approval;
 use crate::project::Connection;
 
 const NAME_WIDTH: f32 = 110.;
+const LINE: Pixels = px(32.);
+const TITLE_CHARS: usize = 60;
+// A SHA-256 is 64
+const VALUE_CHARS: usize = 72;
 
 pub fn dialog_frame(width: f32, cx: &App) -> Div {
     let palette = *cx.global::<Palette>();
@@ -136,32 +142,59 @@ impl Render for SaveAs {
     }
 }
 
+// The middle goes: a path tells where it is at the start and what it is at the end.
+// Marks that hide or reorder text would let a value look like another one
+fn short(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text
+        .chars()
+        .map(|c| match c {
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{feff}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' => char::REPLACEMENT_CHARACTER,
+            c if c.is_control() => char::REPLACEMENT_CHARACTER,
+            c => c,
+        })
+        .collect();
+    if chars.len() <= max {
+        return chars.into_iter().collect();
+    }
+
+    let half = max / 2;
+    let start: String = chars[..half].iter().collect();
+    let end: String = chars[chars.len() - half..].iter().collect();
+    format!("{start}…{end}")
+}
+
 // Shown when a pulled project file points a known connection at another place
 pub struct Changed {
-    pub index: usize,
-    connection: Connection,
-    approved: Vec<(String, String)>,
+    pub connection: Connection,
+    // None for a connection never opened on this computer
+    approved: Option<Vec<(String, String)>>,
     password: Entity<InputState>,
+    scroll: ScrollHandle,
 }
 
 impl EventEmitter<DialogEvent<Option<Password>>> for Changed {}
 
 impl Changed {
     pub fn new(
-        index: usize,
         connection: Connection,
-        approval: &Approval,
+        approval: Option<&Approval>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let password = cx.new(|cx| {
-            let host = match &connection.target {
-                Target::Sqlite(_) => String::new(),
-                Target::Postgres(server) | Target::MySql(server) => server.host.clone(),
-            };
+            let host = connection
+                .target
+                .server()
+                .map_or("", |server| server.host.as_str());
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder(format!("Password for {host}"))
+                .placeholder(format!("Password for {}", short(host, TITLE_CHARS)))
         });
         password.update(cx, |password, cx| password.focus(window, cx));
         cx.subscribe(&password, |this, _, event: &InputEvent, cx| {
@@ -172,14 +205,26 @@ impl Changed {
         .detach();
 
         Self {
-            index,
             connection,
-            approved: approval.target.clone(),
+            approved: approval.map(|approval| approval.target.clone()),
             password,
+            scroll: ScrollHandle::new(),
         }
     }
 
+    // Nobody approves a row they could not see: each try shows the next page first
     fn approve(&mut self, cx: &mut Context<Self>) {
+        let offset = self.scroll.offset();
+        let hidden = self.scroll.max_offset().y + offset.y;
+        if hidden > px(1.) {
+            // The last line of one page is the first of the next
+            let page = (self.scroll.bounds().size.height - LINE).max(LINE);
+            self.scroll
+                .set_offset(point(offset.x, offset.y - hidden.min(page)));
+            cx.notify();
+            return;
+        }
+
         let password = self.password.read(cx).value();
         let password = (!password.is_empty()).then(|| Password::from(password.to_string()));
         cx.emit(DialogEvent::Done(password));
@@ -192,22 +237,19 @@ impl Render for Changed {
         let colors = *cx.global::<Colors>();
         let mono = cx.theme().mono_font_family.clone();
         let now = self.connection.details();
-        let mut names: Vec<&String> = self
-            .approved
-            .iter()
-            .chain(&now)
-            .map(|(name, _)| name)
-            .collect();
+        let approved = self.approved.as_deref().unwrap_or_default();
+        let mut names: Vec<&String> = approved.iter().chain(&now).map(|(name, _)| name).collect();
         let mut seen = std::collections::HashSet::new();
         names.retain(|name| seen.insert(*name));
         let find = |details: &[(String, String)], name: &str| {
             details
                 .iter()
                 .find(|(other, _)| other == name)
-                .map_or_else(|| "–".to_string(), |(_, value)| value.clone())
+                .map(|(_, value)| value.clone())
         };
         let row = || {
             h_flex()
+                .flex_none()
                 .items_start()
                 .gap(px(12.))
                 .px(px(12.))
@@ -216,9 +258,12 @@ impl Render for Changed {
                 .border_color(palette.line)
         };
         let rows = names.into_iter().map(|name| {
-            let before = find(&self.approved, name);
+            let before = find(approved, name);
             let after = find(&now, name);
-            let is_changed = before != after;
+            let is_changed = self.approved.is_some() && before != after;
+            let shown = |value: Option<String>| {
+                value.map_or_else(|| "–".to_string(), |value| short(&value, VALUE_CHARS))
+            };
 
             row()
                 .when(is_changed, |row| row.bg(colors.soft))
@@ -235,7 +280,7 @@ impl Render for Changed {
                         .min_w_0()
                         .font_family(mono.clone())
                         .text_size(px(13.))
-                        .child(before),
+                        .child(shown(before)),
                 )
                 .child(
                     div()
@@ -244,23 +289,24 @@ impl Render for Changed {
                         .font_family(mono.clone())
                         .text_size(px(13.))
                         .when(is_changed, |value| value.text_color(colors.draft))
-                        .child(after),
+                        .child(shown(after)),
                 )
         });
         let has_password = self.connection.target.engine() != Engine::Sqlite;
+        let connection_name = short(&self.connection.name, TITLE_CHARS);
+        let title = if self.approved.is_some() {
+            format!("{connection_name} changed in unidb.toml")
+        } else {
+            format!("{connection_name} signs in with a key file")
+        };
 
         dialog_frame(560., cx)
+            .max_h_full()
             .key_context("ConnectionForm")
             .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(DialogEvent::Closed)))
             .child(
                 dialog_head(palette)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("{} changed in unidb.toml", self.connection.name)),
-                    )
+                    .child(div().flex_1().min_w_0().truncate().child(title))
                     .child(
                         icon_button("close-changed", IconName::Close, false, cx)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Closed))),
@@ -273,10 +319,24 @@ impl Render for Changed {
                     .child(div().flex_1().child("Approved"))
                     .child(div().flex_1().child("Now")),
             )
-            .children(rows)
+            .child(
+                v_flex()
+                    .relative()
+                    .min_h_0()
+                    .child(
+                        v_flex()
+                            .id("changed-rows")
+                            .track_scroll(&self.scroll)
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(rows),
+                    )
+                    .vertical_scrollbar(&self.scroll),
+            )
             .when(has_password, |dialog| {
                 dialog.child(
                     h_flex()
+                        .flex_none()
                         .p(px(12.))
                         .gap(px(12.))
                         .child(
@@ -303,6 +363,105 @@ impl Render for Changed {
                             .primary()
                             .label("Approve and connect")
                             .on_click(cx.listener(|this, _, _, cx| this.approve(cx))),
+                    ),
+            )
+    }
+}
+
+// A database opened by its address has no form to type the password into
+pub struct SignIn {
+    title: SharedString,
+    error: Option<SharedString>,
+    password: Entity<InputState>,
+}
+
+impl EventEmitter<DialogEvent<Password>> for SignIn {}
+
+impl SignIn {
+    pub fn new(
+        connection: &Connection,
+        error: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let title = connection
+            .target
+            .server()
+            .map(|server| {
+                let user = short(&server.user, TITLE_CHARS);
+                format!(
+                    "Password for {user} at {}",
+                    short(&server.host, TITLE_CHARS)
+                )
+            })
+            .unwrap_or_default();
+        let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        password.update(cx, |password, cx| password.focus(window, cx));
+        cx.subscribe(&password, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => this.connect(cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        })
+        .detach();
+
+        Self {
+            title: title.into(),
+            error,
+            password,
+        }
+    }
+
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        let password = self.password.read(cx).value();
+        if !password.is_empty() {
+            cx.emit(DialogEvent::Done(Password::from(password.to_string())));
+        }
+    }
+}
+
+impl Render for SignIn {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *cx.global::<Palette>();
+        let is_empty = self.password.read(cx).value().is_empty();
+
+        dialog_frame(400., cx)
+            .key_context("ConnectionForm")
+            .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(DialogEvent::Closed)))
+            .child(
+                dialog_head(palette).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(self.title.clone()),
+                ),
+            )
+            .child(
+                v_flex()
+                    .p(px(12.))
+                    .gap(px(8.))
+                    .child(text_input(&self.password).aria_label("Password"))
+                    .children(
+                        self.error
+                            .clone()
+                            .map(|error| div().text_color(palette.error).child(error)),
+                    ),
+            )
+            .child(
+                dialog_foot(palette)
+                    .child(div().flex_1())
+                    .child(
+                        normal(Button::new("cancel"))
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Closed))),
+                    )
+                    .child(
+                        normal(Button::new("connect"))
+                            .primary()
+                            .label("Connect")
+                            .disabled(is_empty)
+                            .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
                     ),
             )
     }

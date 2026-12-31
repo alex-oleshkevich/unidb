@@ -36,9 +36,10 @@ use super::{CopyCell, NextPage, PreviousPage, ReloadRows, Runtime};
 use crate::browse::{Field, PAGE_ROWS, Page, PageSql, identity, next_order, sorted};
 use crate::catalog::{Catalog, Table};
 use crate::completion::matched;
-use crate::db::{Access, Cell as Value, Column, DbError, End, Event, Password, Row, Run, Session};
+use crate::db::{Access, Cell as Value, Column, DbError, End, Event, Row, Run, Session};
 use crate::filter::{Mistake, mistake, pasted};
 use crate::project::Connection;
+use crate::secrets::Login;
 use crate::value::{Link, Relations, links, relations, value_sql};
 
 const MESSAGE_CHARS: usize = 2_000;
@@ -74,7 +75,7 @@ pub struct TableTab {
     pub table: Table,
     pub connection: Connection,
     pub access: Access,
-    password: Option<Password>,
+    login: Login,
     needs_approval: bool,
     catalog: SharedCatalog,
     reader: SharedReader,
@@ -132,7 +133,7 @@ impl TableTab {
             table,
             connection: entry.connection.clone(),
             access: entry.access,
-            password: entry.password.clone(),
+            login: entry.login.clone(),
             needs_approval: entry.is_changed(),
             catalog: entry.shared.clone(),
             reader: entry.reader.clone(),
@@ -219,14 +220,14 @@ impl TableTab {
         } = self.shown.as_ref()?;
         let hidden = identities.get(row).map_or(&[][..], Vec::as_slice);
         let sql = value_sql(table, engine, grid.columns(), cells, hidden, column)?;
-        let runtime = cx.global::<Runtime>().0.clone();
+        let runtime = cx.global::<Runtime>().clone();
         let reader = self.reader.clone();
         let connection = self.connection.clone();
-        let password = self.password.clone();
+        let login = self.login.clone();
 
         Some(async move {
             let run = |session: &Session| session.run_value(sql);
-            let (_, rows) = read(reader, runtime, connection, password, run)
+            let (_, rows) = read(reader, runtime, connection, login, run)
                 .await
                 .map_err(|error| error.message)?;
             if rows.len() > 1 {
@@ -280,7 +281,7 @@ impl TableTab {
         }
         self.connection = entry.connection.clone();
         self.access = entry.access;
-        self.password = entry.password.clone();
+        self.login = entry.login.clone();
         self.needs_approval = entry.is_changed();
         self.catalog = entry.shared.clone();
         self.reader = entry.reader.clone();
@@ -565,14 +566,14 @@ impl TableTab {
                 }
             }
         }));
-        let runtime = cx.global::<Runtime>().0.clone();
+        let runtime = cx.global::<Runtime>().clone();
         let reader = self.reader.clone();
         let connection = self.connection.clone();
-        let password = self.password.clone();
+        let login = self.login.clone();
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
             let text = sql.text.clone();
             let run = |session: &Session| session.run_closed(text, PAGE_ROWS + 1);
-            let result = read(reader, runtime, connection, password, run).await;
+            let result = read(reader, runtime, connection, login, run).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok((columns, rows)) => {
                     this.show(page, columns, rows, since.elapsed().as_millis(), window, cx);
@@ -801,6 +802,14 @@ impl TableTab {
                 this.set_menu_open(false, cx);
             },
         ));
+    }
+
+    pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.take() {
+            menu.close(window, cx);
+            self.set_menu_open(false, cx);
+            cx.notify();
+        }
     }
 
     // The tooltip of a header would cover the menu
@@ -1125,12 +1134,12 @@ fn is_same(head: &Value, value: &Value) -> bool {
 
 async fn read(
     reader: SharedReader,
-    runtime: tokio::runtime::Handle,
+    runtime: Runtime,
     connection: Connection,
-    password: Option<Password>,
+    login: Login,
     start: impl FnOnce(&Session) -> Run,
 ) -> Result<(Vec<Column>, Vec<Row>), DbError> {
-    let session = reader.session(runtime, connection, password).await?;
+    let session = reader.session(runtime, connection, login).await?;
 
     let mut run = start(&session);
     let mut columns = Vec::new();

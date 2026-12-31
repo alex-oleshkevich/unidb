@@ -26,6 +26,7 @@ use gpui_kit::{
 use rever_ui::{
     Palette, disabled_option_row, icon_button, key_text, menu_entry, option_row, picker,
 };
+use tokio::task::JoinSet;
 
 use super::cell_menu::{
     CellMenu, copies, copy_items, copy_selected, focus_rows, follow, open_value,
@@ -38,9 +39,11 @@ use super::suggest::{SharedCatalog, SqlCompletion, accept};
 use super::tree::engine_badge;
 use super::{CopyCell, RunAll, RunCurrent, RunStatement, Runtime, SaveQuery};
 use crate::completion::{matched, table_fix};
-use crate::db::{Access, DbError, End, Engine, Event, Password, Session};
-use crate::project::{Connection, ConnectionKind, replace_file};
-use crate::secrets::{Keyring as _, SystemKeyring};
+use crate::db::{Access, DbError, End, Engine, Event, Session};
+use crate::project::{
+    Connection, ConnectionKind, MAX_QUERY_MEGABYTES, replace_capped, replace_file,
+};
+use crate::secrets::Login;
 use crate::split::{statement_at, statements};
 use crate::text;
 
@@ -78,7 +81,7 @@ pub struct QueryTab {
     pub access: Access,
     // What the connection allows outside this tab
     base_access: Access,
-    password: Option<Password>,
+    login: Login,
     catalog: SharedCatalog,
     schema: Rc<RefCell<Option<String>>>,
     shell: WeakEntity<Shell>,
@@ -169,7 +172,7 @@ impl QueryTab {
             connection: entry.connection.clone(),
             access: entry.access,
             base_access: entry.access,
-            password: entry.password.clone(),
+            login: entry.login.clone(),
             catalog: entry.shared.clone(),
             schema,
             shell,
@@ -244,10 +247,13 @@ impl QueryTab {
         let before = self.saved.clone();
         let written = text.clone();
         let work = cx.background_spawn(async move {
-            if checks_disk && has_changed(&path, &before) {
+            if !checks_disk {
+                return replace_file(&path, &written).map(|()| true);
+            }
+            if has_changed(&path, &before) {
                 return Ok(false);
             }
-            replace_file(&path, &written).map(|()| true)
+            replace_capped(&path, &written, MAX_QUERY_MEGABYTES).map(|()| true)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
@@ -346,7 +352,7 @@ impl QueryTab {
         self.connection = entry.connection.clone();
         self.access = entry.access;
         self.base_access = entry.access;
-        self.password = entry.password.clone();
+        self.login = entry.login.clone();
         self.needs_approval = entry.is_changed();
         self.catalog = entry.shared.clone();
         self.schema.replace(None);
@@ -499,6 +505,13 @@ impl QueryTab {
                 this.menu = None;
             },
         ));
+    }
+
+    pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.take() {
+            menu.close(window, cx);
+            cx.notify();
+        }
     }
 
     // The menu of the SQL editor, and of the text and messages views, which only give text away
@@ -675,16 +688,16 @@ impl QueryTab {
             }
         }));
 
-        let runtime = cx.global::<Runtime>().0.clone();
+        let runtime = cx.global::<Runtime>().clone();
         let session = self.session.clone();
         let connection = self.connection.clone();
-        let password = self.password.clone();
+        let login = self.login.clone();
         let access = self.access;
         let schema = self.schema.borrow().clone();
         self._run = Some(cx.spawn_in(window, async move |this, cx| {
             let session = match session {
                 Some(session) => session,
-                None => match open(runtime, connection, password, access, schema).await {
+                None => match open(runtime, connection, login, access, schema).await {
                     Ok(session) => Rc::new(session),
                     Err(error) => {
                         this.update_in(cx, |this, window, cx| {
@@ -1123,13 +1136,13 @@ impl QueryTab {
                 let choices = shell
                     .read_with(cx, |shell, _| shell.connection_names())
                     .unwrap_or_default();
-                for (index, (connection_id, name)) in choices.into_iter().enumerate() {
+                for (connection_id, name) in choices {
                     let shell = shell.clone();
                     menu = menu.item(menu_item(name).checked(connection_id == current).on_click(
                         move |_, window, cx| {
                             shell
                                 .update(cx, |shell, cx| {
-                                    shell.connect_tab(tab_id, index, window, cx);
+                                    shell.connect_tab(tab_id, &connection_id, window, cx);
                                 })
                                 .ok();
                         },
@@ -1644,7 +1657,7 @@ fn replace_unchanged(path: &Path, before: &str, text: &str) -> anyhow::Result<()
         anyhow::bail!("{} changed on disk", file_title(path));
     }
 
-    replace_file(path, text)
+    replace_capped(path, text, MAX_QUERY_MEGABYTES)
 }
 
 fn has_changed(path: &Path, before: &str) -> bool {
@@ -1705,39 +1718,39 @@ fn refuses_writes(error: &DbError) -> bool {
 }
 
 pub async fn open(
-    runtime: tokio::runtime::Handle,
+    runtime: Runtime,
     connection: Connection,
-    password: Option<Password>,
+    login: Login,
     access: Access,
     schema: Option<String>,
 ) -> Result<Session, DbError> {
     let is_file = connection.target.engine() == Engine::Sqlite;
-    let (password, keyring_error) = match password {
-        None if !is_file => {
-            let account = connection.keyring_account();
-            match runtime
-                .spawn_blocking(move || SystemKeyring.get(&account))
-                .await
-            {
-                Ok(Ok(password)) => (password, None),
-                Ok(Err(error)) => (None, Some(error.to_string())),
-                Err(error) => (None, Some(error.to_string())),
-            }
+    let (password, keyring_error) = if is_file {
+        (None, None)
+    } else {
+        let keyring = runtime.keyring.clone();
+        match runtime
+            .tokio
+            .spawn_blocking(move || login.password(&*keyring))
+            .await
+        {
+            Ok(Ok(password)) => (password, None),
+            Ok(Err(error)) => (None, Some(error.to_string())),
+            Err(error) => (None, Some(error.to_string())),
         }
-        password => (password, None),
     };
 
-    runtime
-        .spawn(Session::open_in(
-            connection.target,
-            password,
-            access,
-            schema,
-        ))
+    // Whoever gives up on the connection closes it: the set stops its task when it is dropped
+    let mut opening = JoinSet::new();
+    let session = Session::open_in(connection.target, password, access, schema);
+    opening.spawn_on(session, &runtime.tokio);
+    opening
+        .join_next()
         .await
-        .unwrap_or_else(|error| {
+        .and_then(Result::ok)
+        .unwrap_or_else(|| {
             Err(DbError {
-                message: error.to_string(),
+                message: "the connection task stopped".to_string(),
                 connection_lost: true,
                 ..DbError::default()
             })

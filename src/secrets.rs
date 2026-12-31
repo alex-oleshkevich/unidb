@@ -6,6 +6,7 @@ use keyring::{Entry, Error};
 use secrecy::ExposeSecret as _;
 
 use crate::db::Password;
+use crate::project::Connection;
 
 const SERVICE: &str = "unidb";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -24,6 +25,34 @@ pub trait Keyring: Send + Sync {
     fn get(&self, account: &str) -> Result<Option<Password>, SecretError>;
     fn set(&self, account: &str, password: &Password) -> Result<(), SecretError>;
     fn delete(&self, account: &str) -> Result<(), SecretError>;
+}
+
+// Which password opens a connection. The account is the one it was opened with: the kind
+// is a part of it, and changing the kind does not change who signs in
+#[derive(Clone, Debug)]
+pub enum Login {
+    Given(Password),
+    Stored(String),
+}
+
+impl Login {
+    pub fn of(connection: &Connection, password: Option<Password>) -> Self {
+        password.map_or_else(|| Self::Stored(connection.keyring_account()), Self::Given)
+    }
+
+    pub fn given(&self) -> Option<&Password> {
+        match self {
+            Self::Given(password) => Some(password),
+            Self::Stored(_) => None,
+        }
+    }
+
+    pub fn password(&self, keyring: &dyn Keyring) -> Result<Option<Password>, SecretError> {
+        match self {
+            Self::Given(password) => Ok(Some(password.clone())),
+            Self::Stored(account) => keyring.get(account),
+        }
+    }
 }
 
 pub struct SystemKeyring;

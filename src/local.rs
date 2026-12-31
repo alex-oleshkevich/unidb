@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
-use crate::db::Access;
+use crate::db::{Access, Target};
 use crate::project::{Connection, replace_file};
 
 const FILE: &str = "local.json";
@@ -36,6 +37,17 @@ impl Approval {
 
     pub fn covers(&self, connection: &Connection) -> bool {
         self.target == connection.details()
+    }
+
+    // A key signs in as the user, so a project file can not pick one before the user has seen it
+    pub fn is_needed(approval: Option<&Self>, connection: &Connection) -> bool {
+        match approval {
+            Some(approval) => !approval.covers(connection),
+            None => connection
+                .target
+                .server()
+                .is_some_and(|server| server.client_cert.is_some()),
+        }
     }
 
     fn access(&self) -> Access {
@@ -133,6 +145,23 @@ impl Local {
         self.dir
             .join("scratchpads")
             .join(format!("{project_id}.sql"))
+    }
+
+    // A database opened by its address has no project, so its address names the file
+    pub fn scratchpad_of(&self, target: &Target) -> PathBuf {
+        let place = match target {
+            Target::Sqlite(path) => format!("{path:?}"),
+            Target::Postgres(server) | Target::MySql(server) => format!(
+                "{:?} {} {} {:?} {:?}",
+                target.engine(),
+                server.host.to_ascii_lowercase(),
+                server.port,
+                server.user,
+                server.database
+            ),
+        };
+
+        self.scratchpad(&hex::encode(Sha256::digest(place)))
     }
 
     pub fn new_project(&self) -> Result<PathBuf> {

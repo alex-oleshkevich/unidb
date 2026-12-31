@@ -2,6 +2,7 @@ mod cell_menu;
 mod connection_form;
 mod controls;
 mod dialogs;
+mod draft;
 mod finder;
 mod fragment;
 mod frame_stats;
@@ -21,17 +22,21 @@ mod value_panel;
 mod window_controls;
 mod windows;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::input::ShowCompletions;
-use gpui_kit::{Global, KeyBinding, px, size};
+use gpui_kit::{App, Global, KeyBinding, px, size};
 use rever_ui::Metrics;
 
-use crate::db::{Password, Target};
-use crate::local::{KnownProject, Local, State};
+use crate::db::{Access, Password, Target, Tls};
+use crate::local::{Approval, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
+use crate::secrets::{Keyring, Login, SecretError, SystemKeyring};
+pub use draft::Draft;
 use windows::Windows;
+pub use windows::open;
 
 const APP_ID: &str = "me.aresa.unidb";
 
@@ -76,7 +81,11 @@ gpui_kit::actions!(
     ]
 );
 
-pub struct Runtime(pub tokio::runtime::Handle);
+#[derive(Clone)]
+pub struct Runtime {
+    pub tokio: tokio::runtime::Handle,
+    pub keyring: Arc<dyn Keyring>,
+}
 
 impl Global for Runtime {}
 
@@ -85,6 +94,7 @@ pub struct Opened {
     pub connections: Vec<Connection>,
     pub queries: Vec<PathBuf>,
     pub password: Option<Password>,
+    pub scratchpad: PathBuf,
     // None for a database opened by its address
     pub project: Option<OpenedProject>,
 }
@@ -111,6 +121,7 @@ impl Opened {
             connections: project.connections().to_vec(),
             queries: project.queries()?,
             password: None,
+            scratchpad: local.scratchpad(&known.project_id),
             project: Some(OpenedProject {
                 state: local.read()?,
                 project,
@@ -140,10 +151,12 @@ impl Opened {
     }
 
     pub fn quick(address: &str) -> Result<Self> {
-        let (connection, password) = connection_at(address)?;
+        let (mut connection, password) = connection_at(address)?;
+        connection.target.hash_certificates();
 
         Ok(Self {
             name: connection.name.clone(),
+            scratchpad: Local::system()?.scratchpad_of(&connection.target),
             connections: vec![connection],
             queries: Vec::new(),
             password,
@@ -158,9 +171,23 @@ impl Opened {
     }
 }
 
+// Reads no file, so a form can call it while the user types
 fn connection_at(address: &str) -> Result<(Connection, Option<Password>)> {
     let (mut target, password) = Target::parse(address)?;
-    if let Target::Sqlite(path) = &mut target {
+    let paths: Vec<&mut PathBuf> = match &mut target {
+        Target::Sqlite(path) => vec![path],
+        Target::Postgres(server) | Target::MySql(server) => {
+            let ca = match &mut server.tls {
+                Tls::Verified { ca: Some(ca) } => Some(&mut ca.path),
+                _ => None,
+            };
+            let client_cert = server.client_cert.iter_mut();
+            ca.into_iter()
+                .chain(client_cert.flat_map(|client| [&mut client.cert.path, &mut client.key]))
+                .collect()
+        }
+    };
+    for path in paths {
         *path = std::path::absolute(&*path)?;
     }
     let name = match &target {
@@ -172,11 +199,8 @@ fn connection_at(address: &str) -> Result<(Connection, Option<Password>)> {
         }
     }
     .context("the address names no database")?;
-    let kind = if target.is_local() {
-        ConnectionKind::Local
-    } else {
-        ConnectionKind::Production
-    };
+    let host = target.server().map_or("", |server| server.host.as_str());
+    let kind = ConnectionKind::default_for(host);
 
     let connection = Connection {
         connection_id: uuid::Uuid::new_v4().to_string(),
@@ -185,6 +209,48 @@ fn connection_at(address: &str) -> Result<(Connection, Option<Password>)> {
         target,
     };
     Ok((connection, password))
+}
+
+// The password goes to the keyring alone; when that fails, the connection itself is still kept
+pub fn save_to_project(
+    root: &Path,
+    local: &Local,
+    keyring: &dyn Keyring,
+    connection: &Connection,
+    access: Access,
+    login: &Login,
+) -> Result<Option<SecretError>> {
+    Project::open(root)?.save_connection(connection.clone())?;
+
+    let project_id = local.opened(root)?.project_id;
+    let approval = Approval::new(connection, access);
+    local.update(|state| state.approve(&project_id, &connection.connection_id, approval))?;
+
+    Ok(store_login(keyring, connection, login).err())
+}
+
+// The account names the kind, and the kind may have changed since the user signed in
+fn store_login(
+    keyring: &dyn Keyring,
+    connection: &Connection,
+    login: &Login,
+) -> Result<(), SecretError> {
+    let account = connection.keyring_account();
+    if connection.target.server().is_none()
+        || matches!(login, Login::Stored(stored) if *stored == account)
+    {
+        return Ok(());
+    }
+
+    let password = match (login, login.password(keyring)) {
+        // Nothing was given, so nothing is lost
+        (Login::Stored(_), Err(SecretError::NoService)) => None,
+        (_, password) => password?,
+    };
+    match password {
+        Some(password) => keyring.set(&account, &password),
+        None => Ok(()),
+    }
 }
 
 pub fn run(opened: Opened) -> Result<()> {
@@ -197,14 +263,11 @@ pub fn run(opened: Opened) -> Result<()> {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
-            gpui_kit::init(cx);
-            rever_ui::init(METRICS, cx);
-            cx.set_global(Runtime(handle));
-            cx.bind_keys(key_bindings());
-            cx.set_global(Windows::default());
-            cx.set_prompt_builder(prompt::themed_prompt);
-            cx.on_action(|_: &Quit, cx| cx.defer(windows::quit));
-            cx.on_action(|_: &ToggleTheme, cx| theme::toggle(cx));
+            let runtime = Runtime {
+                tokio: handle,
+                keyring: Arc::new(SystemKeyring),
+            };
+            init(runtime, cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -216,6 +279,17 @@ pub fn run(opened: Opened) -> Result<()> {
         });
 
     Ok(())
+}
+
+pub fn init(runtime: Runtime, cx: &mut App) {
+    gpui_kit::init(cx);
+    rever_ui::init(METRICS, cx);
+    cx.set_global(runtime);
+    cx.bind_keys(key_bindings());
+    cx.set_global(Windows::default());
+    cx.set_prompt_builder(prompt::themed_prompt);
+    cx.on_action(|_: &Quit, cx| cx.defer(windows::quit));
+    cx.on_action(|_: &ToggleTheme, cx| theme::toggle(cx));
 }
 
 // KeyBinding::new panics on GPUI's own "secondary-" alias

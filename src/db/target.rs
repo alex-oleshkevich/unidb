@@ -5,7 +5,7 @@ use percent_encoding::percent_decode_str;
 use secrecy::SecretString;
 use url::Url;
 
-use super::tls::CaFile;
+use super::tls::{CertFile, ClientCert};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -22,11 +22,40 @@ pub enum Engine {
 
 pub type Password = SecretString;
 
+// The weaker mode is the smaller one
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TlsMode {
+    Off,
+    Unverified,
+    Verified,
+}
+
+impl TlsMode {
+    // A password for a remote server does not leave this computer unchecked
+    pub fn default_for(host: &str) -> Self {
+        if is_local_host(host) {
+            Self::Off
+        } else {
+            Self::Verified
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tls {
     Off,
     Unverified,
-    Verified { ca: Option<CaFile> },
+    Verified { ca: Option<CertFile> },
+}
+
+impl Tls {
+    pub fn mode(&self) -> TlsMode {
+        match self {
+            Self::Off => TlsMode::Off,
+            Self::Unverified => TlsMode::Unverified,
+            Self::Verified { .. } => TlsMode::Verified,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +65,7 @@ pub struct Server {
     pub user: String,
     pub database: Option<String>,
     pub tls: Tls,
+    pub client_cert: Option<ClientCert>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +85,8 @@ pub enum TargetError {
     NoUser,
     #[error("{0} is not a TLS mode")]
     TlsMode(String),
+    #[error("a client certificate needs both sslcert and sslkey")]
+    HalfClientCert,
 }
 
 impl Target {
@@ -88,13 +120,15 @@ impl Target {
         let database = Some(decode(url.path().trim_start_matches('/'))?)
             .filter(|database| !database.is_empty());
         let password = url.password().map(decode).transpose()?.map(Password::from);
-        let tls = tls_mode(&url, &host)?;
+        let client_cert = client_cert(&url)?;
+        let tls = tls_mode(&url, &host, client_cert.is_some())?;
 
         let server = Server {
             port: url.port().unwrap_or(default_port),
             host,
             user,
             database,
+            client_cert: client_cert.filter(|_| tls != Tls::Off),
             tls,
         };
 
@@ -109,27 +143,72 @@ impl Target {
         }
     }
 
-    pub fn is_local(&self) -> bool {
+    // Reads the files the target names, so it stays off the main thread
+    pub fn hash_certificates(&mut self) {
+        let (Self::Postgres(server) | Self::MySql(server)) = self else {
+            return;
+        };
+
+        if let Tls::Verified { ca: Some(ca) } = &mut server.tls {
+            ca.hash();
+        }
+        if let Some(client_cert) = &mut server.client_cert {
+            client_cert.cert.hash();
+        }
+    }
+
+    pub fn server(&self) -> Option<&Server> {
         match self {
-            Self::Postgres(server) | Self::MySql(server) => is_loopback(&server.host),
-            Self::Sqlite(_) => true,
+            Self::Postgres(server) | Self::MySql(server) => Some(server),
+            Self::Sqlite(_) => None,
         }
     }
 }
 
-fn tls_mode(url: &Url, host: &str) -> Result<Tls, TargetError> {
-    let option = |names: [&str; 2]| {
-        url.query_pairs()
-            .find(|(name, _)| names.contains(&name.as_ref()))
-            .map(|(_, value)| value.into_owned())
-    };
-    let ca = option(["sslrootcert", "ssl-ca"]).map(|path| CaFile::new(path.into()));
+// Tells what the address asks for from what it leaves to the default
+pub fn names_tls(address: &str) -> bool {
+    Url::parse(address).is_ok_and(|url| {
+        [MODE, CA, CERT]
+            .iter()
+            .any(|names| option(&url, *names).is_some())
+    })
+}
 
-    let Some(mode) = option(["sslmode", "ssl-mode"]) else {
-        return Ok(if is_loopback(host) && ca.is_none() {
-            Tls::Off
-        } else {
+// PostgreSQL's name, then MySQL's
+const MODE: [&str; 2] = ["sslmode", "ssl-mode"];
+const CA: [&str; 2] = ["sslrootcert", "ssl-ca"];
+const CERT: [&str; 2] = ["sslcert", "ssl-cert"];
+const KEY: [&str; 2] = ["sslkey", "ssl-key"];
+
+fn option(url: &Url, names: [&str; 2]) -> Option<String> {
+    url.query_pairs()
+        .find(|(name, _)| names.contains(&name.as_ref()))
+        .map(|(_, value)| value.into_owned())
+}
+
+fn client_cert(url: &Url) -> Result<Option<ClientCert>, TargetError> {
+    match (option(url, CERT), option(url, KEY)) {
+        (None, None) => Ok(None),
+        (Some(cert), Some(key)) => Ok(Some(ClientCert {
+            cert: CertFile::named(cert.into()),
+            key: key.into(),
+        })),
+        _ => Err(TargetError::HalfClientCert),
+    }
+}
+
+fn tls_mode(url: &Url, host: &str, has_client_cert: bool) -> Result<Tls, TargetError> {
+    let ca = option(url, CA).map(|path| CertFile::named(path.into()));
+
+    let Some(mode) = option(url, MODE) else {
+        return Ok(if ca.is_some() || has_client_cert {
             Tls::Verified { ca }
+        } else {
+            match TlsMode::default_for(host) {
+                TlsMode::Off => Tls::Off,
+                TlsMode::Unverified => Tls::Unverified,
+                TlsMode::Verified => Tls::Verified { ca: None },
+            }
         });
     };
 
@@ -144,8 +223,11 @@ fn tls_mode(url: &Url, host: &str) -> Result<Tls, TargetError> {
     }
 }
 
-fn is_loopback(host: &str) -> bool {
-    host == "localhost"
+pub fn is_local_host(host: &str) -> bool {
+    host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        // A folder with a Unix socket
+        || host.starts_with('/')
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|address| address.is_loopback())

@@ -1,11 +1,12 @@
 use std::rc::Rc;
 
-use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
+use super::Runtime;
 use super::query_tab::open;
-use crate::db::{Access, DbError, Password, Session};
+use crate::db::{Access, DbError, Session};
 use crate::project::Connection;
+use crate::secrets::Login;
 
 // The tree and the table tabs of a connection read through one session
 #[derive(Clone, Default)]
@@ -18,9 +19,9 @@ impl SharedReader {
 
     pub async fn session(
         &self,
-        runtime: Handle,
+        runtime: Runtime,
         connection: Connection,
-        password: Option<Password>,
+        login: Login,
     ) -> Result<Rc<Session>, DbError> {
         // Held while connecting, so that a second caller waits for the same session
         let mut shared = self.0.lock().await;
@@ -29,7 +30,7 @@ impl SharedReader {
         }
 
         // The tree and the tables only read, whatever the connection allows
-        let session = open(runtime, connection, password, Access::ReadOnly, None).await?;
+        let session = open(runtime, connection, login, Access::ReadOnly, None).await?;
 
         Ok(shared.insert(Rc::new(session)).clone())
     }

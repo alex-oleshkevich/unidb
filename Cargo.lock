@@ -8200,6 +8200,7 @@ dependencies = [
  "rever-ui",
  "rusqlite",
  "rustls",
+ "rustls-native-certs",
  "rustls-platform-verifier",
  "secrecy",
  "serde",

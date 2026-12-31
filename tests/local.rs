@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use unidb::db::{Access, Target};
+use unidb::db::{Access, CertFile, ClientCert, Server, Target, Tls};
 use unidb::local::{Approval, Local, State};
 use unidb::project::{Connection, ConnectionKind};
 
@@ -62,6 +62,38 @@ fn an_unknown_connection_is_read_only() {
     let access = State::default().access("shop", &connection("/a.db"));
 
     assert_eq!(access, Access::ReadOnly);
+}
+
+// A project file can not make the program sign in with a key the user has not approved here.
+// GIVEN a connection from a project file that names a client certificate and a key
+// WHEN it was never approved, then approved, then points at another key
+// THEN it needs approval, needs none, and needs it again
+// AND a connection without a key needs none the first time
+#[test]
+fn a_key_file_needs_approval_first() {
+    let mut signed = connection("");
+    let server = |key: &str| {
+        Target::Postgres(Server {
+            host: "db.acme.dev".into(),
+            port: 5432,
+            user: "ann".into(),
+            database: None,
+            tls: Tls::Verified { ca: None },
+            client_cert: Some(ClientCert {
+                cert: CertFile::new(PathBuf::from("ann.pem")),
+                key: PathBuf::from(key),
+            }),
+        })
+    };
+    signed.target = server("ann.key");
+    assert!(Approval::is_needed(None, &signed));
+
+    let approval = Approval::new(&signed, Access::ReadOnly);
+    assert!(!Approval::is_needed(Some(&approval), &signed));
+    signed.target = server("/home/ann/.ssh/id_ed25519");
+    assert!(Approval::is_needed(Some(&approval), &signed));
+
+    assert!(!Approval::is_needed(None, &connection("/a.db")));
 }
 
 #[test]

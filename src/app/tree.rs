@@ -163,7 +163,14 @@ impl Builder<'_> {
         // Only an item with children can be opened, and opening is what connects
         match &entry.schema {
             Schema::Closed | Schema::Loading => item.child(self.note(index, "Connecting…")),
-            Schema::Changed => item.child(self.note(index, "Target changed")),
+            Schema::Changed => {
+                let text = if entry.is_known() {
+                    "Target changed"
+                } else {
+                    "Not approved"
+                };
+                item.child(self.note(index, text))
+            }
             Schema::Failed(error) => {
                 let text = match &error.hint {
                     Some(hint) => format!("{}\n{hint}", error.message),

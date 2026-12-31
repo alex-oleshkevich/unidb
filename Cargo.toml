@@ -20,6 +20,7 @@ percent-encoding = "2.3.2"
 rever-ui = { git = "https://github.com/alex-oleshkevich/rever", rev = "8e397c9b1597ec37d1ab5a24e4a4c6cfe63a018d" }
 rusqlite = { version = "0.44.0", features = ["bundled", "hooks", "column_decltype"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
 rustls-platform-verifier = "0.7.1"
 secrecy = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
