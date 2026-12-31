@@ -25,6 +25,7 @@ pub enum Pick {
     Table { entry: usize, table: usize },
     Query(usize),
     Scratchpad,
+    Past(i64),
     Command(Box<dyn Action>),
 }
 
@@ -43,7 +44,7 @@ pub enum FinderEvent {
 }
 
 pub struct Finder {
-    pub all: Rc<Vec<Found>>,
+    pub all: Vec<Rc<Found>>,
     shown: Vec<usize>,
     query: String,
     command: Entity<CommandState>,
@@ -56,7 +57,7 @@ impl Finder {
         let command = cx.new(|cx| CommandState::new(window, cx));
         command.read(cx).focus_handle(cx).focus(window, cx);
         let mut this = Self {
-            all: Rc::new(all),
+            all: all.into_iter().map(Rc::new).collect(),
             shown: Vec::new(),
             query: String::new(),
             command,
@@ -64,6 +65,13 @@ impl Finder {
         this.search("", cx);
 
         this
+    }
+
+    // What takes a while to read comes after the rest is shown
+    pub fn extend(&mut self, more: impl IntoIterator<Item = Found>, cx: &mut Context<Self>) {
+        self.all.extend(more.into_iter().map(Rc::new));
+        let query = self.query.clone();
+        self.search(&query, cx);
     }
 
     fn search(&mut self, query: &str, cx: &mut Context<Self>) {
@@ -98,12 +106,11 @@ impl Render for Finder {
         let searched = this.clone();
         let dismissed = this.clone();
         let items = self.shown.iter().map(|index| {
-            let all = self.all.clone();
-            let index = *index;
-            let marks = matched(&self.query, &all[index].label);
+            let found = self.all[*index].clone();
+            let marks = matched(&self.query, &found.label);
             CommandItem::new()
-                .label(all[index].label.clone())
-                .child(move |_, cx| found_row(&all[index], &marks, cx))
+                .label(found.label.clone())
+                .child(move |_, cx| found_row(&found, &marks, cx))
         });
         let list = palette(&self.command, window)
             .placeholder("Command or object")

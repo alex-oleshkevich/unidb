@@ -8192,6 +8192,7 @@ dependencies = [
  "futures-util",
  "gpui-kit",
  "hex",
+ "jiff 1.1.1",
  "keyring",
  "lsp-types",
  "mysql_async",

@@ -18,6 +18,7 @@ use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use unidb::app::{self, Opened, OpenedProject};
 use unidb::db::Password;
+use unidb::history::{History, Outcome};
 use unidb::local::Local;
 use unidb::project::Project;
 use unidb::secrets::{Keyring, SecretError};
@@ -81,6 +82,7 @@ fn open(file: &str, cx: &mut TestAppContext) -> Opening {
         queries: Vec::new(),
         password: None,
         scratchpad: local.scratchpad(&known.project_id),
+        history: History::new(local.clone(), &known.project_id),
         project: Some(OpenedProject {
             state: local.read().unwrap(),
             project,
@@ -232,6 +234,7 @@ fn open_refused(cx: &mut TestAppContext) -> (Opening, impl FnOnce() + use<>) {
     let mut opened = Opened::quick(&address).unwrap();
     opened.password = Some("typed".into());
     opened.scratchpad = data.path().join("scratchpad.sql");
+    opened.history = History::new(Local::at(data.path()), "test");
     let root = tempfile::tempdir().unwrap();
     let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
 
@@ -510,6 +513,7 @@ fn runs_every_statement_of_a_long_script(cx: &mut TestAppContext) {
     let mut opened = Opened::quick(&format!("sqlite://{}", file.display())).unwrap();
     let data = tempfile::tempdir().unwrap();
     opened.scratchpad = data.path().join("scratchpad.sql");
+    opened.history = History::new(Local::at(data.path()), "test");
     let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
 
     let script: String = (1..=60)
@@ -540,4 +544,126 @@ fn runs_every_statement_of_a_long_script(cx: &mut TestAppContext) {
         assert!(window.try_find_by_label("11").is_some());
         assert!(window.try_find_by_label("60").is_some());
     });
+}
+
+// A SQLite file with an empty table "sales", opened by its address
+fn open_sales(cx: &mut TestAppContext) -> (Opening, rusqlite::Connection, History) {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("till.db");
+    let table = rusqlite::Connection::open(&file).unwrap();
+    table.execute("create table sales (n integer)", []).unwrap();
+    let mut opened = Opened::quick(&format!("sqlite://{}", file.display())).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let history = History::new(Local::at(data.path()), "test");
+    opened.scratchpad = data.path().join("scratchpad.sql");
+    opened.history = history.clone();
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+
+    (opening, table, history)
+}
+
+impl Opening {
+    // The query runs on real threads
+    fn wait_for(&self, cx: &mut TestAppContext, is_there: impl Fn(&mut Window) -> bool) {
+        let started = Instant::now();
+        while !self.with(cx, |window, _| is_there(window)) {
+            assert!(started.elapsed() < PATIENCE, "it never came");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+// A past command comes back as text, and only the user runs it.
+// GIVEN an insert and a failed command that were run
+// WHEN the user opens the history and clicks the insert
+// THEN both are listed, and a search for "missing" leaves the failed one
+// AND the insert is the text of a new tab, and the table still has one row
+#[gpui_kit::test]
+fn a_past_command_opens_without_running(cx: &mut TestAppContext) {
+    let (opening, table, history) = open_sales(cx);
+    let insert = "insert into sales values (7)";
+    let failed = "select * from missing";
+    opening.paste(&format!("{insert};\n{failed}"), cx);
+    opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
+
+    opening.with(cx, |window, cx| window.click("toggle-history", cx));
+    opening.wait_for(cx, |window| {
+        window.try_find_by_label(insert).is_some() && window.try_find_by_label(failed).is_some()
+    });
+    let outcomes: Vec<Outcome> = history
+        .list("")
+        .unwrap()
+        .iter()
+        .map(|past| past.outcome)
+        .collect();
+    assert_eq!(outcomes, [Outcome::Failed, Outcome::Done]);
+
+    opening.type_into("Search history", "missing", cx);
+    opening.wait_for(cx, |window| window.try_find_by_label(insert).is_none());
+    opening.with(cx, |window, _| {
+        assert!(window.try_find_by_label(failed).is_some());
+    });
+    opening.type_into("Search history", "", cx);
+    for _ in 0.."missing".len() {
+        opening.with(cx, |window, cx| window.press("backspace", cx));
+    }
+    opening.wait_for(cx, |window| window.try_find_by_label(insert).is_some());
+
+    opening.with(cx, |window, cx| {
+        let row = window.find_by_label(insert).bounds().center();
+        window.drag(row, row, cx);
+    });
+    opening.wait_for(cx, |window| window.try_find_by_label("Query 1").is_some());
+    let rows: i64 = table
+        .query_row("select count(*) from sales", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(history.list("").unwrap().len(), 2);
+}
+
+// The palette finds past commands too.
+// GIVEN an insert that was run
+// WHEN the user types "sales values" in the palette and presses Enter
+// THEN the insert opens in a new tab and the table still has one row
+#[gpui_kit::test]
+fn the_palette_opens_a_past_command(cx: &mut TestAppContext) {
+    let (opening, table, history) = open_sales(cx);
+    let insert = "insert into sales values (7)";
+    opening.paste(insert, cx);
+    opening.with(cx, |window, cx| window.press("secondary-enter", cx));
+    opening.wait_for(cx, |_| !history.list("").unwrap().is_empty());
+
+    opening.with(cx, |window, cx| window.press("secondary-p", cx));
+    opening.with(cx, |window, cx| window.input("sales values", cx));
+    opening.wait_for(cx, |window| window.try_find_by_label(insert).is_some());
+    opening.with(cx, |window, cx| window.press("enter", cx));
+
+    opening.wait_for(cx, |window| window.try_find_by_label("Query 1").is_some());
+    let rows: i64 = table
+        .query_row("select count(*) from sales", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+// Clearing asks first.
+// GIVEN a command in the history
+// WHEN the user presses "Clear" and answers "Cancel", then presses it again and agrees
+// THEN the command stays after the first answer and is gone after the second
+#[gpui_kit::test]
+fn clearing_the_history_asks_once(cx: &mut TestAppContext) {
+    let (opening, _table, history) = open_sales(cx);
+    opening.paste("select 1", cx);
+    opening.with(cx, |window, cx| window.press("secondary-enter", cx));
+    opening.with(cx, |window, cx| window.click("toggle-history", cx));
+    opening.wait_for(cx, |window| window.try_find_by_label("select 1").is_some());
+
+    opening.with(cx, |window, cx| window.click("clear-history", cx));
+    opening.with(cx, |window, _| assert!(window.has_active_prompt()));
+    opening.with(cx, |window, cx| window.press("escape", cx));
+    opening.with(cx, |window, _| assert!(!window.has_active_prompt()));
+    assert_eq!(history.list("").unwrap().len(), 1);
+
+    opening.with(cx, |window, cx| window.click("clear-history", cx));
+    opening.with(cx, |window, cx| window.press("enter", cx));
+    opening.wait_for(cx, |_| history.list("").unwrap().is_empty());
 }
