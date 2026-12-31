@@ -612,6 +612,35 @@ fn marks_copies_and_exports_cells(cx: &mut TestAppContext) {
     assert_eq!(fs::read_to_string(&path).unwrap(), "id,note\n1,first\n2,\n");
 }
 
+// A copy that ends late does not take the place of a newer one from a text field.
+// GIVEN a table whose first cell is being copied
+// WHEN the user copies "newer" from the search field before the cell is ready
+// THEN the clipboard keeps "newer"
+#[gpui_kit::test]
+fn a_late_copy_leaves_a_newer_one(cx: &mut TestAppContext) {
+    let opening = open_table(ORDERS, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+
+    // No answer reaches the window before this closure ends
+    opening.with(cx, |window, cx| {
+        window.press("secondary-c", cx);
+        window.press("secondary-p", cx);
+        window.input("newer", cx);
+        window.press("secondary-a", cx);
+        window.press("secondary-c", cx);
+    });
+
+    // The cell crosses from the thread that writes it to the window
+    for _ in 0..30 {
+        opening.with(cx, |_, _| {});
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("newer"));
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 // The export form is about the rows on the screen.
 // GIVEN a table with the export form open
 // WHEN the user reads the rows again with F5
