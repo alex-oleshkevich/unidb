@@ -38,11 +38,12 @@ pub fn open(opened: Opened, claim: Claim, cx: &mut App) {
         theme::follow(window, cx);
         let root = opened.root();
         let shell = cx.new(|cx| Shell::new(opened, window, cx));
+        let settings = shell.read(cx).settings.clone();
         cx.global_mut::<Windows>().0.push(Open {
             root,
             window: window.window_handle(),
             shell: shell.downgrade(),
-            settings: shell.read(cx).settings.clone(),
+            settings,
             _claim: claim,
         });
         shell
