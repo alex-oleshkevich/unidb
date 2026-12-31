@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use unidb::db::{Access, CertFile, ClientCert, Server, Target, Tls};
 use unidb::files::OnDisk;
-use unidb::project::{Connection, ConnectionKind, NewestFile, Project, save_query};
+use unidb::project::{Connection, ConnectionKind, NewestFile, Project, query_texts, save_query};
 
 const FILE: &str = r#"# shared with the team
 [[connections]]
@@ -328,6 +328,44 @@ fn does_not_save_a_query_it_could_not_open() {
 
     assert!(error.contains("larger than 16 MB"), "{error}");
     assert_eq!(project.queries().unwrap().len(), 1);
+}
+
+// The palette reads the start of a query and is not stopped by the ones it can not read.
+// GIVEN a query of 100 KB, one that was deleted, and one in another encoding
+// WHEN their texts are read for the palette
+// THEN the first is cut at 64 KB, the second has no text, and the third keeps its readable part
+#[test]
+fn reads_the_start_of_every_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    fs::write(path("long.sql"), "x".repeat(100 * 1024)).unwrap();
+    fs::write(path("latin.sql"), b"select 'caf\xe9'").unwrap();
+
+    let texts = query_texts(&[path("long.sql"), path("gone.sql"), path("latin.sql")]);
+
+    assert_eq!(texts[0].as_ref().unwrap().len(), 64 * 1024);
+    assert_eq!(texts[1], None);
+    assert!(texts[2].as_ref().unwrap().starts_with("select 'caf"));
+}
+
+// A folder full of long queries does not fill the memory.
+// GIVEN 70 queries of 64 KB each
+// WHEN their texts are read for the palette
+// THEN 4 MB of them are read, and the rest have no text
+#[test]
+fn reads_no_more_than_the_palette_may_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<PathBuf> = (0..70)
+        .map(|number| dir.path().join(format!("{number}.sql")))
+        .collect();
+    for path in &paths {
+        fs::write(path, "x".repeat(64 * 1024)).unwrap();
+    }
+
+    let texts = query_texts(&paths);
+
+    assert_eq!(texts.iter().flatten().count(), 64);
+    assert_eq!(texts[64], None);
 }
 
 // A save replaces only what it knows.

@@ -19,7 +19,7 @@ use tokio::runtime::Runtime;
 use unidb::app::{self, CloseWindow, Opened, OpenedProject};
 use unidb::db::Password;
 use unidb::local::{Claim, Local};
-use unidb::project::Project;
+use unidb::project::{ConnectionKind, Project};
 use unidb::secrets::{Keyring, SecretError};
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -144,6 +144,17 @@ impl Opening {
             act(window, cx)
         })
         .unwrap()
+    }
+
+    fn sees(&self, label: &str, cx: &mut TestAppContext) -> bool {
+        self.with(cx, |window, _| !window.find_all_by_label(label).is_empty())
+    }
+
+    fn lists(&self, label: &str, cx: &mut TestAppContext) -> bool {
+        self.with(cx, |window, _| {
+            let palette = window.within("palette");
+            !palette.find_all_by_label(label).is_empty()
+        })
     }
 
     fn press(&self, key: &str, cx: &mut TestAppContext) {
@@ -518,6 +529,268 @@ fn a_second_address_brings_no_certificates_of_the_first(cx: &mut TestAppContext)
     for label in ["CA file", "Client cert", "Client key"] {
         assert_eq!(opening.value(label, cx), "", "{label}");
     }
+}
+
+// Ctrl+P is for tables and queries alone, and Ctrl+K is for everything.
+// GIVEN a project with the query "quiet.sql"
+// WHEN "qui" is typed after Ctrl+P, and then after Ctrl+K
+// THEN the first list has the query and not the command "Quit"
+// AND the second one has both
+#[gpui_kit::test]
+fn only_the_palette_shows_commands(cx: &mut TestAppContext) {
+    let opening = open_queries(SQLITE_FILE, &[("quiet.sql", "select 1")], cx);
+
+    opening.press("secondary-p", cx);
+    opening.with(cx, |window, cx| window.input("qui", cx));
+    assert!(opening.lists("quiet.sql", cx));
+    assert!(!opening.lists("Quit", cx));
+    opening.press("escape", cx);
+
+    opening.press("secondary-k", cx);
+    opening.with(cx, |window, cx| window.input("qui", cx));
+    assert!(opening.lists("quiet.sql", cx));
+    assert!(opening.lists("Quit", cx));
+}
+
+// A query is found by what it says when its name says nothing.
+// GIVEN the queries "a.sql" with "FROM" and "shipments" on two lines and "b.sql" without
+// WHEN "from ship" is typed after Ctrl+P
+// THEN "a.sql" is the only one left
+#[gpui_kit::test]
+fn finds_a_query_by_its_text(cx: &mut TestAppContext) {
+    let queries = [
+        ("a.sql", "select *\nFROM\n  shipments"),
+        ("b.sql", "select 1"),
+    ];
+    let opening = open_queries(SQLITE_FILE, &queries, cx);
+
+    opening.press("secondary-p", cx);
+    opening.with(cx, |window, cx| window.input("from ship", cx));
+
+    assert!(opening.lists("a.sql", cx));
+    assert!(!opening.lists("b.sql", cx));
+}
+
+// The scratchpad has its own key.
+// GIVEN a project with a connection
+// WHEN Ctrl+Shift+S is pressed
+// THEN the scratchpad is open
+#[gpui_kit::test]
+fn a_key_opens_the_scratchpad(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let shown = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| window.find_all_by_label("Scratchpad").len())
+    };
+    // The tree may name it too
+    let before = shown(cx);
+
+    opening.press("secondary-shift-s", cx);
+
+    assert!(shown(cx) > before);
+}
+
+// The lock in the status bar leads to the question that opens it.
+// GIVEN a query on a connection that may only read
+// WHEN "Read-only" in the status bar is clicked
+// THEN the tab asks whether to allow writes
+#[gpui_kit::test]
+fn the_status_bar_leads_to_allowing_writes(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    assert!(!opening.sees("Allow", cx));
+
+    opening.with(cx, |window, cx| window.click("status-read-only", cx));
+
+    assert!(opening.sees("Allow", cx));
+}
+
+// The rows keep their room in a small window.
+// GIVEN an 800 px wide window with the tree open
+// WHEN the value panel opens
+// THEN the tree is hidden, and it comes back when the panel closes
+// AND it comes back when the window becomes 1280 px wide with the panel still open
+#[gpui_kit::test]
+fn the_tree_gives_its_place_to_the_value_panel(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let resize = |width: f32, cx: &mut TestAppContext| {
+        cx.simulate_window_resize(opening.window, size(px(width), px(600.)));
+    };
+    let has_tree =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("filter").is_some());
+    resize(800., cx);
+    assert!(has_tree(cx));
+
+    opening.press("secondary-alt-b", cx);
+    assert!(!has_tree(cx));
+    opening.press("secondary-alt-b", cx);
+    assert!(has_tree(cx));
+
+    opening.press("secondary-alt-b", cx);
+    assert!(!has_tree(cx));
+    resize(1280., cx);
+    assert!(has_tree(cx));
+}
+
+// A tree the user asks for beside the panel is theirs to keep.
+// GIVEN an 800 px wide window whose tree is hidden by the value panel
+// WHEN Ctrl+B shows the tree, hides it again, and the panel closes
+// THEN the tree stays hidden, as the user left it
+#[gpui_kit::test]
+fn a_tree_closed_by_hand_stays_closed(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let has_tree =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("filter").is_some());
+    cx.simulate_window_resize(opening.window, size(px(800.), px(600.)));
+    opening.press("secondary-alt-b", cx);
+
+    opening.press("secondary-b", cx);
+    assert!(has_tree(cx));
+    opening.press("secondary-b", cx);
+    opening.press("secondary-alt-b", cx);
+
+    assert!(!has_tree(cx));
+}
+
+// Keys still work after the place that had the focus is hidden.
+// GIVEN an 800 px wide window with the focus in the filter of the tree
+// WHEN Ctrl+Alt+B is pressed, and then once more
+// THEN the tree is hidden, and then it is back
+#[gpui_kit::test]
+fn keys_work_after_the_tree_is_hidden(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let has_tree =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("filter").is_some());
+    cx.simulate_window_resize(opening.window, size(px(800.), px(600.)));
+    opening.press("secondary-shift-f", cx);
+
+    opening.press("secondary-alt-b", cx);
+    assert!(!has_tree(cx));
+    opening.press("secondary-alt-b", cx);
+    assert!(has_tree(cx));
+}
+
+// A closed palette does not give the focus to a tree that is hidden by now.
+// GIVEN a 1280 px wide window with the value panel open and the focus in the filter of the tree
+// WHEN the palette opens, the window becomes 800 px wide, and Escape closes the palette
+// THEN the tree is hidden, and Ctrl+B still shows it
+#[gpui_kit::test]
+fn the_palette_gives_no_focus_to_a_hidden_tree(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let has_tree =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("filter").is_some());
+    cx.simulate_window_resize(opening.window, size(px(1280.), px(800.)));
+    opening.press("secondary-alt-b", cx);
+    opening.press("secondary-shift-f", cx);
+
+    opening.press("secondary-k", cx);
+    cx.simulate_window_resize(opening.window, size(px(800.), px(600.)));
+    opening.press("escape", cx);
+    assert!(!has_tree(cx));
+    opening.press("secondary-b", cx);
+    assert!(has_tree(cx));
+}
+
+// The palette opens the query it shows, though the list has changed under it.
+// GIVEN the queries "a.sql" and "b.sql", and "a.sql" deleted by another program
+// WHEN Refresh is clicked, the palette opens before the answer, and "b.sql" is picked after it
+// THEN "b.sql" is open
+#[gpui_kit::test]
+fn the_palette_opens_the_query_it_shows(cx: &mut TestAppContext) {
+    let queries = [("a.sql", "select 1"), ("b.sql", "select 2")];
+    let opening = open_queries(SQLITE_FILE, &queries, cx);
+    let shown = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| window.find_all_by_label("b.sql").len())
+    };
+    let before = shown(cx);
+    fs::remove_file(opening.root.path().join("queries/a.sql")).unwrap();
+
+    opening.with(cx, |window, cx| {
+        window.click("refresh", cx);
+        window.press("secondary-p", cx);
+    });
+    opening.with(cx, |window, cx| window.input("b.sql", cx));
+    opening.press("enter", cx);
+
+    assert!(shown(cx) > before);
+}
+
+// A database opened by its address has no form to allow writes in, so a query asks.
+// GIVEN a production SQLite file opened by its path, with its table "items" in a tab
+// WHEN "Read-only" in the status bar is clicked
+// THEN a query tab asks whether to allow writes
+#[gpui_kit::test]
+fn a_table_of_an_address_leads_to_allowing_writes(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let path = root.path().join("till.db");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("create table items (id integer)")
+        .unwrap();
+    let mut opened = Opened::quick(path.to_str().unwrap()).unwrap();
+    opened.connections[0].kind = ConnectionKind::Production;
+    opened.scratchpad = data.path().join("scratchpad.sql");
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+
+    // The schema crosses from another thread to the window
+    let started = Instant::now();
+    loop {
+        opening.press("secondary-p", cx);
+        opening.with(cx, |window, cx| window.input("items", cx));
+        if opening.lists("items", cx) {
+            break;
+        }
+        assert!(started.elapsed() < PATIENCE, "the schema did not load");
+        opening.press("escape", cx);
+        thread::sleep(Duration::from_millis(20));
+    }
+    opening.press("enter", cx);
+    assert!(!opening.sees("Allow", cx));
+
+    opening.with(cx, |window, cx| window.click("status-read-only", cx));
+
+    assert!(opening.sees("Allow", cx));
+}
+
+// The filter of a hidden tree brings the tree with it.
+// GIVEN an 800 px wide window whose tree is hidden by the value panel
+// WHEN Ctrl+Shift+F is pressed, and then Ctrl+B
+// THEN the tree is shown, and then hidden
+#[gpui_kit::test]
+fn the_filter_shows_the_tree(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let has_tree =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("filter").is_some());
+    cx.simulate_window_resize(opening.window, size(px(800.), px(600.)));
+    opening.press("secondary-alt-b", cx);
+    assert!(!has_tree(cx));
+
+    opening.press("secondary-shift-f", cx);
+    assert!(has_tree(cx));
+    opening.press("secondary-b", cx);
+    assert!(!has_tree(cx));
+}
+
+// A question that closes gives the focus to something on the screen.
+// GIVEN a 1280 px wide window with an unsaved query, the value panel, and the focus in the filter
+// WHEN Ctrl+W asks, the window becomes 800 px wide, and Escape closes the question
+// THEN the tree is hidden, and Ctrl+B still shows it
+#[gpui_kit::test]
+fn a_question_gives_no_focus_to_a_hidden_tree(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let has_tree =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("filter").is_some());
+    cx.simulate_window_resize(opening.window, size(px(1280.), px(800.)));
+    opening.with(cx, |window, cx| window.input("select 1", cx));
+    opening.press("secondary-alt-b", cx);
+    opening.press("secondary-shift-f", cx);
+
+    opening.press("secondary-w", cx);
+    opening.with(cx, |window, _| assert!(window.has_active_prompt()));
+    cx.simulate_window_resize(opening.window, size(px(800.), px(600.)));
+    opening.press("escape", cx);
+    assert!(!has_tree(cx));
+    opening.press("secondary-b", cx);
+    assert!(has_tree(cx));
 }
 
 // The query "a.sql" with "select 1", open and changed to "select 12"
