@@ -1172,7 +1172,7 @@ fn a_setting_applies_and_stays(cx: &mut TestAppContext) {
 // A command answers to its new key, and no more to the old one.
 // GIVEN the page Keys
 // WHEN New query is given F9, and F9 and Ctrl+T are pressed in the project window
-// THEN one query opens, and local.json has the key
+// THEN one query opens after the one the project starts with, and local.json has the key
 #[gpui_kit::test]
 fn a_command_moves_to_another_key(cx: &mut TestAppContext) {
     let opening = open(SQLITE_FILE, cx);
@@ -1185,9 +1185,9 @@ fn a_command_moves_to_another_key(cx: &mut TestAppContext) {
     let state = Local::at(opening.data.path()).read().unwrap();
     assert_eq!(state.keys.get("new_query").unwrap(), "f9");
     opening.press("secondary-t", cx);
-    assert!(!opening.sees("Query 1", cx));
+    assert!(!opening.sees("Query 2", cx));
     opening.press("f9", cx);
-    assert!(opening.sees("Query 1", cx));
+    assert!(opening.sees("Query 2", cx));
 }
 
 // A saved password is listed by the name of its connection and goes away by one click.
