@@ -584,6 +584,7 @@ impl SettingsWindow {
                 h_flex()
                     .id(("password", index))
                     .min_h(px(44.))
+                    .py(px(6.))
                     .gap(px(12.))
                     .border_b_1()
                     .border_color(palette.line)
@@ -962,16 +963,6 @@ impl Render for SettingsWindow {
                         .child(window_controls(window, cx)),
                 ),
             )
-            .children(self.error.clone().map(|error| {
-                div()
-                    .flex_none()
-                    .px(px(16.))
-                    .py(px(6.))
-                    .border_b_1()
-                    .border_color(palette.line)
-                    .text_color(palette.error)
-                    .child(error)
-            }))
             .child(
                 h_flex()
                     .flex_1()
@@ -1009,5 +1000,16 @@ impl Render for SettingsWindow {
                             .children(rows),
                     ),
             )
+            // Above the rows it would move them under a click
+            .children(self.error.clone().map(|error| {
+                div()
+                    .flex_none()
+                    .px(px(16.))
+                    .py(px(6.))
+                    .border_t_1()
+                    .border_color(palette.line)
+                    .text_color(palette.error)
+                    .child(error)
+            }))
     }
 }
