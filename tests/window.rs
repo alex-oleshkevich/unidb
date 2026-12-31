@@ -2149,6 +2149,33 @@ fn a_table_that_is_back_is_read_with_its_connection(cx: &mut TestAppContext) {
     });
 }
 
+// A mistake found here has nothing to do with the server, so "offline" does not hide it.
+// GIVEN the rows of a table, and a connection that is offline
+// WHEN a condition with an open bracket is sent
+// THEN the tab shows the error beside Reconnect
+#[gpui_kit::test]
+fn offline_does_not_hide_a_mistake(cx: &mut TestAppContext) {
+    let opening = open_items(cx);
+    let file = opening.root.path().join("till.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute("insert into items values (7)", [])
+        .unwrap();
+    opening.filter("id = 7", cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("7").is_empty()
+    });
+    let length = fs::read(&file).unwrap().len();
+    fs::write(&file, "x".repeat(length)).unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+
+    opening.filter("id in (1, 2", cx);
+
+    assert!(opening.with(cx, |window, _| window.try_find("table-error").is_some()));
+    assert!(opening.sees("Reconnect", cx));
+}
+
 // A tab with a session of its own shows that the server is there.
 // GIVEN a query that has run, and a tree that could not read the file later
 // WHEN the file is readable again, and the query runs in the same tab

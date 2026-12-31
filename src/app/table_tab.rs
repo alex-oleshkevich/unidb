@@ -55,9 +55,11 @@ const MESSAGE_CHARS: usize = 2_000;
 // A page that comes sooner shows no Stop button, which would only flash
 const STOP_AFTER: Duration = Duration::from_millis(300);
 
-// How far a page got. Only an unsent one is read without the user asking again
+// How far a page got. The first two are read again without the user asking
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reach {
+    // It is wrong for the table as the tree knows it
+    Refused,
     Unsent,
     // The connection was lost, and the page may be what took the server down
     Sent,
@@ -394,7 +396,9 @@ impl TableTab {
         self._load = None;
         let waits = match &self.load {
             Load::Restored { is_asked } => !is_asked || self.needs_approval,
-            Load::Failed { reach, .. } => is_same_server && *reach != Reach::Unsent,
+            Load::Failed { reach, .. } => {
+                is_same_server && matches!(reach, Reach::Sent | Reach::Answered)
+            }
             Load::Running { reach, .. } => is_same_server && reach.get() == Reach::Sent,
             Load::Stopped => is_same_server,
             Load::Idle | Load::Ready => false,
@@ -438,7 +442,7 @@ impl TableTab {
     // The tree has read the server, so a page that never left can go
     pub fn back_online(&mut self, cx: &mut Context<Self>) {
         if let Load::Failed {
-            reach: Reach::Unsent,
+            reach: Reach::Refused | Reach::Unsent,
             ..
         } = self.load
         {
@@ -448,14 +452,11 @@ impl TableTab {
     }
 
     // The user asks for the lost page once more, so it waits like one that was never sent
-    pub fn ask_lost(&mut self, cx: &mut Context<Self>) {
-        if let Load::Failed {
-            reach: Reach::Unsent | Reach::Sent,
-            ..
-        } = self.load
+    pub fn ask_lost(&mut self) {
+        if let Load::Failed { reach, .. } = &mut self.load
+            && *reach == Reach::Sent
         {
-            self.load = Load::Idle;
-            cx.notify();
+            *reach = Reach::Unsent;
         }
     }
 
@@ -747,7 +748,7 @@ impl TableTab {
                 "The tree has no table {}.{}",
                 self.table.schema, self.table.name
             );
-            self.fail(message, Reach::Unsent, cx);
+            self.fail(message, Reach::Refused, cx);
             return;
         };
         self.table = table;
@@ -756,7 +757,7 @@ impl TableTab {
         let sql = match PageSql::new(&self.table, engine, &page) {
             Ok(sql) => sql,
             Err(error) => {
-                self.fail(error.to_string(), Reach::Unsent, cx);
+                self.fail(error.to_string(), Reach::Refused, cx);
                 return;
             }
         };
@@ -771,7 +772,7 @@ impl TableTab {
             let columns = if is_current { grid.columns() } else { &[] };
             let shown: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
             if let Some(error) = misread_name(&sql, &page, &self.table, &shown) {
-                self.refuse(error, Reach::Unsent, &sql, page, cx);
+                self.refuse(error, Reach::Refused, &sql, page, cx);
                 return;
             }
         }

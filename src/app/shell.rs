@@ -1039,7 +1039,7 @@ impl Shell {
             if let OpenTab::Table(tab) = tab
                 && tab.read(cx).connection.connection_id == connection_id
             {
-                tab.update(cx, |tab, cx| tab.ask_lost(cx));
+                tab.update(cx, |tab, _| tab.ask_lost());
             }
         }
         self.load_tree(connection_id, window, cx);
