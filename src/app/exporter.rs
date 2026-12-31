@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use directories::UserDirs;
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
@@ -116,6 +117,7 @@ pub struct Exporter {
     null_text: Entity<InputState>,
     is_open: bool,
     save_focus: FocusHandle,
+    trap: FocusHandle,
     running: Option<Running>,
     done: Option<SharedString>,
     failure: Option<SharedString>,
@@ -154,6 +156,7 @@ impl Exporter {
             null_text,
             is_open: false,
             save_focus: cx.focus_handle(),
+            trap: cx.focus_handle(),
             running: None,
             done: None,
             failure: None,
@@ -519,6 +522,7 @@ impl Exporter {
                             .on_click(cx.listener(|this, _, _, cx| this.ask(Goal::File, cx))),
                     ),
             )
+            .focus_trap("export", &self.trap)
     }
 
     pub fn strip(&self, cx: &mut Context<Self>) -> Option<Div> {
