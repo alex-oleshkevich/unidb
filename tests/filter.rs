@@ -423,7 +423,7 @@ fn reports_a_quoted_name_that_is_no_column() {
         let page = Page {
             filter: filter.into(),
             order: order.into(),
-            number: 0,
+            ..Page::default()
         };
         let sql = PageSql::new(&table, Engine::Sqlite, &page).unwrap();
         let error = misread_name(&sql, &page, &table, &["added".to_string()])?;
