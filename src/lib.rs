@@ -7,6 +7,7 @@ pub mod export;
 pub mod files;
 pub mod filter;
 pub mod history;
+pub mod layout;
 pub mod local;
 pub mod project;
 pub mod secrets;

@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::TextSelection;
@@ -20,11 +21,11 @@ use gpui_kit::{
     AnyView, App, AppContext as _, Context, Entity, EntityId, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
     PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, canvas, div, px,
+    Subscription, Task, Window, canvas, div, px,
 };
 use rever_ui::{
-    Palette, Panel, Panels, Side, WorkbenchState, empty_state, icon_button, panel_head, picker,
-    status_bar, text_button, title_bar, workbench,
+    Palette, Panel, Panels, PanelsChanged, Side, WorkbenchState, empty_state, icon_button,
+    panel_head, picker, status_bar, text_button, title_bar, workbench,
 };
 
 use super::clipboard::{Claim, copy as copy_text};
@@ -50,10 +51,12 @@ use super::{
     RunStatement, Runtime, SaveQuery, ShowValue, StopStatement, ToggleHistory, ToggleTheme,
     ToggleTree, ToggleValue, save_to_project, windows,
 };
+use crate::browse::Page;
 use crate::catalog::{Catalog, Table};
 use crate::completion::quoted;
 use crate::db::{Access, DbError, Password, Target};
 use crate::files;
+use crate::layout::{Layout, LayoutFile, LeftPanel, SavedPanel, SavedTab};
 use crate::local::{Approval, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, Project};
 use crate::secrets::Login;
@@ -62,6 +65,7 @@ use crate::value::Related;
 const MESSAGE_CHARS: usize = 500;
 const PATH_CHARS: usize = 28;
 const ROW_HEIGHT: f32 = 26.;
+const SAVE_LAYOUT: Duration = Duration::from_secs(1);
 const MAX_PROJECTS: usize = 50;
 const QUERIES_MAX_HEIGHT: f32 = 220.;
 const COMMAND_CHARS: usize = 120;
@@ -127,12 +131,6 @@ struct Home {
     local: Local,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LeftPanel {
-    Databases,
-    History,
-}
-
 enum Overlay {
     Form(Entity<ConnectionForm>),
     SaveAs(Entity<SaveAs>),
@@ -196,6 +194,15 @@ pub struct Shell {
     untitled: usize,
     workbench: Entity<WorkbenchState>,
     tight: Option<Tight>,
+    // None when the tabs of this window are not kept
+    layout_file: Option<LayoutFile>,
+    layout: Option<Layout>,
+    layout_number: u64,
+    // The newest layout that is in the file
+    layout_landed: u64,
+    waits_to_save: bool,
+    // Tabs of a project that has no connection to show them in
+    unplaced: Vec<SavedTab>,
     value_panel: Entity<ValuePanel>,
     focus: FocusHandle,
     left_focus: FocusHandle,
@@ -205,20 +212,36 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(opened: Opened, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let panel = |open, size| Panel {
-            open,
-            size: px(size),
+        let (layout_file, layout, problem) = match opened.layout {
+            Some((file, Ok(mut layout))) => {
+                let problem = layout.problem.take();
+                (Some(file), layout, problem)
+            }
+            // The file may hold text the user never saved, so nothing is written over it
+            Some((_, Err(error))) => (None, Layout::default(), Some(format!("{error:#}"))),
+            None => (None, Layout::default(), None),
+        };
+        let panel = |saved: SavedPanel| Panel {
+            open: saved.is_open,
+            size: px(saved.size),
         };
         let workbench = cx.new(|cx| {
             WorkbenchState::new(
                 Panels {
-                    left: panel(true, 252.),
-                    bottom: panel(false, 200.),
-                    right: panel(false, 372.),
+                    left: panel(layout.tree),
+                    bottom: Panel {
+                        open: false,
+                        size: px(200.),
+                    },
+                    right: panel(layout.value),
                 },
                 cx,
             )
         });
+        cx.subscribe(&workbench, |this, _, _: &PanelsChanged, cx| {
+            this.save_layout_later(cx);
+        })
+        .detach();
 
         let tree = cx.new(|cx| TreeState::new(cx));
         cx.subscribe_in(&tree, window, Self::on_tree_event).detach();
@@ -311,13 +334,19 @@ impl Shell {
             query_rows: Rc::default(),
             query_tree: cx.new(|cx| TreeState::new(cx)),
             filter: None,
-            left: LeftPanel::Databases,
+            left: layout.left,
             history,
             tabs: Vec::new(),
             active: 0,
             untitled: 0,
             workbench,
             tight: None,
+            layout_file,
+            layout: None,
+            layout_number: 0,
+            layout_landed: 0,
+            waits_to_save: false,
+            unplaced: Vec::new(),
             value_panel: {
                 let shell = cx.entity();
                 cx.new(|cx| ValuePanel::new(&shell, window, cx))
@@ -327,11 +356,20 @@ impl Shell {
             value_focus: cx.focus_handle(),
             frame_stats: std::env::var_os("UNIDB_FRAME_STATS").map(|_| Rc::default()),
         };
+        if let Some(problem) = problem {
+            this.show(problem, cx);
+        }
+        if layout.left == LeftPanel::History && layout.tree.is_open {
+            this.history
+                .update(cx, |history, cx| history.show(true, cx));
+        }
+        this.restore_tabs(layout, window, cx);
+        this.fit_tree(window, cx);
         if this.entries.len() == 1 {
             this.connect(0, window, cx);
             if this.home.is_none() {
                 this.open_scratchpad(window, cx);
-            } else if !this.entries[0].is_changed() {
+            } else if this.tabs.is_empty() && !this.entries[0].is_changed() {
                 this.new_query(0, window, cx);
             }
         }
@@ -339,6 +377,159 @@ impl Shell {
         this.build_queries(cx);
 
         this
+    }
+
+    fn restore_tabs(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
+        self.untitled = layout.untitled;
+        if self.entries.is_empty() {
+            self.unplaced = layout.tabs;
+            self.active = layout.active;
+            return;
+        }
+
+        for (place, saved) in layout.tabs.into_iter().enumerate() {
+            let index = self.index_of(saved.connection_id());
+            let shell = cx.weak_entity();
+            let tab = match saved {
+                SavedTab::Query(saved) => {
+                    // The text outlives its connection
+                    let entry = &self.entries[index.unwrap_or(0)];
+                    let scratchpad = &self.scratchpad;
+                    OpenTab::Query(
+                        cx.new(|cx| {
+                            QueryTab::restored(saved, scratchpad, entry, shell, window, cx)
+                        }),
+                    )
+                }
+                SavedTab::Table(saved) => {
+                    let Some(index) = index else {
+                        continue;
+                    };
+                    let entry = &self.entries[index];
+                    OpenTab::Table(cx.new(|cx| TableTab::restored(saved, entry, shell, window, cx)))
+                }
+            };
+            if place <= layout.active {
+                self.active = self.tabs.len();
+            }
+            self.push_tab(tab, cx);
+        }
+        // A table that takes the focus reads its rows
+        match self.tabs.get(self.active) {
+            Some(tab @ OpenTab::Query(_)) => tab.focus(window, cx),
+            Some(OpenTab::Table(_)) | None => self.focus.focus(window, cx),
+        }
+    }
+
+    // The tabs of the last run waited for a connection
+    fn place_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unplaced.is_empty() {
+            return;
+        }
+
+        let layout = Layout {
+            tabs: std::mem::take(&mut self.unplaced),
+            active: std::mem::take(&mut self.active),
+            untitled: self.untitled,
+            ..Layout::default()
+        };
+        self.restore_tabs(layout, window, cx);
+        self.save_layout_later(cx);
+    }
+
+    fn push_tab(&mut self, tab: OpenTab, cx: &mut Context<Self>) {
+        match &tab {
+            OpenTab::Query(tab) => cx.observe(tab, |this, _, cx| this.tab_changed(cx)),
+            OpenTab::Table(tab) => cx.observe(tab, |this, _, cx| this.tab_changed(cx)),
+        }
+        .detach();
+        self.tabs.push(tab);
+    }
+
+    fn tab_changed(&mut self, cx: &mut Context<Self>) {
+        self.save_layout_later(cx);
+        cx.notify();
+    }
+
+    fn save_layout_later(&mut self, cx: &mut Context<Self>) {
+        if self.layout_file.is_none() || self.waits_to_save {
+            return;
+        }
+
+        self.waits_to_save = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_LAYOUT).await;
+            this.update(cx, |this, cx| {
+                this.waits_to_save = false;
+                if let Some(work) = this.write_layout(cx) {
+                    work.detach();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // None when there is nothing new to write; the answer is false when it could not be written
+    fn write_layout(&mut self, cx: &mut Context<Self>) -> Option<Task<bool>> {
+        let file = self.layout_file.clone()?;
+        let layout = self.current_layout(cx);
+        if self.is_in_file(&layout) {
+            return None;
+        }
+
+        self.layout_number += 1;
+        let number = self.layout_number;
+        let work = cx.background_spawn(async move {
+            let has_landed = file.write(number, &layout)?;
+            anyhow::Ok(has_landed.then_some(layout))
+        });
+
+        Some(cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let is_written = result.is_ok();
+            this.update(cx, |this, cx| match result {
+                Ok(Some(layout)) if number > this.layout_landed => {
+                    this.layout_landed = number;
+                    this.layout = Some(layout);
+                }
+                Ok(_) => {}
+                Err(error) => this.show(format!("{error:#}"), cx),
+            })
+            .ok();
+
+            is_written
+        }))
+    }
+
+    // A newer write on its way would still replace it
+    fn is_in_file(&self, layout: &Layout) -> bool {
+        self.layout_landed == self.layout_number && self.layout.as_ref() == Some(layout)
+    }
+
+    fn current_layout(&self, cx: &App) -> Layout {
+        let panels = self.workbench.read(cx).panels();
+        let is_hidden = self
+            .tight
+            .as_ref()
+            .is_some_and(|tight| tight.tree_comes_back);
+        let tabs = self.tabs.iter().map(|tab| tab.saved(cx));
+
+        Layout {
+            tabs: tabs.chain(self.unplaced.iter().cloned()).collect(),
+            active: self.active,
+            untitled: self.untitled,
+            left: self.left,
+            tree: SavedPanel {
+                is_open: panels.left.open || is_hidden,
+                size: panels.left.size.into(),
+            },
+            value: SavedPanel {
+                is_open: panels.right.open,
+                size: panels.right.size.into(),
+            },
+            problem: None,
+        }
     }
 
     fn connect(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -464,24 +655,43 @@ impl Shell {
     }
 
     // A menu left open under a dialog would take the focus back while a password is typed
-    fn close_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
+    fn close_menu(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get(self.active) {
             tab.close_menu(window, cx);
         }
+    }
 
-        window.focused(cx)
+    // None while a dialog is open: what is typed in it, or waits for it, is not lost to another one
+    fn make_way(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        if self.overlay.is_some() {
+            return None;
+        }
+
+        self.close_menu(window, cx);
+        Some(window.focused(cx).unwrap_or(self.focus.clone()))
+    }
+
+    fn overlay_id(&self) -> Option<EntityId> {
+        let (overlay, _) = self.overlay.as_ref()?;
+
+        Some(match overlay {
+            Overlay::Form(form) => form.entity_id(),
+            Overlay::SaveAs(dialog) => dialog.entity_id(),
+            Overlay::Columns(dialog) => dialog.entity_id(),
+            Overlay::Changed(dialog) => dialog.entity_id(),
+            Overlay::SignIn(dialog) => dialog.entity_id(),
+            Overlay::Finder(finder) => finder.entity_id(),
+        })
     }
 
     fn set_overlay(
         &mut self,
         overlay: Overlay,
         subscription: Subscription,
-        previous: Option<FocusHandle>,
+        previous: FocusHandle,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay.is_none() {
-            self.focus_before = previous;
-        }
+        self.focus_before = Some(previous);
         self.overlay = Some((overlay, subscription));
         cx.notify();
     }
@@ -530,13 +740,20 @@ impl Shell {
         let entry = &self.entries[index];
         let approval = entry.approval.clone();
         let connection = entry.connection.clone();
-        let previous = self.close_menu(window, cx);
+        let Some(previous) = self.make_way(window, cx) else {
+            self.refuse_tables(&connection.connection_id, cx);
+            return;
+        };
         let dialog = cx.new(|cx| Changed::new(connection, approval.as_ref(), window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
             window,
             |this, dialog, event: &DialogEvent<Option<Password>>, window, cx| {
                 this.close_overlay(window, cx);
+                if let DialogEvent::Closed = event {
+                    let connection_id = dialog.read(cx).connection.connection_id.clone();
+                    this.refuse_tables(&connection_id, cx);
+                }
                 if let DialogEvent::Done(password) = event {
                     // The password goes only to what the dialog showed
                     let approved = &dialog.read(cx).connection;
@@ -556,6 +773,17 @@ impl Shell {
             },
         );
         self.set_overlay(Overlay::Changed(dialog), subscription, previous, cx);
+    }
+
+    // The tables that asked for rows go on waiting for the user
+    fn refuse_tables(&self, connection_id: &str, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            if let OpenTab::Table(tab) = tab
+                && tab.read(cx).connection.connection_id == connection_id
+            {
+                tab.update(cx, |tab, _| tab.refused());
+            }
+        }
     }
 
     fn ask_password(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -580,7 +808,9 @@ impl Shell {
                 .collect::<String>()
         });
         let connection = entry.connection.clone();
-        let previous = self.close_menu(window, cx);
+        let Some(previous) = self.make_way(window, cx) else {
+            return;
+        };
         let dialog = cx.new(|cx| SignIn::new(&connection, refused.map(Into::into), window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
@@ -787,6 +1017,7 @@ impl Shell {
         let is_shown = left == LeftPanel::History && (switches || !is_open);
         self.history
             .update(cx, |history, cx| history.show(is_shown, cx));
+        self.save_layout_later(cx);
         cx.notify();
     }
 
@@ -1000,7 +1231,9 @@ impl Shell {
         };
 
         let root = home.root.clone();
-        let previous = self.close_menu(window, cx);
+        let Some(previous) = self.make_way(window, cx) else {
+            return;
+        };
         let form = cx.new(|cx| ConnectionForm::new(root, connection, password, window, cx));
         let subscription =
             cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
@@ -1020,13 +1253,6 @@ impl Shell {
         self.set_overlay(Overlay::Form(form), subscription, previous, cx);
     }
 
-    fn fail_form(&mut self, message: String, cx: &mut Context<Self>) {
-        match &self.overlay {
-            Some((Overlay::Form(form), _)) => form.update(cx, |form, cx| form.fail(message, cx)),
-            _ => self.show(message, cx),
-        }
-    }
-
     fn save_connection(
         &mut self,
         connection: Connection,
@@ -1039,6 +1265,7 @@ impl Shell {
             return;
         };
 
+        let form_id = self.overlay_id();
         let project = home.project.clone();
         let work = cx.background_spawn(async move {
             let mut connection = connection;
@@ -1052,10 +1279,17 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let saved = work.await;
             this.update_in(cx, |this, window, cx| {
+                let is_form_open = form_id.is_some() && this.overlay_id() == form_id;
                 let connection = match saved {
                     Ok(connection) => connection,
                     Err(error) => {
-                        this.fail_form(format!("{error:#}"), cx);
+                        let message = format!("{error:#}");
+                        match &this.overlay {
+                            Some((Overlay::Form(form), _)) if is_form_open => {
+                                form.update(cx, |form, cx| form.fail(message, cx));
+                            }
+                            _ => this.show(message, cx),
+                        }
                         return;
                     }
                 };
@@ -1073,11 +1307,12 @@ impl Shell {
                 } else {
                     this.entries.push(entry);
                 }
-                if matches!(this.overlay, Some((Overlay::Form(_), _))) {
+                if is_form_open {
                     this.close_overlay(window, cx);
                 }
                 this.approve(index, access, cx);
                 this.store_password(index, password, cx);
+                this.place_tabs(window, cx);
                 this.sync_tabs(index, window, cx);
                 this.refresh(index, window, cx);
             })
@@ -1300,7 +1535,7 @@ impl Shell {
             return;
         }
 
-        self.add_table(index, table, String::new(), window, cx);
+        self.add_table(index, table, Page::default(), window, cx);
     }
 
     // The user's own filter in an open tab stays: another row opens another tab
@@ -1337,7 +1572,13 @@ impl Shell {
         });
         match open {
             Some(open) => self.activate(open, window, cx),
-            None => self.add_table(index, table, related.filter.clone(), window, cx),
+            None => {
+                let first = Page {
+                    filter: related.filter.clone(),
+                    ..Page::default()
+                };
+                self.add_table(index, table, first, window, cx);
+            }
         }
     }
 
@@ -1345,15 +1586,14 @@ impl Shell {
         &mut self,
         index: usize,
         table: Table,
-        filter: String,
+        first: Page,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let entry = &self.entries[index];
         let shell = cx.weak_entity();
-        let tab = cx.new(|cx| TableTab::new(table, filter, entry, shell, window, cx));
-        cx.observe(&tab, |_, _, cx| cx.notify()).detach();
-        self.tabs.push(OpenTab::Table(tab));
+        let tab = cx.new(|cx| TableTab::new(table, first, entry, shell, window, cx));
+        self.push_tab(OpenTab::Table(tab), cx);
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
@@ -1532,7 +1772,10 @@ impl Shell {
             return;
         }
 
-        let previous = self.close_menu(window, cx);
+        let Some(previous) = self.make_way(window, cx) else {
+            self.show("Close the open dialog first", cx);
+            return;
+        };
         let dialog = cx.new(|cx| SaveAs::new(window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
@@ -1579,7 +1822,9 @@ impl Shell {
                     this.build_queries(cx);
                     tab.update(cx, |tab, cx| tab.saved_as(path, text, cx));
                     this.mark_query(cx);
-                    this.close_overlay(window, cx);
+                    if this.overlay_id() == Some(dialog.entity_id()) {
+                        this.close_overlay(window, cx);
+                    }
                     if closes && !tab.read(cx).is_dirty() {
                         let place = this
                             .tabs
@@ -1605,20 +1850,28 @@ impl Shell {
         }
 
         let tabs = self.tabs.clone();
-        let written = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
-        let Some(written) = written else {
+        let scratchpad = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
+        let layout = self.write_layout(cx);
+        if scratchpad.is_none() && layout.is_none() {
             return self.ask_unsaved(true, window, cx);
-        };
+        }
 
         self.is_closing = true;
         cx.spawn_in(window, async move |this, cx| {
-            let is_written = written.await;
+            let has_scratchpad = match scratchpad {
+                Some(written) => written.await,
+                None => true,
+            };
+            let has_layout = match layout {
+                Some(written) => written.await,
+                None => true,
+            };
             this.update_in(cx, |this, window, cx| {
                 this.is_closing = false;
-                let closes = if is_written {
+                let closes = if has_scratchpad && has_layout {
                     this.may_close(window, cx)
                 } else {
-                    this.ask_unsaved(false, window, cx)
+                    this.ask_unsaved(has_scratchpad, window, cx)
                 };
                 if closes {
                     window.remove_window();
@@ -1637,12 +1890,15 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // The next start brings back what the layout has
+        let is_kept = self.layout_file.is_some() && self.is_in_file(&self.current_layout(cx));
         let unsaved: Vec<String> = self
             .tabs
             .iter()
             .filter(|tab| {
                 let is_scratchpad = matches!(tab.source(cx), Some(Source::Scratchpad(_)));
-                tab.is_dirty(cx) || (is_scratchpad && !has_scratchpad)
+                (tab.is_dirty(cx) && !is_kept)
+                    || (is_scratchpad && (!has_scratchpad || tab.needs_write(cx)))
             })
             .map(|tab| tab.title(cx).to_string())
             .collect();
@@ -1679,9 +1935,9 @@ impl Shell {
     }
 
     fn open_finder(&mut self, with_commands: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() {
+        let Some(previous) = self.make_way(window, cx) else {
             return;
-        }
+        };
 
         let mut all = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
@@ -1759,7 +2015,6 @@ impl Shell {
             "Table or query"
         };
 
-        let previous = self.close_menu(window, cx);
         let finder = cx.new(|cx| Finder::new(all, self.queries.clone(), placeholder, window, cx));
         if with_commands {
             self.find_commands(&finder, cx);
@@ -1836,11 +2091,13 @@ impl Shell {
             return;
         };
         let has_columns = tab.read(cx).grid.read(cx).delegate().has_columns();
-        if self.overlay.is_some() || !has_columns {
+        if !has_columns {
             return;
         }
+        let Some(previous) = self.make_way(window, cx) else {
+            return;
+        };
 
-        let previous = self.close_menu(window, cx);
         let dialog = cx.new(|cx| ColumnOrder::new(tab, window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
@@ -1911,13 +2168,21 @@ impl Shell {
         let entry = &self.entries[index];
         let shell = cx.weak_entity();
         let tab = cx.new(|cx| QueryTab::new(title, source, text, entry, shell, window, cx));
-        cx.observe(&tab, |_, _, cx| cx.notify()).detach();
-        self.tabs.push(OpenTab::Query(tab));
+        self.push_tab(OpenTab::Query(tab), cx);
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(OpenTab::Table(tab)) = self.tabs.get(index) {
+            tab.update(cx, |tab, _| tab.open());
+        }
+        self.uncover(index, window, cx);
+    }
+
+    // The user did not ask for this tab: a table of the last run goes on waiting
+    fn uncover(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = index;
+        self.save_layout_later(cx);
         // It orders the columns of the tab that was here
         if matches!(self.overlay, Some((Overlay::Columns(_), _))) {
             self.overlay = None;
@@ -1926,6 +2191,14 @@ impl Shell {
         self.focus_behind(window, cx, Self::focus_tab);
         self.mark_query(cx);
         cx.notify();
+    }
+
+    pub fn list_query(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Err(place) = self.queries.binary_search(&path) {
+            self.queries.insert(place, path);
+            self.build_queries(cx);
+            cx.notify();
+        }
     }
 
     fn mark_query(&mut self, cx: &mut Context<Self>) {
@@ -2024,7 +2297,7 @@ impl Shell {
         } else {
             self.active
         };
-        self.activate(next, window, cx);
+        self.uncover(next, window, cx);
     }
 
     fn move_tab(&mut self, tab_id: EntityId, to: usize, cx: &mut Context<Self>) {
@@ -2040,6 +2313,7 @@ impl Shell {
             .iter()
             .position(|tab| tab.entity_id() == active_id)
             .unwrap_or(0);
+        self.save_layout_later(cx);
         cx.notify();
     }
 
@@ -2054,7 +2328,7 @@ impl Shell {
             .iter()
             .position(|tab| Some(tab) == active.as_ref());
         let last = self.tabs.len().saturating_sub(1);
-        self.activate(place.unwrap_or(self.active.min(last)), window, cx);
+        self.uncover(place.unwrap_or(self.active.min(last)), window, cx);
     }
 
     // A tab with unsaved text stays: closing many at once must not lose any
@@ -2086,7 +2360,7 @@ impl Shell {
             stays
         });
         let active = self.tabs.iter().position(|tab| *tab == kept).unwrap_or(0);
-        self.activate(active, window, cx);
+        self.uncover(active, window, cx);
         // Each closes once its text is on the disk
         for tab in writes.iter().filter_map(OpenTab::query) {
             tab.update(cx, |tab, cx| tab.save(true, window, cx));

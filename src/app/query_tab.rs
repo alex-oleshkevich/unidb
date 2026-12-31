@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
@@ -47,6 +48,7 @@ use crate::db::{Access, DbError, End, Engine, Event, LongValues, MAX_RESULT_LONG
 use crate::export::{Format, Options};
 use crate::files::{self, OnDisk};
 use crate::history::{Command, Outcome, now};
+use crate::layout::{Place, SavedQuery};
 use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, NewestFile, save_query};
 use crate::secrets::Login;
 use crate::split::{statement_at, statements};
@@ -92,6 +94,7 @@ pub struct QueryTab {
     schema: Rc<RefCell<Option<String>>>,
     shell: WeakEntity<Shell>,
     editor: Entity<EditorState>,
+    text: Arc<str>,
     saved: SharedString,
     is_dirty: bool,
     scratchpad: Option<NewestFile>,
@@ -210,6 +213,7 @@ impl QueryTab {
             catalog: entry.shared.clone(),
             schema,
             shell,
+            text: editor.read(cx).value().into(),
             saved: editor.read(cx).value(),
             editor,
             is_dirty: false,
@@ -242,6 +246,52 @@ impl QueryTab {
         }
     }
 
+    pub fn restored(
+        saved: SavedQuery,
+        scratchpad: &Path,
+        entry: &Entry,
+        shell: WeakEntity<Shell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (title, source) = match saved.place {
+            Place::Untitled(title) => (title.into(), Source::Untitled),
+            Place::File(path) => (file_title(&path), Source::File(path)),
+            Place::Scratchpad => (
+                "Scratchpad".into(),
+                Source::Scratchpad(scratchpad.to_path_buf()),
+            ),
+        };
+        let mut this = Self::new(title, source, &saved.text, entry, shell, window, cx);
+        if let Some(saved) = saved.saved {
+            this.saved = saved.into();
+            this.is_dirty = *this.saved != *this.text;
+        }
+        let caret = Position::new(saved.line, saved.column);
+        this.editor.update(cx, |editor, cx| {
+            editor.set_cursor_position(caret, window, cx);
+        });
+
+        this
+    }
+
+    pub fn as_saved(&self) -> SavedQuery {
+        let (place, text) = match &self.source {
+            Source::Untitled => (Place::Untitled(self.title.to_string()), self.text.clone()),
+            Source::File(path) => (Place::File(path.clone()), self.text.clone()),
+            // It has a file of its own
+            Source::Scratchpad(_) => (Place::Scratchpad, Arc::default()),
+        };
+        SavedQuery {
+            connection_id: self.connection.connection_id.clone(),
+            place,
+            text,
+            saved: self.is_dirty().then(|| self.saved.clone().into()),
+            line: self.caret.line,
+            column: self.caret.character,
+        }
+    }
+
     // The file of a scratchpad has not the typed text, or a write on its way may still change it
     pub fn needs_write(&self) -> bool {
         (self.is_dirty || self.in_flight > 0) && matches!(self.source, Source::Scratchpad(_))
@@ -269,11 +319,10 @@ impl QueryTab {
                 cx.notify();
             }
         }
-        let is_dirty = self.editor.read(cx).value() != self.saved;
-        if is_dirty != self.is_dirty {
-            self.is_dirty = is_dirty;
-            cx.notify();
-        }
+        let text = self.editor.read(cx).value();
+        self.is_dirty = text != self.saved;
+        self.text = text.into();
+        cx.notify();
         self.autosave(cx);
     }
 
@@ -329,6 +378,7 @@ impl QueryTab {
                         this.is_dirty = this.editor.read(cx).value() != text;
                         this.saved = text;
                         this.notice = None;
+                        this.list(cx);
                         if closes && !this.is_dirty() {
                             this.close(window, cx);
                         }
@@ -342,6 +392,20 @@ impl QueryTab {
         .detach();
 
         true
+    }
+
+    // The file could be gone, and is back in its folder now
+    fn list(&self, cx: &mut Context<Self>) {
+        let Source::File(path) = &self.source else {
+            return;
+        };
+        let (shell, path) = (self.shell.clone(), path.clone());
+        // The window reads this tab to mark its row
+        cx.defer(move |cx| {
+            shell
+                .update(cx, |shell, cx| shell.list_query(path, cx))
+                .ok();
+        });
     }
 
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {

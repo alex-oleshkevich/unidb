@@ -36,10 +36,11 @@ use super::shell::{Entry, Shell};
 use super::suggest::{FieldCompletion, SharedCatalog, accept};
 use super::{CopyCell, NextPage, PreviousPage, ReloadRows, Runtime};
 use crate::browse::{Field, PAGE_ROWS, Page, PageSql, identity, next_order, sorted};
-use crate::catalog::{Catalog, Table};
+use crate::catalog::{Catalog, ObjectKind, Table};
 use crate::completion::matched;
 use crate::db::{Access, Cell as Value, Column, DbError, End, Engine, Event, Row, Run, Session};
 use crate::filter::{Mistake, misread_name, mistake, pasted};
+use crate::layout::SavedTable;
 use crate::project::Connection;
 use crate::secrets::Login;
 use crate::value::{Link, Relations, links, relations, value_sql};
@@ -50,9 +51,14 @@ const STOP_AFTER: Duration = Duration::from_millis(300);
 
 enum Load {
     Idle,
+    // Back from the last run, or not approved yet: only the user sends its query
+    Restored {
+        // Pressed before the connection was approved
+        is_asked: bool,
+    },
     Running {
         since: Instant,
-        filter: String,
+        page: Page,
     },
     Ready,
     Failed {
@@ -103,7 +109,7 @@ pub struct TableTab {
 impl TableTab {
     pub fn new(
         table: Table,
-        filter: String,
+        first: Page,
         entry: &Entry,
         shell: WeakEntity<Shell>,
         window: &mut Window,
@@ -113,10 +119,6 @@ impl TableTab {
         cx.subscribe_in(&grid, window, Self::on_table_event)
             .detach();
         cx.subscribe_in(&grid, window, Self::on_grid_event).detach();
-        let first = Page {
-            filter,
-            ..Page::default()
-        };
         let fields = [Field::Filter, Field::Order].map(|field| {
             let text = first.text(field).to_string();
             let field = cx.new(|cx| {
@@ -186,15 +188,72 @@ impl TableTab {
     }
 
     pub fn has_filter(&self, filter: &str) -> bool {
-        !matches!(self.load, Load::Failed { .. } | Load::Stopped) && self.sent_filter() == filter
+        !matches!(self.load, Load::Failed { .. } | Load::Stopped)
+            && self.sent_page().filter == filter
     }
 
     // The one on its way, or else that of the rows on the screen
-    fn sent_filter(&self) -> &str {
+    fn sent_page(&self) -> &Page {
         match (&self.load, &self.shown) {
-            (Load::Running { filter, .. }, _) => filter,
-            (Load::Idle, _) | (_, None) => &self.first.filter,
-            (_, Some(shown)) => &shown.page.filter,
+            (Load::Running { page, .. }, _) => page,
+            (Load::Idle, _) | (_, None) => &self.first,
+            (_, Some(shown)) => &shown.page,
+        }
+    }
+
+    pub fn restored(
+        saved: SavedTable,
+        entry: &Entry,
+        shell: WeakEntity<Shell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // The tree tells the rest of it before the rows are read
+        let table = Table {
+            schema: saved.schema,
+            name: saved.name,
+            kind: if saved.is_view {
+                ObjectKind::View
+            } else {
+                ObjectKind::Table
+            },
+            estimated_rows: None,
+            has_rowid: false,
+            columns: Vec::new(),
+            has_hidden_columns: false,
+        };
+        let first = Page {
+            filter: saved.filter,
+            order: saved.order,
+            number: 0,
+        };
+        let mut this = Self::new(table, first, entry, shell, window, cx);
+        this.load = Load::Restored { is_asked: false };
+
+        this
+    }
+
+    pub fn saved(&self) -> SavedTable {
+        let page = self.sent_page();
+        SavedTable {
+            connection_id: self.connection.connection_id.clone(),
+            schema: self.table.schema.clone(),
+            name: self.table.name.clone(),
+            is_view: self.table.kind == ObjectKind::View,
+            filter: page.filter.clone(),
+            order: page.order.clone(),
+        }
+    }
+
+    pub fn open(&mut self) {
+        if matches!(self.load, Load::Restored { .. }) {
+            self.load = Load::Idle;
+        }
+    }
+
+    pub fn refused(&mut self) {
+        if let Load::Restored { is_asked } = &mut self.load {
+            *is_asked = false;
         }
     }
 
@@ -314,7 +373,13 @@ impl TableTab {
         self.reader = entry.reader.clone();
         // Rows of the old address must not stand under the new one
         self._load = None;
-        self.load = Load::Idle;
+        let waits = match self.load {
+            Load::Restored { is_asked } => !is_asked || self.needs_approval,
+            _ => false,
+        };
+        if !waits {
+            self.load = Load::Idle;
+        }
         self.grid.update(cx, |grid, cx| {
             grid.delegate_mut().set_columns(Vec::new());
             grid.refresh(cx);
@@ -546,7 +611,7 @@ impl TableTab {
 
         // A condition being typed waits for Enter
         let page = Page {
-            filter: self.sent_filter().to_string(),
+            filter: self.sent_page().filter.clone(),
             order,
             number: 0,
         };
@@ -556,6 +621,9 @@ impl TableTab {
     fn load(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.exporter.update(cx, Exporter::close);
         if self.needs_approval {
+            self.first = page;
+            self.load = Load::Restored { is_asked: true };
+            cx.notify();
             let shell = self.shell.clone();
             let connection_id = self.connection.connection_id.clone();
             window.defer(cx, move |window, cx| {
@@ -627,7 +695,7 @@ impl TableTab {
         let since = Instant::now();
         self.load = Load::Running {
             since,
-            filter: page.filter.clone(),
+            page: page.clone(),
         };
         self._clock = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -1155,8 +1223,9 @@ impl TableTab {
             return GridView(self.grid.clone()).into_any_element();
         }
         let (message, color) = match &self.load {
-            Load::Failed { message, .. } => (message.clone(), palette.error),
-            Load::Stopped => ("Stopped".into(), palette.muted),
+            Load::Failed { message, .. } => (Some(message.clone()), palette.error),
+            Load::Stopped => (Some("Stopped".into()), palette.muted),
+            Load::Restored { .. } => (None, palette.muted),
             Load::Idle | Load::Running { .. } | Load::Ready => {
                 return div().into_any_element();
             }
@@ -1170,18 +1239,22 @@ impl TableTab {
             .justify_center()
             .p(px(20.))
             .gap(px(12.))
-            .child(
+            .children(message.map(|message| {
                 div()
                     .max_w(px(560.))
                     .font_family(mono)
                     .text_color(color)
-                    .child(message),
-            )
+                    .child(message)
+            }))
             .children(self.fix_button(cx))
             .child(
                 normal(Button::new("again"))
                     .icon(Lucide::RefreshCw)
-                    .label("Reload")
+                    .label(if matches!(self.load, Load::Restored { .. }) {
+                        "Load rows"
+                    } else {
+                        "Reload"
+                    })
                     .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
             )
             .into_any_element()

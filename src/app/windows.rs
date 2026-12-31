@@ -87,8 +87,9 @@ fn open_resolved(root: PathBuf, cx: &mut App, failed: impl FnOnce(String, &mut A
     }
 
     let work = cx.background_executor().spawn(async move {
-        let opened = Opened::project(root)?;
-        let claim = Claim::new(&opened.scratchpad)
+        let mut opened = Opened::project(root)?;
+        let claim = opened
+            .claim()
             .with_context(|| format!("cannot open {}", opened.name))?;
         Ok((opened, claim))
     });

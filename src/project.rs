@@ -342,6 +342,31 @@ fn check_capped(path: &Path, text: &str, max_megabytes: u64) -> Result<()> {
         .with_context(|| format!("cannot save {}", path.display()))
 }
 
+// What the palette searches: the start of every query, None for one it can not read
+pub fn query_texts(paths: &[PathBuf]) -> Vec<Option<String>> {
+    let mut left = MAX_SEARCHED;
+
+    paths
+        .iter()
+        .map(|path| {
+            // A pipe would hang the reader
+            if left == 0 || !fs::metadata(path).ok()?.is_file() {
+                return None;
+            }
+
+            let mut bytes = Vec::new();
+            File::open(path)
+                .ok()?
+                .take(MAX_SEARCHED_FILE.min(left as u64))
+                .read_to_end(&mut bytes)
+                .ok()?;
+            left -= bytes.len();
+
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .collect()
+}
+
 // Writes over nothing but `before` and what the user agreed to lose; else tells what is there
 pub fn save_query(
     path: &Path,
@@ -392,31 +417,6 @@ impl NewestFile {
 
         Ok(true)
     }
-}
-
-// What the palette searches: the start of every query, None for one it can not read
-pub fn query_texts(paths: &[PathBuf]) -> Vec<Option<String>> {
-    let mut left = MAX_SEARCHED;
-
-    paths
-        .iter()
-        .map(|path| {
-            // A pipe would hang the reader
-            if left == 0 || !fs::metadata(path).ok()?.is_file() {
-                return None;
-            }
-
-            let mut bytes = Vec::new();
-            File::open(path)
-                .ok()?
-                .take(MAX_SEARCHED_FILE.min(left as u64))
-                .read_to_end(&mut bytes)
-                .ok()?;
-            left -= bytes.len();
-
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        })
-        .collect()
 }
 
 pub fn replace_file(path: &Path, text: &str) -> Result<()> {

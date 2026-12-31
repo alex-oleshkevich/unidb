@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::db::{Access, Target};
-use crate::history::Settings;
+use crate::history;
+use crate::layout::LayoutFile;
 use crate::project::{Connection, replace_file};
 
 const FILE: &str = "local.json";
@@ -84,13 +85,26 @@ impl Approval {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub restore_tabs: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { restore_tabs: true }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
     // The one opened last comes first. None is dropped: its id names its scratchpad
     pub projects: Vec<KnownProject>,
+    pub settings: Settings,
     approvals: BTreeMap<String, Approval>,
-    pub history: Settings,
+    pub history: history::Settings,
 }
 
 impl State {
@@ -186,6 +200,10 @@ impl Local {
         self.dir
             .join("scratchpads")
             .join(format!("{project_id}.sql"))
+    }
+
+    pub fn layout(&self, project_id: &str) -> LayoutFile {
+        LayoutFile::new(self.dir.join("tabs").join(format!("{project_id}.json")))
     }
 
     // A database opened by its address has no project, so its address stands for the id
