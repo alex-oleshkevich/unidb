@@ -20,6 +20,8 @@ struct Inner {
     asks: Option<Asks>,
     // Given in the form, or typed when `ssh` asked
     secret: Mutex<Option<Secret>>,
+    // Where the secret was used
+    destination: Mutex<Option<Destination>>,
     tunnel: Mutex<Option<Tunnel>>,
     // Held while connecting, so that a second caller waits for the same tunnel
     failure: tokio::sync::Mutex<Option<SshError>>,
@@ -46,6 +48,7 @@ impl Link {
             about: about.into(),
             asks,
             secret: Mutex::new(secret),
+            destination: Mutex::new(None),
             tunnel: Mutex::new(None),
             failure: Default::default(),
             attempts: AtomicU64::new(0),
@@ -103,6 +106,7 @@ impl Link {
 
     async fn open(&self, tool: &SshTool, keyring: &Arc<dyn Keyring>) -> Result<Tunnel, SshError> {
         let resolved = tool.resolved(&self.0.ssh).await?;
+        self.bind(&resolved.destination);
         let known = self.lock_secret().clone();
         let secret = match known {
             Some(secret) => Some(secret),
@@ -116,6 +120,19 @@ impl Link {
         }
 
         Ok(tunnel)
+    }
+
+    // The user's config can send the same name somewhere else while the program runs
+    fn bind(&self, destination: &Destination) {
+        let mut bound = self
+            .0
+            .destination
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = bound.replace(destination.clone());
+        if before.is_some_and(|before| before != *destination) {
+            *self.lock_secret() = None;
+        }
     }
 
     // A keyring that does not answer costs a question, not the connection

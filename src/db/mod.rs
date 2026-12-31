@@ -355,7 +355,6 @@ impl Session {
                     Request::Run(job) => job,
                     Request::Check(alive) => {
                         if !db.is_alive(last_used.elapsed()).await {
-                            way.set_silent(true);
                             return;
                         }
                         let _ = alive.send(());

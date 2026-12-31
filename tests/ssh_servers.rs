@@ -251,7 +251,7 @@ async fn a_typed_passphrase_is_no_password() {
 }
 
 // The keyring gives a password to the place it was stored for, and to no other.
-// GIVEN the password of "bastion" in the keyring
+// GIVEN the password of "bastion" in the keyring, or typed before
 // WHEN "bastion" is opened, and then the same name leads somewhere else
 // THEN the first signs in without a question, and the second asks
 #[tokio::test(flavor = "multi_thread")]
@@ -264,6 +264,15 @@ async fn a_stored_password_belongs_to_one_place() {
 
     let link = lab.link(&lab.bastion, SignIn::Password, None, None);
     link.tunnel(&lab.tool(), &keyring).await.unwrap();
+    let (asks, mut asked_again) = answering("");
+    let typed = lab.link(&lab.bastion, SignIn::Password, Some("test"), Some(asks));
+    lab.open(&typed).await.unwrap();
+    lab.kill(&lab.bastion);
+    wait_until("not broken", || {
+        let tunnel = typed.current().unwrap();
+        tunnel.broken().is_some()
+    })
+    .await;
 
     for file in [lab.config(), lab.known()] {
         let text = fs::read_to_string(&file).unwrap();
@@ -273,6 +282,10 @@ async fn a_stored_password_belongs_to_one_place() {
     let link = lab.link(&lab.bastion, SignIn::Password, None, Some(asks));
     refused(link.tunnel(&lab.tool(), &keyring).await);
     let (_, text) = asked.try_recv().unwrap();
+    assert!(text.contains("@localhost's password"), "{text}");
+    typed.retry();
+    refused(lab.open(&typed).await);
+    let (_, text) = asked_again.try_recv().unwrap();
     assert!(text.contains("@localhost's password"), "{text}");
 }
 
