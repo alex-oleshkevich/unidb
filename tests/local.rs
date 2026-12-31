@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use unidb::db::{Access, CertFile, ClientCert, Server, Target, Tls};
-use unidb::local::{Approval, Local, State};
+use unidb::local::{AlreadyOpen, Approval, Claim, Local, State};
 use unidb::project::{Connection, ConnectionKind};
 
 fn connection(path: &str) -> Connection {
@@ -124,4 +124,58 @@ fn names_new_projects_apart() {
 
     assert!(first.ends_with("untitled"));
     assert!(second.ends_with("untitled 2"));
+}
+
+// Two windows never write one scratchpad.
+// GIVEN a scratchpad that one window has
+// WHEN another window asks for it, and asks again after the first one is gone
+// THEN it is refused as already open, and then it is given
+#[test]
+fn a_scratchpad_has_one_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratchpad = Local::at(dir.path()).scratchpad("shop");
+
+    let first = Claim::new(&scratchpad).unwrap();
+    let refused = Claim::new(&scratchpad).err().unwrap();
+    assert!(refused.is::<AlreadyOpen>(), "{refused:#}");
+
+    drop(first);
+    assert!(Claim::new(&scratchpad).is_ok());
+}
+
+// The id of a project names its scratchpad, so it is never forgotten.
+// GIVEN a project, and 60 others opened after it
+// WHEN it is opened again
+// THEN it has the same id
+#[test]
+fn a_project_keeps_its_id_after_many_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Local::at(dir.path());
+    let shop = local.opened("/work/shop".as_ref()).unwrap();
+    for number in 0..60 {
+        local.opened(format!("/work/{number}").as_ref()).unwrap();
+    }
+
+    assert_eq!(local.opened("/work/shop".as_ref()).unwrap(), shop);
+}
+
+// A project first opened through a link keeps its scratchpad under its real path.
+// GIVEN a project known by a link to its folder
+// WHEN it is opened by the folder itself
+// THEN it has the same id, and is known by the folder
+#[test]
+fn a_link_and_its_folder_are_one_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (folder, link) = (base.join("shop"), base.join("link"));
+    std::fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    let local = Local::at(base.join("data"));
+
+    let by_link = local.opened(&link).unwrap();
+    let by_folder = local.opened(&folder).unwrap();
+
+    assert_eq!(by_link.project_id, by_folder.project_id);
+    assert_eq!(by_folder.root, folder);
+    assert_eq!(local.read().unwrap().projects.len(), 1);
 }

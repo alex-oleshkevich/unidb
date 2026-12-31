@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -26,6 +26,7 @@ use rever_ui::{
     status_bar, text_button, title_bar, workbench,
 };
 
+use super::column_order::ColumnOrder;
 use super::connection_form::{ConnectionForm, FormEvent};
 use super::controls::{heading, menu_item, normal, small, text_input};
 use super::dialogs::{Changed, DialogEvent, SaveAs, SignIn};
@@ -42,9 +43,9 @@ use super::value_panel::ValuePanel;
 use super::window_controls::window_controls;
 use super::{
     CloseTab, CloseWindow, FilterTree, GoToObject, NewConnection, NewProject, NewQuery, NextPane,
-    OpenFinder, OpenFolder, OpenRow, OpenScratchpad, Opened, Quit, RunAll, RunStatement, Runtime,
-    SaveQuery, ShowValue, StopStatement, ToggleTheme, ToggleTree, ToggleValue, save_to_project,
-    windows,
+    OpenFinder, OpenFolder, OpenRow, OpenScratchpad, Opened, OrderColumns, Quit, RunAll,
+    RunStatement, Runtime, SaveQuery, ShowValue, StopStatement, ToggleTheme, ToggleTree,
+    ToggleValue, save_to_project, windows,
 };
 use crate::catalog::{Catalog, Table};
 use crate::completion::quoted;
@@ -58,6 +59,7 @@ use crate::value::Related;
 const MESSAGE_CHARS: usize = 500;
 const PATH_CHARS: usize = 28;
 const ROW_HEIGHT: f32 = 26.;
+const MAX_PROJECTS: usize = 50;
 const QUERIES_MAX_HEIGHT: f32 = 220.;
 // Narrower than this the tree gives its place to the right panel
 const BESIDE_PANEL_WIDTH: f32 = 940.;
@@ -121,6 +123,7 @@ struct Home {
 enum Overlay {
     Form(Entity<ConnectionForm>),
     SaveAs(Entity<SaveAs>),
+    Columns(Entity<ColumnOrder>),
     Changed(Entity<Changed>),
     SignIn(Entity<SignIn>),
     Finder(Entity<Finder>),
@@ -164,6 +167,8 @@ pub struct Shell {
     focus_before: Option<FocusHandle>,
     // The login was refused while something else had the window
     waits_to_ask: bool,
+    // The window closes once its scratchpad is written
+    is_closing: bool,
     message: Option<SharedString>,
     open: HashSet<SharedString>,
     rows: Rc<TreeRows>,
@@ -269,11 +274,12 @@ impl Shell {
             queries: opened.queries,
             home,
             scratchpad: opened.scratchpad,
-            projects: state.projects,
+            projects: state.projects.into_iter().take(MAX_PROJECTS).collect(),
             project_menu,
             overlay: None,
             focus_before: None,
             waits_to_ask: false,
+            is_closing: false,
             message: None,
             open: HashSet::new(),
             rows: Rc::default(),
@@ -381,8 +387,12 @@ impl Shell {
                     }
                     tab.update(cx, |tab, cx| match &entry.schema {
                         Schema::Failed(error) => tab.fail_first(error.message.clone(), cx),
-                        _ if place == this.active => tab.load_first(window, cx),
-                        _ => {}
+                        _ => {
+                            tab.catalog_loaded(cx);
+                            if place == this.active {
+                                tab.load_first(window, cx);
+                            }
+                        }
                     });
                 }
                 if this.home.is_none() {
@@ -706,6 +716,7 @@ impl Shell {
         let work = cx.background_spawn(async {
             let mut projects = Local::system()?.read()?.projects;
             projects.retain(|known| known.root.is_dir());
+            projects.truncate(MAX_PROJECTS);
             anyhow::Ok(projects)
         });
         cx.spawn(async move |this, cx| {
@@ -1337,6 +1348,13 @@ impl Shell {
         self.open_file(Source::Scratchpad(path), window, cx);
     }
 
+    fn place_of(&self, path: &Path, cx: &App) -> Option<usize> {
+        self.tabs.iter().position(|tab| match tab.source(cx) {
+            Some(Source::File(other) | Source::Scratchpad(other)) => other == path,
+            Some(Source::Untitled) | None => false,
+        })
+    }
+
     fn open_file(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
         let (Source::File(path) | Source::Scratchpad(path)) = &source else {
             return;
@@ -1346,11 +1364,7 @@ impl Shell {
             return;
         }
 
-        let is_open = |tab: &OpenTab| match tab.source(cx) {
-            Some(Source::File(other) | Source::Scratchpad(other)) => other == path,
-            Some(Source::Untitled) | None => false,
-        };
-        if let Some(index) = self.tabs.iter().position(is_open) {
+        if let Some(index) = self.place_of(path, cx) {
             self.activate(index, window, cx);
             return;
         }
@@ -1374,10 +1388,16 @@ impl Shell {
             let text = work.await;
             this.update_in(cx, |this, window, cx| match text {
                 Ok(text) => {
-                    let title = match &source {
-                        Source::File(path) => file_title(path),
-                        _ => "Scratchpad".into(),
+                    let (title, path) = match &source {
+                        Source::File(path) => (file_title(path), path),
+                        Source::Scratchpad(path) => ("Scratchpad".into(), path),
+                        Source::Untitled => return,
                     };
+                    // Two clicks before the first read ended: two tabs would write one file
+                    if let Some(index) = this.place_of(path, cx) {
+                        this.activate(index, window, cx);
+                        return;
+                    }
                     this.add_tab(this.current_entry(cx), title, source, &text, window, cx);
                 }
                 Err(message) => this.show(message, cx),
@@ -1391,7 +1411,7 @@ impl Shell {
         let Some(tab) = self.tabs.get(self.active).and_then(OpenTab::query).cloned() else {
             return;
         };
-        if !tab.update(cx, |tab, cx| tab.save(window, cx)) {
+        if !tab.update(cx, |tab, cx| tab.save(false, window, cx)) {
             self.name_query(tab, false, window, cx);
         }
     }
@@ -1456,7 +1476,7 @@ impl Shell {
                     tab.update(cx, |tab, cx| tab.saved_as(path, text, cx));
                     this.mark_query(cx);
                     this.close_overlay(window, cx);
-                    if closes {
+                    if closes && !tab.read(cx).is_dirty() {
                         let place = this
                             .tabs
                             .iter()
@@ -1476,19 +1496,58 @@ impl Shell {
     }
 
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        for tab in &self.tabs {
-            if matches!(tab.source(cx), Some(Source::Scratchpad(_))) {
-                tab.flush(cx).ok();
-            }
+        if self.is_closing {
+            return false;
         }
+
+        let tabs = self.tabs.clone();
+        let written = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
+        let Some(written) = written else {
+            return self.ask_unsaved(true, window, cx);
+        };
+
+        self.is_closing = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let is_written = written.await;
+            this.update_in(cx, |this, window, cx| {
+                this.is_closing = false;
+                let closes = if is_written {
+                    this.may_close(window, cx)
+                } else {
+                    this.ask_unsaved(false, window, cx)
+                };
+                if closes {
+                    window.remove_window();
+                }
+            })
+            .ok();
+        })
+        .detach();
+
+        false
+    }
+
+    fn ask_unsaved(
+        &mut self,
+        has_scratchpad: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let unsaved: Vec<String> = self
             .tabs
             .iter()
-            .filter(|tab| tab.is_dirty(cx))
+            .filter(|tab| {
+                let is_scratchpad = matches!(tab.source(cx), Some(Source::Scratchpad(_)));
+                tab.is_dirty(cx) || (is_scratchpad && !has_scratchpad)
+            })
             .map(|tab| tab.title(cx).to_string())
             .collect();
         if unsaved.is_empty() {
             return true;
+        }
+        // Closing the window twice asks once
+        if window.has_active_prompt() {
+            return false;
         }
 
         window.activate_window();
@@ -1564,7 +1623,7 @@ impl Shell {
         if with_commands {
             all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
         }
-        let commands: [(&str, Box<dyn gpui_kit::Action>); 17] = [
+        let commands: [(&str, Box<dyn gpui_kit::Action>); 18] = [
             ("Query: Run", Box::new(RunStatement)),
             ("Query: Run all", Box::new(RunAll)),
             ("Query: Stop", Box::new(StopStatement)),
@@ -1582,6 +1641,7 @@ impl Shell {
             ("Window: Close", Box::new(CloseWindow)),
             ("Quit", Box::new(Quit)),
             ("Tables: Filter", Box::new(FilterTree)),
+            ("Table: Order columns…", Box::new(OrderColumns)),
         ];
         if with_commands {
             all.extend(commands.into_iter().map(|(label, action)| {
@@ -1626,6 +1686,25 @@ impl Shell {
             }
         });
         self.set_overlay(Overlay::Finder(finder), subscription, previous, cx);
+    }
+
+    fn order_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(OpenTab::Table(tab)) = self.tabs.get(self.active).cloned() else {
+            return;
+        };
+        let has_columns = tab.read(cx).grid.read(cx).delegate().has_columns();
+        if self.overlay.is_some() || !has_columns {
+            return;
+        }
+
+        let previous = self.close_menu(window, cx);
+        let dialog = cx.new(|cx| ColumnOrder::new(tab, window, cx));
+        let subscription = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, _: &DialogEvent<()>, window, cx| this.close_overlay(window, cx),
+        );
+        self.set_overlay(Overlay::Columns(dialog), subscription, previous, cx);
     }
 
     // Tab indents in the editor, so the keyboard needs another way out of it
@@ -1701,6 +1780,11 @@ impl Shell {
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = index;
+        // It orders the columns of the tab that was here
+        if matches!(self.overlay, Some((Overlay::Columns(_), _))) {
+            self.overlay = None;
+            self.focus_before = None;
+        }
         self.focus_behind(window, cx, Self::focus_tab);
         self.mark_query(cx);
         cx.notify();
@@ -1744,10 +1828,11 @@ impl Shell {
             return;
         };
         if !tab.is_dirty(cx) {
-            let flushed = tab.flush(cx);
-            match flushed {
-                Ok(()) => self.remove_tab(index, window, cx),
-                Err(error) => self.show(format!("{error:#}"), cx),
+            match tab.query().filter(|_| tab.needs_write(cx)).cloned() {
+                Some(tab) => {
+                    tab.update(cx, |tab, cx| tab.save(true, window, cx));
+                }
+                None => self.remove_tab(index, window, cx),
             }
             return;
         }
@@ -1771,15 +1856,13 @@ impl Shell {
                     return;
                 };
                 match answer {
-                    Ok(0) if matches!(tab.source(cx), Some(Source::Untitled)) => {
-                        if let Some(tab) = tab.query().cloned() {
+                    Ok(0) => {
+                        if let Some(tab) = tab.query().cloned()
+                            && !tab.update(cx, |tab, cx| tab.save(true, window, cx))
+                        {
                             this.name_query(tab, true, window, cx);
                         }
                     }
-                    Ok(0) => match tab.flush(cx) {
-                        Ok(()) => this.remove_tab(index, window, cx),
-                        Err(error) => this.show(format!("{error:#}"), cx),
-                    },
                     Ok(1) => this.remove_tab(index, window, cx),
                     _ => {}
                 }
@@ -1787,6 +1870,13 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    pub fn remove_saved(&mut self, tab_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.tabs.iter().position(|tab| tab.entity_id() == tab_id);
+        if let Some(index) = index {
+            self.remove_tab(index, window, cx);
+        }
     }
 
     fn remove_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1844,14 +1934,25 @@ impl Shell {
         else {
             return;
         };
+        let writes: Vec<OpenTab> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(place, tab)| !range.contains(place) && tab.needs_write(cx))
+            .map(|(_, tab)| tab.clone())
+            .collect();
         let mut place = 0;
         self.tabs.retain(|tab| {
-            let stays = range.contains(&place) || tab.is_dirty(cx) || tab.flush(cx).is_err();
+            let stays = range.contains(&place) || tab.is_dirty(cx) || writes.contains(tab);
             place += 1;
             stays
         });
         let active = self.tabs.iter().position(|tab| *tab == kept).unwrap_or(0);
         self.activate(active, window, cx);
+        // Each closes once its text is on the disk
+        for tab in writes.iter().filter_map(OpenTab::query) {
+            tab.update(cx, |tab, cx| tab.save(true, window, cx));
+        }
     }
 
     fn tree(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2471,6 +2572,7 @@ impl Render for Shell {
             self.overlay.as_ref().map(|(overlay, _)| match overlay {
                 Overlay::Form(view) => (view.clone().into(), true),
                 Overlay::SaveAs(view) => (view.clone().into(), true),
+                Overlay::Columns(view) => (view.clone().into(), true),
                 Overlay::Changed(view) => (view.clone().into(), true),
                 Overlay::SignIn(view) => (view.clone().into(), true),
                 Overlay::Finder(view) => (view.clone().into(), false),
@@ -2519,6 +2621,9 @@ impl Render for Shell {
                 if let Some(tab) = this.tabs.get(this.active) {
                     tab.stop(cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &OrderColumns, window, cx| {
+                this.order_columns(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextPane, window, cx| this.next_pane(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleTree, window, cx| {

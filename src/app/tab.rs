@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::table::TableState;
-use gpui_kit::{AnyView, App, Entity, EntityId, SharedString, Window};
+use gpui_kit::{AnyView, App, Entity, EntityId, SharedString, Task, Window};
 
 use super::grid::Grid;
 use super::query_tab::{QueryTab, Source};
@@ -87,10 +87,17 @@ impl OpenTab {
         self.query().is_some_and(|tab| tab.read(cx).is_dirty())
     }
 
-    pub fn flush(&self, cx: &mut App) -> anyhow::Result<()> {
+    pub fn needs_write(&self, cx: &App) -> bool {
         match self {
-            Self::Query(tab) => tab.update(cx, |tab, cx| tab.flush(cx)),
-            Self::Table(_) => Ok(()),
+            Self::Query(tab) => tab.read(cx).needs_write(),
+            Self::Table(_) => false,
+        }
+    }
+
+    pub fn write_scratchpad(&self, cx: &mut App) -> Option<Task<bool>> {
+        match self {
+            Self::Query(tab) => tab.update(cx, |tab, cx| tab.write_scratchpad(cx)),
+            Self::Table(_) => None,
         }
     }
 

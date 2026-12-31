@@ -1,3 +1,6 @@
+mod common;
+
+use common::{all, open, server};
 use unidb::catalog::{Catalog, ObjectKind, Table};
 use unidb::db::{Access, Engine, Session, Target};
 
@@ -5,6 +8,7 @@ use unidb::db::{Access, Engine, Session, Target};
 // GIVEN customers, orders that point at them without naming the column, and a view
 // WHEN the catalog is read
 // THEN it lists customers and orders as tables and paid as a view
+// AND only the tables have a row id
 // AND orders.customer_id points at customers.id
 // AND orders.id is the primary key and orders.note may be NULL
 #[tokio::test(flavor = "multi_thread")]
@@ -29,14 +33,14 @@ async fn reads_a_sqlite_schema() {
     let tables: Vec<_> = catalog
         .tables
         .iter()
-        .map(|table| (table.name.as_str(), table.kind))
+        .map(|table| (table.name.as_str(), table.kind, table.has_rowid))
         .collect();
     assert_eq!(
         tables,
         [
-            ("customers", ObjectKind::Table),
-            ("orders", ObjectKind::Table),
-            ("paid", ObjectKind::View),
+            ("customers", ObjectKind::Table, true),
+            ("orders", ObjectKind::Table, true),
+            ("paid", ObjectKind::View, false),
         ]
     );
     let [id, note, customer_id] = &catalog.tables[1].columns[..] else {
@@ -92,6 +96,7 @@ fn finds_a_table_by_the_rules_of_the_engine() {
             kind: ObjectKind::Table,
             estimated_rows: None,
             has_rowid: true,
+            has_hidden_columns: false,
             columns: Vec::new(),
         }],
         ..Catalog::default()
@@ -104,5 +109,93 @@ fn finds_a_table_by_the_rules_of_the_engine() {
         );
         assert!(catalog.table(engine, "main", "users").is_some());
         assert!(catalog.table(engine, "other", "users").is_none());
+    }
+}
+
+// A header offers a sort exactly where the server can sort.
+// GIVEN a table with columns of many types, arrays and domains of them, an enum and a range
+// WHEN the catalog is read, and the server is asked to order by each column
+// THEN the columns marked as having no order are those the server refuses
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn knows_which_columns_postgres_can_sort() {
+    let session = open(&server("UNIDB_TEST_POSTGRES"), Access::Write).await;
+    let types = [
+        "int",
+        "numeric(9, 2)",
+        "text",
+        "varchar(9)",
+        "char(3)",
+        "name",
+        "bool",
+        "uuid",
+        "date",
+        "timestamptz",
+        "interval",
+        "bytea",
+        "jsonb",
+        "inet",
+        "cidr",
+        "macaddr",
+        "bit(3)",
+        "varbit",
+        "money",
+        "oid",
+        "regclass",
+        "tsvector",
+        "int4range",
+        "int4multirange",
+        "int[]",
+        "text[]",
+        "varchar(9)[]",
+        "sortable_mood",
+        "sortable_mood[]",
+        "sortable_code",
+        "json",
+        "xml",
+        "point",
+        "box",
+        "path",
+        "polygon",
+        "circle",
+        "line",
+        "lseg",
+        "json[]",
+        "point[]",
+        "xid",
+        "jsonpath",
+        "aclitem",
+        "sortable_json",
+    ];
+    let columns: Vec<String> = types
+        .iter()
+        .enumerate()
+        .map(|(place, type_name)| format!("c{place} {type_name}"))
+        .collect();
+    let create = format!("create table sortable_types ({})", columns.join(", "));
+    for sql in [
+        "drop table if exists sortable_types",
+        "drop domain if exists sortable_code",
+        "drop domain if exists sortable_json",
+        "drop type if exists sortable_mood",
+        "create type sortable_mood as enum ('calm')",
+        "create domain sortable_code as text",
+        "create domain sortable_json as json",
+        &create,
+    ] {
+        let seen = all(&session, sql).await;
+        assert!(seen.is_complete(), "{sql}: {:?}", seen.end);
+    }
+
+    let catalog = Catalog::load(&session, Engine::Postgres).await.unwrap();
+    let table = catalog
+        .table(Engine::Postgres, "public", "sortable_types")
+        .unwrap();
+
+    assert_eq!(table.columns.len(), types.len());
+    for column in &table.columns {
+        let sql = format!("select 1 from sortable_types order by {}", column.name);
+        let can_sort = all(&session, &sql).await.is_complete();
+        assert_eq!(column.has_order, can_sort, "{}", column.type_name);
     }
 }
