@@ -6,18 +6,33 @@ use std::time::Duration;
 
 use common::to_limit;
 use tokio::runtime::{Builder, Runtime};
-use unidb::db::{Access, End, Event, Session, Target, shut_down};
+use unidb::db::{Access, End, Event, Run, Session, Target, shut_down};
 
 fn runtime() -> Runtime {
     Builder::new_multi_thread().enable_all().build().unwrap()
 }
 
+async fn end(run: &mut Run) -> End {
+    let finished = async {
+        loop {
+            if let Some(Event::Finished(end)) = run.next().await {
+                return end;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), finished)
+        .await
+        .unwrap()
+}
+
 // Alone in its file: shutting down stops the queries of the whole process for good.
-// The program ends while a heavy SQLite query runs, even when nothing drops the query.
-// GIVEN one query that sent a row and searches for a second one without end
-// AND one that waits at its row limit
+// The program ends while SQLite is busy, even when nothing drops the queries.
+// GIVEN a query that sent a row and searches for a second one without end
+// AND one that waits at its row limit, and one whose rows nobody reads
+// AND a write of 100 rows that returns them and waits at a limit of 10
 // WHEN the program shuts down
-// THEN it is done within ten seconds, and the busy query ended as cancelled
+// THEN it is done before the two seconds it gives to a stuck query
+// AND the first two ended as cancelled, and nothing was written
 #[test]
 fn quitting_does_not_wait_for_a_query() {
     let dir = tempfile::tempdir().unwrap();
@@ -27,15 +42,25 @@ fn quitting_does_not_wait_for_a_query() {
         .unwrap();
     let endless = "with recursive n(i) as (select 1 union all select i + 1 from n) select i from n";
     let app = runtime();
-    let (mut busy, _held, _sessions) = app.block_on(async {
-        let open = || Session::open(Target::Sqlite(path.clone()), None, Access::ReadOnly);
-        let sessions = (open().await.unwrap(), open().await.unwrap());
-        let mut busy = sessions.0.run(format!("{endless} where i = 1"), 10);
+    let (mut busy, mut held, _unread, _write, _sessions) = app.block_on(async {
+        let open = |access| Session::open(Target::Sqlite(path.clone()), None, access);
+        let sessions = [
+            open(Access::ReadOnly).await.unwrap(),
+            open(Access::ReadOnly).await.unwrap(),
+            open(Access::ReadOnly).await.unwrap(),
+            open(Access::Write).await.unwrap(),
+        ];
+        let mut busy = sessions[0].run(format!("{endless} where i = 1"), 10);
         assert!(matches!(busy.next().await, Some(Event::Columns(_))));
-        let mut held = sessions.1.run(endless, 10);
+        let mut held = sessions[1].run(endless, 10);
         to_limit(&mut held).await;
+        let mut unread = sessions[2].run(endless, usize::MAX);
+        assert!(matches!(unread.next().await, Some(Event::Columns(_))));
+        let sql = format!("insert into orders {endless} limit 100 returning id");
+        let mut write = sessions[3].run(sql, 10);
+        to_limit(&mut write).await;
 
-        (busy, held, sessions)
+        (busy, held, unread, write, sessions)
     });
 
     let (done, wait_done) = mpsc::channel();
@@ -44,13 +69,11 @@ fn quitting_does_not_wait_for_a_query() {
         done.send(()).unwrap();
     });
 
-    assert!(wait_done.recv_timeout(Duration::from_secs(10)).is_ok());
-    let end = runtime().block_on(async {
-        loop {
-            if let Some(Event::Finished(end)) = busy.next().await {
-                return end;
-            }
-        }
-    });
-    assert_eq!(end, End::Cancelled);
+    assert!(wait_done.recv_timeout(Duration::from_millis(1_500)).is_ok());
+    let ends = runtime().block_on(async { [end(&mut busy).await, end(&mut held).await] });
+    assert_eq!(ends, [End::Cancelled, End::Cancelled]);
+    let count: i64 = conn
+        .query_row("select count(*) from orders", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
 }

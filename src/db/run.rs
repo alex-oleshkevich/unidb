@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
-use super::{DbError, MAX_MESSAGE_CHARS, quitting};
+use super::{DbError, MAX_MESSAGE_CHARS, QUITTING, raised};
 
 pub(super) const HOLD: Duration = Duration::from_secs(30);
 const BATCH_ROWS: usize = 200;
@@ -176,9 +176,9 @@ impl Run {
 
 pub(super) struct Sink {
     pub cell_bytes: usize,
+    pub cancel_sent: watch::Sender<bool>,
     events: mpsc::Sender<Event>,
     more: mpsc::Receiver<()>,
-    cancelled: watch::Receiver<bool>,
     limit: usize,
     hold: Duration,
     sent: usize,
@@ -204,9 +204,9 @@ pub(super) fn channel(
     };
     let sink = Sink {
         cell_bytes,
+        cancel_sent: watch::Sender::new(false),
         events,
         more: wait_more,
-        cancelled: cancelled.clone(),
         limit: limit.max(1),
         hold,
         sent: 0,
@@ -245,9 +245,9 @@ impl Sink {
             self.send(Event::LimitReached).await;
 
             let wanted = tokio::select! {
-                more = self.more.recv() => more.is_some(),
-                _ = self.cancelled.wait_for(|cancelled| *cancelled) => false,
-                _ = quitting() => false,
+                Some(()) = self.more.recv() => true,
+                // Not before the cancel is sent: a write would go on to its end and commit
+                _ = raised(&self.cancel_sent) => false,
                 _ = tokio::time::sleep(self.hold) => false,
             };
             if !wanted {
@@ -275,7 +275,11 @@ impl Sink {
 
     pub async fn finish(mut self, end: End) {
         self.flush().await;
-        let _ = self.events.send(Event::Finished(end)).await;
+        tokio::select! {
+            biased;
+            _ = self.events.send(Event::Finished(end)) => {}
+            _ = quit(&self.cancel_sent) => {}
+        }
     }
 
     async fn flush(&mut self) {
@@ -287,8 +291,20 @@ impl Sink {
     }
 
     async fn send(&mut self, event: Event) {
-        if self.events.send(event).await.is_err() {
+        let is_sent = tokio::select! {
+            biased;
+            sent = self.events.send(event) => sent.is_ok(),
+            _ = quit(&self.cancel_sent) => false,
+        };
+        if !is_sent {
+            raised(&self.cancel_sent).await;
             self.stopped = true;
         }
     }
+}
+
+// Nobody reads the events any more, and a full channel would hold the program up
+async fn quit(cancel_sent: &watch::Sender<bool>) {
+    raised(&QUITTING).await;
+    raised(cancel_sent).await;
 }

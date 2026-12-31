@@ -26,6 +26,7 @@ pub const MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MESSAGE_CHARS: usize = 2_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+const CANCEL_AGAIN: Duration = Duration::from_millis(50);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 
 static QUITTING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
@@ -59,8 +60,8 @@ pub fn shut_down(runtime: Runtime) {
     runtime.shutdown_background();
 }
 
-async fn quitting() {
-    let _ = QUITTING.subscribe().wait_for(|quitting| *quitting).await;
+async fn raised(flag: &watch::Sender<bool>) {
+    let _ = flag.subscribe().wait_for(|is_raised| *is_raised).await;
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, thiserror::Error)]
@@ -159,7 +160,7 @@ impl Db {
 }
 
 impl Canceller {
-    async fn cancel(self) {
+    async fn cancel(&self) {
         match self {
             Self::Postgres(canceller) => canceller.cancel().await,
             Self::MySql(canceller) => canceller.cancel().await,
@@ -277,18 +278,35 @@ async fn perform(db: &mut Db, job: Job) {
 
     let canceller = db.canceller();
     let mut signal = cancelled.clone();
-    let (done, finished) = oneshot::channel::<()>();
+    let cancel_sent = sink.cancel_sent.clone();
+    let (done, mut finished) = oneshot::channel::<()>();
     let busy = Busy::new();
     let watcher = tokio::spawn(async move {
         let _busy = busy;
-        tokio::select! {
+        let is_session_gone = tokio::select! {
             biased;
-            Ok(()) = finished => return,
+            finished = &mut finished => {
+                if finished.is_ok() {
+                    return;
+                }
+                true
+            }
             // An error means the run's owner is gone, which stops the query too
-            _ = signal.wait_for(|cancelled| *cancelled) => {}
-            _ = quitting() => {}
+            _ = signal.wait_for(|cancelled| *cancelled) => false,
+            _ = raised(&QUITTING) => false,
+        };
+        loop {
+            canceller.cancel().await;
+            cancel_sent.send_replace(true);
+            if is_session_gone || !*QUITTING.borrow() {
+                return;
+            }
+            // The first one is lost when the statement had not started yet
+            tokio::select! {
+                _ = &mut finished => return,
+                _ = tokio::time::sleep(CANCEL_AGAIN) => {}
+            }
         }
-        canceller.cancel().await;
     });
 
     let result = db.run(&sql, &mut sink).await;
@@ -298,6 +316,8 @@ async fn perform(db: &mut Db, job: Job) {
     let _ = done.send(());
     // A cancel still on its way would hit the next statement
     let _ = watcher.await;
+    // Nothing is left to cancel, so what is still sent does not wait for it
+    sink.cancel_sent.send_replace(true);
 
     let end = match result {
         Ok(_) if sink.stopped() && !was_cancelled => End::Stopped,

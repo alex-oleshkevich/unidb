@@ -29,7 +29,7 @@ pub struct Sqlite {
 pub struct Canceller(InterruptHandle);
 
 impl Canceller {
-    pub fn cancel(self) {
+    pub fn cancel(&self) {
         self.0.interrupt();
     }
 }

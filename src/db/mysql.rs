@@ -62,9 +62,9 @@ fn ssl_opts(server: &Server) -> Result<Option<SslOpts>, DbError> {
 }
 
 impl Canceller {
-    pub async fn cancel(self) {
+    pub async fn cancel(&self) {
         let request = async {
-            let mut conn = Conn::new(self.opts).await?;
+            let mut conn = Conn::new(self.opts.clone()).await?;
             conn.query_drop(format!("KILL QUERY {}", self.thread_id))
                 .await?;
             conn.disconnect().await
