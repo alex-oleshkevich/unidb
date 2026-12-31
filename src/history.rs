@@ -460,17 +460,28 @@ pub fn sets_password(sql: &str, engine: Engine) -> bool {
 struct Seen<'a> {
     words: Vec<&'a str>,
     writes: bool,
+    inserts: bool,
     updates: bool,
-    // In an insert the columns come before the values
+    // "alter" or "create" further on: a ";" is missing before another command
+    has_second: bool,
+    // The columns of an insert stand between the first "(" and the values, or before "=" after "set"
+    opened: bool,
+    has_set: bool,
     past_columns: bool,
     has_secret_column: bool,
     sets_secret: bool,
     has_secret: bool,
     has_key: bool,
     has_string: bool,
+    has_number: bool,
 }
 
 impl Seen<'_> {
+    fn secret_name(&mut self) {
+        self.has_secret = true;
+        self.has_secret_column |= self.opened && !self.has_set && !self.past_columns;
+    }
+
     fn sets_password(&self) -> bool {
         let is = |place: usize, all: &[&str]| {
             self.words
@@ -478,7 +489,11 @@ impl Seen<'_> {
                 .is_some_and(|word| is_one_of(word, all))
         };
         // The owner's decision: an insert into a password column is kept with its values
-        if is(0, &["insert", "replace"]) && self.has_secret_column && !self.updates {
+        if is(0, &["insert", "replace"])
+            && self.has_secret_column
+            && !self.updates
+            && !self.has_second
+        {
             return false;
         }
         if self.sets_secret {
@@ -491,9 +506,13 @@ impl Seen<'_> {
             || is(0, &["set"])
             || (is(0, &["create", "alter"]) && is(1, &["user", "role"]));
         // The text there is the default of some column
-        let is_table = is(0, &["create"]) && is(1, &["table", "temp", "temporary", "unlogged"]);
+        let is_table = is(0, &["create"])
+            && is(1, &["table", "temp", "temporary", "unlogged"])
+            && !self.past_columns
+            && !self.has_second;
+        let has_value = self.has_string || (self.has_number && self.inserts);
 
-        self.has_secret && (is_account || (self.has_string && !only_reads && !is_table))
+        self.has_secret && (is_account || (has_value && !only_reads && !is_table))
     }
 }
 
@@ -503,15 +522,20 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
     // Up to the first plain word: in "password = crypt(" a function name comes after a symbol
     let mut follows_secret = false;
     let mut follows_symbol = false;
+    let mut after_name = false;
 
     while let Some(token) = scan.next() {
         let text = &sql[scan.start..scan.offset];
         let after_symbol = std::mem::replace(&mut follows_symbol, false);
         let is_value = match token {
             Token::Word(word) => {
+                seen.has_second |=
+                    !seen.words.is_empty() && is_one_of(word, &["alter", "create", "grant"]);
                 if seen.words.len() < 2 {
                     seen.words.push(word);
                 }
+                seen.inserts |= is_one_of(word, &["insert", "replace", "merge"]);
+                seen.has_set |= is_one_of(word, &["set"]);
                 seen.writes |= is_one_of(word, &WRITES);
                 seen.updates |= is_one_of(word, &["update"]);
                 seen.past_columns |= is_one_of(word, &["values", "value", "select", "with"]);
@@ -521,12 +545,18 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
                     && is_one_of(word, &["key", "rekey", "hexkey", "hexrekey"]);
                 let is_secret = is_key || is_secret_name(word);
                 seen.has_key |= is_key;
-                seen.has_secret |= is_secret;
-                seen.has_secret_column |= is_secret && !seen.past_columns;
+                if is_secret {
+                    seen.secret_name();
+                }
+                after_name = is_secret;
                 follows_secret = is_secret || (follows_secret && after_symbol);
                 continue;
             }
             Token::Symbol(_) => {
+                seen.opened |= text == "(";
+                seen.has_secret_column |=
+                    text == "=" && after_name && seen.has_set && !seen.past_columns;
+                after_name = false;
                 follows_symbol = true;
                 continue;
             }
@@ -552,9 +582,12 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
             _ => names_secret(text),
         };
         let is_number = text.starts_with(|first: char| first.is_ascii_digit());
-        seen.has_secret |= is_secret;
-        seen.has_secret_column |= is_secret && !seen.past_columns;
+        if is_secret {
+            seen.secret_name();
+        }
+        after_name = is_secret && matches!(token, Token::Name);
         seen.has_string |= is_value && !is_number;
+        seen.has_number |= is_value && is_number;
         follows_secret = is_secret || (follows_secret && after_symbol);
     }
     if seen.sets_password() {

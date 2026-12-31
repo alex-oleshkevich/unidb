@@ -156,6 +156,46 @@ fn a_command_with_a_password_is_not_stored() {
         (Engine::Postgres, "alter role ann password hunter2"),
         (
             Engine::Postgres,
+            "create temp table u as select * from (values ('ann', 'hunter2')) as v(name, password)",
+        ),
+        (
+            Engine::MySql,
+            "create temporary table u select 1 as id, 'hunter2' as password",
+        ),
+        (
+            Engine::Sqlite,
+            "create temp view v as select 'hunter2' as password",
+        ),
+        (
+            Engine::Postgres,
+            "insert into secrets (name, value) values ('smtp', 'hunter2')",
+        ),
+        (
+            Engine::Postgres,
+            "insert into password_log (note) select set_password(1, 'hunter2')",
+        ),
+        (
+            Engine::MySql,
+            "insert into log set note = password('hunter2')",
+        ),
+        (
+            Engine::MySql,
+            "insert into log set note = concat('a', password('hunter2'))",
+        ),
+        (
+            Engine::MySql,
+            "/* insert into users (name, password) values ('ann', 'x')\nalter user ann identified by 'hunter2' */ select 1",
+        ),
+        (
+            Engine::MySql,
+            "create table users (id int, password text)\nalter user ann identified by 'hunter2'",
+        ),
+        (
+            Engine::Postgres,
+            "insert into users (id, password) select id, 123456 from staging on conflict (id) do update set password = excluded.password",
+        ),
+        (
+            Engine::Postgres,
             "insert into log (note) select auth.set_password(1, 'hunter2')",
         ),
         (
@@ -251,6 +291,7 @@ fn a_password_column_alone_is_no_password() {
         "insert into users (id, password) select id, 123456 from staging",
         "insert into users (\"password\") values (crypt('x1', gen_salt('bf')))",
         "create table users (id int, password text default 'x1')",
+        "insert into users set name = 'ann', password = 'x1'",
         "create table users (id int, password text not null, role text default 'user')",
         "-- who has no password yet\nselect * from users where password is null",
         "update orders set status = 'paid' where id = 7",
