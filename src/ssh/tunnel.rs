@@ -29,7 +29,8 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 // How long the reason for a closed connection may come after it
 const REASON_WAIT: Duration = Duration::from_millis(500);
 const MAX_LINE_BYTES: usize = 2_000;
-const MAX_LINES: usize = 12;
+// The warning about a changed host key has 14
+const MAX_LINES: usize = 20;
 
 // Shares one signed-in `ssh`. The last clone that goes ends it
 #[derive(Clone)]

@@ -447,19 +447,14 @@ fn hold_a_tunnel(what: &str) -> ! {
         let link = ssh::link_to(parts[1], SignIn::Agent, None, Some(asks));
         let keyring: Arc<dyn unidb::secrets::Keyring> = Arc::new(ssh::NoKeyring);
         let tool = ssh::tool_at(parts[2].into());
-        let opening = link.tunnel(&tool, &keyring);
-        let _kept: (Option<Tunnel>, Option<Question>) = if parts[0] == "open" {
-            (Some(opening.await.unwrap()), None)
+        let opening = tokio::spawn(async move { link.tunnel(&tool, &keyring).await.unwrap() });
+        let mut kept = (None, None);
+        if parts[0] == "open" {
+            kept.0 = Some(opening.await.unwrap());
         } else {
-            tokio::select! {
-                _ = opening => panic!("nothing was asked"),
-                question = questions.recv() => {
-                    println!("READY");
-                    std::future::pending::<()>().await;
-                    (None, question)
-                }
-            }
-        };
+            kept.1 = questions.recv().await;
+            assert!(kept.1.is_some());
+        }
         println!("READY");
         std::future::pending::<()>().await;
     });

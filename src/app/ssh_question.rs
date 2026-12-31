@@ -1,11 +1,11 @@
-use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::base::{FocusTrapElement as _, TestSupportExt as _};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::v_flex;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Window, div, px,
 };
 use rever_ui::Palette;
@@ -93,8 +93,12 @@ impl Render for SshQuestion {
             QuestionKind::Confirm => Some("Allow"),
             QuestionKind::Notice => None,
         };
+        let said: Vec<&str> = self.lines.iter().map(|line| line.as_ref()).collect();
         let text = v_flex()
             .id("ssh-text")
+            .role(Role::Status)
+            .aria_label(said.join("\n"))
+            .test_support()
             .max_h(px(280.))
             .overflow_y_scroll()
             .gap(px(4.))
