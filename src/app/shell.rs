@@ -211,8 +211,19 @@ impl Shell {
             user: cx.global::<Preferences>().user.clone(),
             project: opened.settings().project,
         });
-        cx.observe_global::<Preferences>(|this, cx| {
-            let user = cx.global::<Preferences>().user.clone();
+        let mut seen_error = None;
+        cx.observe_global::<Preferences>(move |this, cx| {
+            let preferences = cx.global::<Preferences>();
+            let user = preferences.user.clone();
+            let error = preferences.error.clone();
+            if error != seen_error {
+                seen_error = error.clone();
+                // The settings window shows it, for as long as there is one
+                if error.is_some() && !settings_window::is_open(cx) {
+                    this.message = error;
+                    cx.notify();
+                }
+            }
             this.settings.update(cx, |settings, cx| {
                 if settings.user != user {
                     settings.user = user;
@@ -333,7 +344,7 @@ impl Shell {
             focus_before: None,
             waits_to_ask: false,
             is_closing: false,
-            message: None,
+            message: cx.global::<Preferences>().error.clone(),
             open: HashSet::new(),
             rows: Rc::default(),
             tree,

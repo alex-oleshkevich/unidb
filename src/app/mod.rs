@@ -39,7 +39,6 @@ use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
 use crate::secrets::{Keyring, Login, SecretError, SystemKeyring};
 use crate::settings::{Layer, Setting, Settings};
 pub use draft::Draft;
-use preferences::Preferences;
 use windows::Windows;
 pub use windows::open;
 
@@ -310,9 +309,7 @@ pub fn run(mut opened: Opened) -> Result<()> {
         Err(error) => return Err(error),
     };
     // A database opened by its address has no project to read them with
-    let user = Local::system()
-        .and_then(|local| local.read().map(|state| (local, state)))
-        .ok();
+    let user = Local::system().and_then(|local| local.read().map(|state| (local, state)));
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -322,8 +319,11 @@ pub fn run(mut opened: Opened) -> Result<()> {
                 keyring: Arc::new(SystemKeyring),
             };
             init(runtime, cx);
-            if let Some((local, state)) = user {
-                preferences::start(local, &state, cx);
+            match user {
+                Ok((local, state)) => preferences::start(local, &state, cx),
+                Err(error) => {
+                    preferences::fail(format!("the settings are not saved: {error:#}"), cx);
+                }
             }
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -344,7 +344,7 @@ pub fn run(mut opened: Opened) -> Result<()> {
 pub fn init(runtime: Runtime, cx: &mut App) {
     gpui_kit::init(cx);
     rever_ui::init(METRICS, cx);
-    cx.set_global(Preferences::default());
+    preferences::init(cx);
     cx.set_global(runtime);
     keys::start(cx);
     cx.set_global(Windows::default());

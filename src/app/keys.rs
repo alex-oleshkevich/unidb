@@ -182,6 +182,11 @@ impl Command {
 }
 
 fn parse(key: &str, cx: &App) -> Option<Keystroke> {
+    // A binding would take it for two keys, one after the other
+    if key.contains(char::is_whitespace) {
+        return None;
+    }
+
     Keystroke::parse_with_os(key, cx.platform_info().os).ok()
 }
 

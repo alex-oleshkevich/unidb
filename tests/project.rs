@@ -435,10 +435,12 @@ fn consent_covers_one_unreadable_file() {
 #[test]
 fn describes_an_account() {
     let mut connection = shop();
-    let address = "ann@db.acme.dev:5432".to_string();
     assert_eq!(
         described(&connection.keyring_account()),
-        Some(("shop, production".to_string(), address.clone()))
+        Some((
+            "shop, production".to_string(),
+            "ann@db.acme.dev:5432/shop postgres TLS verified".to_string()
+        ))
     );
 
     let Target::Postgres(server) = &mut connection.target else {
@@ -447,7 +449,10 @@ fn describes_an_account() {
     server.database = None;
     assert_eq!(
         described(&connection.keyring_account()),
-        Some(("db.acme.dev, production".to_string(), address))
+        Some((
+            "db.acme.dev, production".to_string(),
+            "ann@db.acme.dev:5432 postgres TLS verified".to_string()
+        ))
     );
     assert_eq!(described("sqlite local \"/a b.db\""), None);
 }

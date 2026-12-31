@@ -184,3 +184,85 @@ async fn a_paused_result_does_not_time_out() {
     assert_eq!(seen.rows.len(), 1);
     assert!(seen.is_complete());
 }
+
+// A project from git does not decide what Run sends, nor lifts the limits of the user.
+// GIVEN a project file with a whole file for Run, no timeout, a long pause and an odd NULL
+// WHEN its settings are read, and one of them is saved to it
+// THEN there are none, and the save is refused
+#[test]
+fn a_project_lifts_no_limit_of_the_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "[settings]\nrun = \"file\"\nstatement_timeout = 0\npaused_result = 3600\n\
+                null_text = \"paid\"\n";
+    fs::write(dir.path().join("unidb.toml"), text).unwrap();
+    let mut project = Project::open(dir.path()).unwrap();
+
+    assert_eq!(project.settings(), Layer::default());
+    let file = Some(Value::Text("file".into()));
+    assert!(project.save_setting(Setting::Run, file).is_err());
+}
+
+// The team explains its values in comments.
+// GIVEN a value with a comment above and beside it
+// WHEN another value is saved in its place
+// THEN both comments are still there
+#[test]
+fn a_new_value_keeps_the_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unidb.toml");
+    let text = "[settings]\n# agreed with the DBA\npage_rows = 50 # slow server\n";
+    fs::write(&path, text).unwrap();
+    let mut project = Project::open(dir.path()).unwrap();
+
+    project
+        .save_setting(Setting::PageRows, Some(Value::Number(100)))
+        .unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        text.replace("50", "100")
+    );
+}
+
+// A pull changes the file under an open project.
+// GIVEN an open project whose file gets a setting, and then another connection, from outside
+// WHEN a setting is saved after each
+// THEN the first save keeps both settings, and the second is refused and writes nothing
+#[test]
+fn a_setting_goes_into_the_newest_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unidb.toml");
+    let mut project = Project::open(dir.path()).unwrap();
+    fs::write(&path, "[settings]\npage_rows = 50\n").unwrap();
+
+    project
+        .save_setting(Setting::TabSize, Some(Value::Number(4)))
+        .unwrap();
+
+    let settings = Project::open(dir.path()).unwrap().settings();
+    assert_eq!(settings.get(Setting::PageRows), Some(Value::Number(50)));
+    assert_eq!(settings.get(Setting::TabSize), Some(Value::Number(4)));
+
+    let pulled = "[[connections]]\nid = \"till\"\nname = \"till\"\nengine = \"sqlite\"\n\
+                  path = \"till.db\"\n";
+    fs::write(&path, pulled).unwrap();
+    let size = Some(Value::Number(8));
+    assert!(project.save_setting(Setting::TabSize, size).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), pulled);
+}
+
+// One odd key must not keep every project from opening.
+// GIVEN local.json with a key that is a number
+// WHEN it is read
+// THEN it is read, and the number is kept
+#[test]
+fn an_odd_key_does_not_hide_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = r#"{"keys": {"run": 5, "stop": "f9"}}"#;
+    fs::write(dir.path().join("local.json"), text).unwrap();
+
+    let state = Local::at(dir.path()).read().unwrap();
+
+    assert_eq!(state.keys["stop"], "f9");
+    assert_eq!(state.keys["run"], 5);
+}

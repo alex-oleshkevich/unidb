@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::Button;
@@ -25,7 +25,6 @@ use super::keys::{self, COMMANDS, Command};
 use super::preferences::{self, Preferences};
 use super::window_controls::window_controls;
 use super::{APP_ID, CloseWindow, Runtime, theme};
-use crate::db::Target;
 use crate::project::{Project, described};
 use crate::secrets::{Keyring, SecretError};
 use crate::settings::{
@@ -39,6 +38,7 @@ const PAGES_WIDTH: f32 = 148.;
 const LABEL_WIDTH: f32 = 140.;
 const CONTROL_WIDTH: f32 = 220.;
 const MAX_PROJECTS: usize = 100;
+const MAX_ACCOUNT_CHARS: usize = 2_000;
 const FIRST_FONT: &str = "Default";
 
 // Until each of them does something, the window does not show it
@@ -67,6 +67,7 @@ struct Stored {
     account: String,
     name: String,
     detail: String,
+    is_forgotten: bool,
 }
 
 enum Passwords {
@@ -172,7 +173,7 @@ impl SettingsWindow {
             search,
             fields: HashMap::new(),
             mistake: None,
-            error: None,
+            error: cx.global::<Preferences>().error.clone(),
             recording: None,
             refused: None,
             passwords: Passwords::Unread,
@@ -348,33 +349,13 @@ impl SettingsWindow {
 
     fn set(&mut self, setting: Setting, value: Option<Value>, cx: &mut Context<Self>) {
         match (self.scope, &self.project) {
-            (Scope::Project, Some(open)) => {
-                let project = open.project.clone();
-                let settings = open.settings.clone();
-                let work = cx.background_spawn(async move {
-                    let mut project = project.lock().unwrap_or_else(PoisonError::into_inner);
-                    project.save_setting(setting, value)?;
-                    anyhow::Ok(project.settings())
-                });
-                cx.spawn(async move |this, cx| {
-                    let saved = work.await;
-                    this.update(cx, |this, cx| {
-                        this.error = match saved {
-                            Ok(project) => {
-                                settings.update(cx, |settings, cx| {
-                                    settings.project = project;
-                                    cx.notify();
-                                });
-                                None
-                            }
-                            Err(error) => Some(format!("{error:#}").into()),
-                        };
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
-            }
+            (Scope::Project, Some(open)) => preferences::set_of_project(
+                open.project.clone(),
+                open.settings.clone(),
+                setting,
+                value,
+                cx,
+            ),
             _ => preferences::set(setting, value, cx),
         }
     }
@@ -561,7 +542,10 @@ impl SettingsWindow {
                 if this.error.is_none()
                     && let Passwords::Known(known) = &mut this.passwords
                 {
-                    known.retain(|stored| stored.account != account);
+                    // The row stays, or the next one would come under a click meant for another
+                    for stored in known.iter_mut().filter(|it| it.account == account) {
+                        stored.is_forgotten = true;
+                    }
                 }
                 cx.notify();
             })
@@ -612,21 +596,30 @@ impl SettingsWindow {
                     )
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
-                            .truncate()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_size(SMALL_TEXT)
                             .text_color(palette.muted)
                             .child(stored.detail.clone()),
                     )
-                    .child(
-                        icon_button(("forget", index), Lucide::Trash, false, cx)
+                    .child(if stored.is_forgotten {
+                        div()
+                            .text_color(palette.muted)
+                            .child("Forgotten")
+                            .into_any_element()
+                    } else {
+                        icon_button(format!("forget {account}"), Lucide::Trash, false, cx)
                             .tooltip("Forget")
-                            .accessibility_label(format!("Forget the password of {}", stored.name))
+                            .accessibility_label(format!(
+                                "Forget the password of {}, {}",
+                                stored.name, stored.detail
+                            ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.forget(account.clone(), cx);
-                            })),
-                    )
+                            }))
+                            .into_any_element()
+                    })
                     .into_any_element()
             })
             .collect()
@@ -789,6 +782,12 @@ impl SettingsWindow {
     }
 }
 
+pub fn is_open(cx: &App) -> bool {
+    cx.try_global::<Slot>()
+        .and_then(|slot| slot.0.as_ref())
+        .is_some_and(|(_, view)| view.upgrade().is_some())
+}
+
 fn keys_place(command: &Command) -> usize {
     COMMANDS
         .iter()
@@ -802,36 +801,45 @@ fn stored(
     roots: impl Iterator<Item = PathBuf>,
 ) -> Result<Vec<Stored>, SecretError> {
     let accounts = keyring.accounts()?;
-    let mut names: HashMap<String, (String, String)> = HashMap::new();
+    let mut names: HashMap<String, String> = HashMap::new();
     for project in roots.filter_map(|root| Project::open(&root).ok()) {
         for connection in project.connections() {
-            let (Target::Postgres(server) | Target::MySql(server)) = &connection.target else {
-                continue;
-            };
-            let detail = format!("{}@{}:{}", server.user, server.host, server.port);
             names
                 .entry(connection.keyring_account())
-                .or_insert_with(|| (short(&connection.name), short(&detail)));
+                .or_insert_with(|| short(&connection.name));
         }
     }
 
-    Ok(accounts
+    let mut found: Vec<Stored> = accounts
         .into_iter()
         .map(|account| {
-            let (name, detail) = names
-                .remove(&account)
-                .or_else(|| {
-                    let (name, detail) = described(&account)?;
-                    Some((short(&name), short(&detail)))
-                })
-                .unwrap_or_else(|| (short(&account), String::new()));
+            let (name, detail) =
+                described(&account).unwrap_or_else(|| (account.clone(), String::new()));
             Stored {
+                name: names.remove(&account).unwrap_or_else(|| short(&name)),
+                detail: short(&detail),
                 account,
-                name,
-                detail,
+                is_forgotten: false,
             }
         })
-        .collect())
+        .collect();
+
+    // Two that read the same show all that tells them apart
+    let shown: Vec<(String, String)> = found
+        .iter()
+        .map(|stored| (stored.name.clone(), stored.detail.clone()))
+        .collect();
+    for (index, stored) in found.iter_mut().enumerate() {
+        let is_like_another = shown
+            .iter()
+            .enumerate()
+            .any(|(place, other)| place != index && *other == shown[index]);
+        if is_like_another {
+            stored.detail = stored.account.chars().take(MAX_ACCOUNT_CHARS).collect();
+        }
+    }
+
+    Ok(found)
 }
 
 fn ready() -> impl Iterator<Item = &'static Spec> {

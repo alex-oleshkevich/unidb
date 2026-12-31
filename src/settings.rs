@@ -272,12 +272,19 @@ impl Setting {
         &SPECS[self as usize]
     }
 
-    // How the program looks and starts is a matter of this computer
+    // How the program looks and starts is a matter of this computer. A project comes from git: it
+    // can not make Run send more than the statement, lift a time limit, or give NULL another look
     pub fn is_for_project(self) -> bool {
-        matches!(
-            self.spec().page,
-            Page::Editor | Page::Tables | Page::Queries
-        )
+        let is_users_alone = matches!(
+            self,
+            Self::Run | Self::StatementTimeout | Self::PausedResult | Self::NullText
+        );
+
+        !is_users_alone
+            && matches!(
+                self.spec().page,
+                Page::Editor | Page::Tables | Page::Queries
+            )
     }
 
     fn default(self) -> Value {

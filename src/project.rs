@@ -152,10 +152,10 @@ impl Connection {
     }
 }
 
-// The name and the address of a keyring account that no connection has any more
+// The name and the details of a keyring account, for the user to tell it from the others
 pub fn described(account: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = account.split(' ').collect();
-    let [_, kind, host, port, user, database, ..] = parts[..] else {
+    let [engine, kind, host, port, user, database, tls, ..] = parts[..] else {
         return None;
     };
     let quoted = |text: &str| {
@@ -166,14 +166,18 @@ pub fn described(account: &str) -> Option<(String, String)> {
     let host = quoted(host)?;
     let user = quoted(user)?;
     port.parse::<u16>().ok()?;
-
     let database = database
         .strip_prefix("Some(")
         .and_then(|text| text.strip_suffix(')'))
         .and_then(quoted);
-    let name = database.unwrap_or_else(|| host.clone());
 
-    Some((format!("{name}, {kind}"), format!("{user}@{host}:{port}")))
+    let name = database.clone().unwrap_or_else(|| host.clone());
+    let place = database.map_or_else(String::new, |database| format!("/{database}"));
+    let tls = tls.to_lowercase();
+    Some((
+        format!("{name}, {kind}"),
+        format!("{user}@{host}:{port}{place} {engine} TLS {tls}"),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -375,18 +379,40 @@ impl Project {
             bail!("{name} is not a setting of a project");
         }
 
+        // One value goes into the file as it is now, unless the connections changed with it
+        if read(&self.root.join(FILE))? != self.seen {
+            let newest = Self::open(&self.root)?;
+            if newest.connections != self.connections {
+                bail!("the connections in {FILE} changed on disk, open the project again");
+            }
+            *self = newest;
+        }
+
         let mut document = self.document.clone();
         let table = document
             .entry(SETTINGS)
             .or_insert(Item::Table(Table::new()))
             .as_table_like_mut()
             .with_context(|| format!("\"{SETTINGS}\" in {FILE} is not a table"))?;
-        match value {
-            Some(Value::Switch(on)) => table.insert(name, toml_edit::value(on)),
-            Some(Value::Number(number)) => table.insert(name, toml_edit::value(i64::from(number))),
-            Some(Value::Text(text)) => table.insert(name, toml_edit::value(text)),
-            None => table.remove(name),
-        };
+        let new = value.map(|value| match value {
+            Value::Switch(on) => toml_edit::Value::from(on),
+            Value::Number(number) => toml_edit::Value::from(i64::from(number)),
+            Value::Text(text) => toml_edit::Value::from(text),
+        });
+        let old = table.get_mut(name).and_then(Item::as_value_mut);
+        match (new, old) {
+            // An insert would drop the comments around the old value
+            (Some(mut new), Some(old)) => {
+                *new.decor_mut() = old.decor().clone();
+                *old = new;
+            }
+            (Some(new), None) => {
+                table.insert(name, Item::Value(new));
+            }
+            (None, _) => {
+                table.remove(name);
+            }
+        }
 
         self.write(document)
     }
@@ -399,7 +425,12 @@ impl Project {
 
         let text = document.to_string();
         check_capped(&path, &text, MAX_MEGABYTES)?;
-        replace_file(&path, &text)?;
+        let is_replaced = replace_if(&path, &text, |path| {
+            read(path).is_ok_and(|now| now == self.seen)
+        })?;
+        if !is_replaced {
+            bail!("{FILE} changed on disk");
+        }
         self.document = document;
         self.seen = Some(text);
 

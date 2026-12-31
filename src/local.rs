@@ -91,8 +91,9 @@ pub struct State {
     // The one opened last comes first. None is dropped: its id names its scratchpad
     pub projects: Vec<KnownProject>,
     pub settings: Layer,
-    // The key a command has in place of its own, by the name of the command
-    pub keys: BTreeMap<String, String>,
+    // The key a command has in place of its own, by the name of the command. One that is no text
+    // must not make the file unreadable
+    pub keys: BTreeMap<String, serde_json::Value>,
     approvals: BTreeMap<String, Approval>,
 }
 

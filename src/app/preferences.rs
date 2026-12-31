@@ -1,9 +1,14 @@
-use gpui_kit::{App, Global, SharedString, Task};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use futures_util::FutureExt as _;
+use futures_util::future::Shared;
+use gpui_kit::{App, Entity, EntityId, Global, SharedString, Task};
 
 use super::keys::{self, ChosenKeys, Command};
 use super::theme;
 use crate::local::{Local, State};
-use crate::settings::{Layer, Setting, Value};
+use crate::project::Project;
+use crate::settings::{Layer, Setting, Settings, Value};
 
 // What the user has set, one for all windows
 #[derive(Default)]
@@ -11,9 +16,21 @@ pub struct Preferences {
     pub user: Layer,
     pub keys: ChosenKeys,
     pub error: Option<SharedString>,
-    // None before the first project is open
+    // None before the first project is open, and when the file can not be read
     local: Option<Local>,
-    saving: Option<Task<()>>,
+    saving: Option<Saving>,
+    // The settings of a project, once for every save of theirs that still runs
+    unsaved: Vec<EntityId>,
+}
+
+// Runs in the background to its end, whoever still waits for it
+type Saving = Shared<Task<Saved>>;
+
+#[derive(Clone)]
+struct Saved {
+    error: Option<SharedString>,
+    // What the file of the project has now
+    project: Option<Layer>,
 }
 
 impl Global for Preferences {}
@@ -24,18 +41,39 @@ impl Preferences {
     }
 }
 
+pub fn init(cx: &mut App) {
+    cx.set_global(Preferences::default());
+    cx.on_app_quit(|cx| {
+        let saving = cx.global::<Preferences>().saving.clone();
+        async move {
+            if let Some(saving) = saving {
+                saving.await;
+            }
+        }
+    })
+    .detach();
+}
+
 pub fn start(local: Local, state: &State, cx: &mut App) {
     if cx.global::<Preferences>().local.is_some() {
         return;
     }
 
-    cx.set_global(Preferences {
-        user: state.settings.clone(),
-        keys: state.keys.clone(),
-        local: Some(local),
-        ..Preferences::default()
-    });
-    keys::apply(&state.keys, cx);
+    let chosen: ChosenKeys = state
+        .keys
+        .iter()
+        .filter_map(|(name, key)| Some((name.clone(), key.as_str()?.to_string())))
+        .collect();
+    let preferences = cx.global_mut::<Preferences>();
+    preferences.user = state.settings.clone();
+    preferences.keys = chosen.clone();
+    preferences.error = None;
+    preferences.local = Some(local);
+    keys::apply(&chosen, cx);
+}
+
+pub fn fail(error: String, cx: &mut App) {
+    cx.global_mut::<Preferences>().error = Some(error.into());
 }
 
 pub fn set(setting: Setting, value: Option<Value>, cx: &mut App) {
@@ -43,48 +81,116 @@ pub fn set(setting: Setting, value: Option<Value>, cx: &mut App) {
         .user
         .set(setting, value.clone());
     theme::apply_chosen(cx);
-    save(move |state| state.settings.set(setting, value), cx);
+    save_user(move |state| state.settings.set(setting, value), cx);
 }
 
 // None gives the command its own key back
 pub fn set_key(command: &'static Command, key: Option<String>, cx: &mut App) {
-    let change = move |keys: &mut ChosenKeys| match key {
-        Some(key) => keys.insert(command.name.to_string(), key),
-        None => keys.remove(command.name),
-    };
+    let name = command.name.to_string();
     let preferences = cx.global_mut::<Preferences>();
-    change.clone()(&mut preferences.keys);
+    match key.clone() {
+        Some(key) => preferences.keys.insert(name.clone(), key),
+        None => preferences.keys.remove(&name),
+    };
     let chosen = preferences.keys.clone();
     keys::apply(&chosen, cx);
-    save(
+    save_user(
         move |state| {
-            change(&mut state.keys);
+            match key {
+                Some(key) => state.keys.insert(name, key.into()),
+                None => state.keys.remove(&name),
+            };
         },
         cx,
     );
 }
 
-fn save(change: impl FnOnce(&mut State) + Send + 'static, cx: &mut App) {
-    let preferences = cx.global_mut::<Preferences>();
-    preferences.error = None;
-    let before = preferences.saving.take();
-    let Some(local) = preferences.local.clone() else {
+// The value applies at once; a save that fails brings back what the file has
+pub fn set_of_project(
+    project: Arc<Mutex<Project>>,
+    settings: Entity<Settings>,
+    setting: Setting,
+    value: Option<Value>,
+    cx: &mut App,
+) {
+    settings.update(cx, |settings, cx| {
+        settings.project.set(setting, value.clone());
+        cx.notify();
+    });
+
+    let work = move || {
+        let mut project = project.lock().unwrap_or_else(PoisonError::into_inner);
+        let saved = project.save_setting(setting, value);
+
+        Saved {
+            error: saved.err().map(|error| format!("{error:#}").into()),
+            project: Some(project.settings()),
+        }
+    };
+    save(work, Some(settings), cx);
+}
+
+fn save_user(change: impl FnOnce(&mut State) + Send + 'static, cx: &mut App) {
+    // What kept the file from being read stays on the screen
+    let Some(local) = cx.global::<Preferences>().local.clone() else {
         return;
     };
 
-    let work = cx.background_executor().spawn(async move {
-        // Two saves of one setting land in the order the user made them
-        if let Some(before) = before {
-            before.await;
-        }
-        local.update(change)
-    });
-    let saving = cx.spawn(async move |cx| {
-        if let Err(error) = work.await {
-            cx.update(|cx| {
-                cx.global_mut::<Preferences>().error = Some(format!("{error:#}").into());
-            });
-        }
-    });
-    cx.global_mut::<Preferences>().saving = Some(saving);
+    let work = move || Saved {
+        error: local
+            .update(change)
+            .err()
+            .map(|error| format!("{error:#}").into()),
+        project: None,
+    };
+    save(work, None, cx);
+}
+
+fn save(
+    work: impl FnOnce() -> Saved + Send + 'static,
+    settings: Option<Entity<Settings>>,
+    cx: &mut App,
+) {
+    let before = cx.global_mut::<Preferences>().saving.take();
+    let saving = cx
+        .background_executor()
+        .spawn(async move {
+            // Two saves of one setting land in the order the user made them
+            if let Some(before) = before {
+                before.await;
+            }
+            work()
+        })
+        .shared();
+    let preferences = cx.global_mut::<Preferences>();
+    preferences.error = None;
+    preferences.saving = Some(saving.clone());
+    preferences
+        .unsaved
+        .extend(settings.iter().map(Entity::entity_id));
+
+    cx.spawn(async move |cx| {
+        let saved = saving.await;
+        cx.update(|cx| {
+            if let Some(error) = saved.error {
+                cx.global_mut::<Preferences>().error = Some(error);
+            }
+            let (Some(settings), Some(project)) = (settings, saved.project) else {
+                return;
+            };
+
+            let unsaved = &mut cx.global_mut::<Preferences>().unsaved;
+            if let Some(place) = unsaved.iter().position(|id| *id == settings.entity_id()) {
+                unsaved.remove(place);
+            }
+            // A later save has put its value on the screen already
+            if !unsaved.contains(&settings.entity_id()) {
+                settings.update(cx, |settings, cx| {
+                    settings.project = project;
+                    cx.notify();
+                });
+            }
+        });
+    })
+    .detach();
 }

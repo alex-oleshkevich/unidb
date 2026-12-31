@@ -1206,7 +1206,7 @@ fn forgets_a_password(cx: &mut TestAppContext) {
     let settings = opening.settings(cx);
 
     settings.click("Passwords", cx);
-    settings.click(("forget", 0usize), cx);
+    settings.click(format!("forget {account}"), cx);
 
     assert_eq!(opening.keyring.accounts().unwrap(), Vec::<String>::new());
 }
@@ -1241,4 +1241,28 @@ fn a_value_opens_in_a_dialog(cx: &mut TestAppContext) {
     opening.press("escape", cx);
 
     assert!(!opening.sees("Original", cx));
+}
+
+// The last of several quick choices is the one that stays, though the window is closed at once.
+// GIVEN the settings of the project
+// WHEN Local time, Server and Local time are clicked in one go, and the window is closed
+// THEN the project file has the local time
+#[gpui_kit::test]
+fn quick_project_settings_keep_their_order(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click(("scope", 1usize), cx);
+    settings.click("Tables", cx);
+
+    settings.with(cx, |window, cx| {
+        for choice in [1usize, 0, 1] {
+            window.click(("dates", choice), cx);
+        }
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(cx.windows().len(), 1);
+    let saved = Project::open(opening.root.path()).unwrap().settings();
+    assert_eq!(saved.get(Setting::Dates), Some(Value::Text("local".into())));
 }
