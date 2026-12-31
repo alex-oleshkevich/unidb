@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
@@ -36,8 +36,10 @@ use super::{CopyCell, NextPage, PreviousPage, ReloadRows, Runtime};
 use crate::browse::{Field, Page, PageSql, identity, next_order, sorted};
 use crate::catalog::{Catalog, ObjectKind, Table};
 use crate::completion::matched;
-use crate::db::{Access, Cell as Value, Column, DbError, End, Event, Limits, Row, Run, Session};
-use crate::filter::{Mistake, mistake, pasted};
+use crate::db::{
+    Access, Cell as Value, Column, DbError, End, Engine, Event, Limits, Row, Run, Session,
+};
+use crate::filter::{Mistake, misread_name, mistake, pasted};
 use crate::layout::SavedTable;
 use crate::project::Connection;
 use crate::secrets::Login;
@@ -69,6 +71,8 @@ struct Shown {
     page: Page,
     // As it was when the rows were read; the tree can know a newer one
     table: Table,
+    // The tree it was read with
+    catalog: Weak<Catalog>,
     // The cells of `identity`, for each row
     identities: Vec<Row>,
     rows: usize,
@@ -121,11 +125,21 @@ impl TableTab {
                 state.set_value(text, window, cx);
                 state
             });
-            cx.subscribe_in(&field, window, |this, _, event, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.apply(window, cx),
-                InputEvent::Change => this.edited(cx),
-                _ => {}
-            })
+            cx.subscribe_in(
+                &field,
+                window,
+                |this, field, event, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.apply(window, cx),
+                    InputEvent::Change => this.edited(cx),
+                    // The keyboard or a click came to a field that has nothing to read yet
+                    InputEvent::Focus => field.clone().update(cx, |field, cx| {
+                        if field.value().is_empty() {
+                            field.show_completions(window, cx);
+                        }
+                    }),
+                    _ => {}
+                },
+            )
             .detach();
             field
         });
@@ -363,6 +377,17 @@ impl TableTab {
         cx.notify();
     }
 
+    // The rows stay, but the fields offer the columns of the new tree
+    pub fn catalog_loaded(&mut self, cx: &mut Context<Self>) {
+        let engine = self.connection.target.engine();
+        let Some(catalog) = self.catalog() else {
+            return;
+        };
+        if let Some(table) = catalog.table(engine, &self.table.schema, &self.table.name) {
+            self.suggest(table, &catalog, cx);
+        }
+    }
+
     pub fn load_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.load, Load::Idle) {
             self.load(self.first.clone(), window, cx);
@@ -429,12 +454,12 @@ impl TableTab {
         }
     }
 
-    fn suggest(&self, catalog: &Arc<Catalog>, cx: &mut Context<Self>) {
+    fn suggest(&self, table: &Table, catalog: &Arc<Catalog>, cx: &mut Context<Self>) {
         for field in [Field::Filter, Field::Order] {
             let provider = FieldCompletion {
                 field,
                 engine: self.connection.target.engine(),
-                table: self.table.clone(),
+                table: table.clone(),
                 catalog: catalog.clone(),
                 was_deleted: Cell::new(false),
                 settings: self.settings.clone(),
@@ -544,10 +569,30 @@ impl TableTab {
         else {
             return;
         };
+        if !self.can_sort(&name) {
+            return;
+        }
 
         let current = self.order.read(cx).value();
         let order = next_order(&current, &name, self.connection.target.engine());
         self.set_order(order, window, cx);
+    }
+
+    // Of a column newer than the tree nothing is known, and only PostgreSQL can refuse
+    fn can_sort(&self, name: &str) -> bool {
+        let engine = self.connection.target.engine();
+        let catalog = self.catalog();
+        // The tree can be newer than the rows
+        let table = catalog
+            .as_ref()
+            .and_then(|catalog| catalog.table(engine, &self.table.schema, &self.table.name))
+            .unwrap_or(&self.table);
+
+        table
+            .columns
+            .iter()
+            .find(|column| column.name == name)
+            .map_or(engine != Engine::Postgres, |column| column.has_order)
     }
 
     fn set_order(&mut self, order: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -618,7 +663,7 @@ impl TableTab {
             return;
         };
         self.table = table;
-        self.suggest(&catalog, cx);
+        self.suggest(&self.table, &catalog, cx);
         self.clear_marks(cx);
         let sql = match PageSql::new(&self.table, engine, &page) {
             Ok(sql) => sql,
@@ -627,6 +672,21 @@ impl TableTab {
                 return;
             }
         };
+
+        if engine == Engine::Sqlite {
+            // A column of rows older than the tree can be gone by now
+            let is_current = self
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.catalog.as_ptr() == Arc::as_ptr(&catalog));
+            let grid = self.grid.read(cx).delegate();
+            let columns = if is_current { grid.columns() } else { &[] };
+            let shown: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
+            if let Some(error) = misread_name(&sql, &page, &self.table, &shown) {
+                self.refuse(error, &sql, page, cx);
+                return;
+            }
+        }
 
         let since = Instant::now();
         self.load = Load::Running {
@@ -649,13 +709,14 @@ impl TableTab {
         let reader = self.reader.clone();
         let connection = self.connection.clone();
         let login = self.login.clone();
+        let catalog = Arc::downgrade(&catalog);
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
             let text = sql.text.clone();
             let run = |session: &Session| session.run_within(text, limits);
             let result = read(reader, runtime, connection, login, run).await;
             this.update_in(cx, |this, window, cx| match result {
-                Ok((columns, rows)) => {
-                    this.show(page, columns, rows, since.elapsed().as_millis(), window, cx);
+                Ok(read) => {
+                    this.show(page, read, catalog, since.elapsed().as_millis(), window, cx);
                 }
                 Err(error) => this.refuse(error, &sql, page, cx),
             })
@@ -676,8 +737,8 @@ impl TableTab {
     fn show(
         &mut self,
         page: Page,
-        mut columns: Vec<Column>,
-        mut rows: Vec<Row>,
+        (mut columns, mut rows): (Vec<Column>, Vec<Row>),
+        catalog: Weak<Catalog>,
         millis: u128,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -733,6 +794,7 @@ impl TableTab {
         self.shown = Some(Shown {
             page,
             table: self.table.clone(),
+            catalog,
             identities,
             rows: count,
             has_next,
@@ -818,6 +880,7 @@ impl TableTab {
         };
         let copies = row.map(|row| copies(grid, row, column));
         let is_pinned = grid.is_pinned(column);
+        let can_sort = self.can_sort(&name);
         let engine = self.connection.target.engine();
         let this = cx.weak_entity();
 
@@ -834,9 +897,14 @@ impl TableTab {
             };
             let order = |label: &'static str, order: String| {
                 let this = this.clone();
-                menu_item(label).on_click(move |_, window, cx| {
+                let name = name.clone();
+                let item = menu_item(label).disabled(!can_sort);
+                item.on_click(move |_, window, cx| {
                     this.update(cx, |this, cx| {
-                        this.set_order(order.clone(), window, cx);
+                        // The tree can have come while the menu was open
+                        if this.can_sort(&name) {
+                            this.set_order(order.clone(), window, cx);
+                        }
                     })
                     .ok();
                 })
@@ -899,7 +967,7 @@ impl TableTab {
         });
     }
 
-    fn change_columns(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Grid)) {
+    pub fn change_columns(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Grid)) {
         self.grid.update(cx, |grid, cx| {
             change(grid.delegate_mut());
             grid.refresh(cx);
@@ -993,7 +1061,10 @@ impl TableTab {
                 .capture_action({
                     let state = state.clone();
                     move |_: &IndentInline, window, cx| {
-                        if !accept(&state, window, cx) {
+                        // The list of an empty field opened by itself, and Tab only passes by
+                        let is_empty = state.read(cx).value().is_empty();
+                        if is_empty || !accept(&state, window, cx) {
+                            state.update(cx, |state, cx| state.dismiss_lsp_overlays(cx));
                             window.focus_next(cx);
                         }
                         cx.stop_propagation();

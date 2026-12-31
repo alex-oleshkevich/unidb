@@ -248,6 +248,78 @@ fn enum_values(column: &TableColumn, engine: Engine) -> Vec<Item> {
         .collect()
 }
 
+// SQLite takes a name in double quotes that is no column for a text and says nothing.
+// `columns` are those of the rows on the screen: the tree can be older than the table
+pub fn misread_name(
+    sql: &PageSql,
+    page: &Page,
+    table: &Table,
+    columns: &[String],
+) -> Option<DbError> {
+    // A search table has more columns than it tells
+    if table.has_hidden_columns {
+        return None;
+    }
+    let rowids: &[&str] = if table.has_rowid {
+        &["rowid", "_rowid_", "oid"]
+    } else {
+        &[]
+    };
+    let known: Vec<&str> = table
+        .columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .chain(columns.iter().map(String::as_str))
+        .chain(rowids.iter().copied())
+        .collect();
+
+    [Field::Filter, Field::Order].into_iter().find_map(|field| {
+        let text = page.text(field);
+        let mut tokens = Vec::new();
+        let mut scan = Scan::new(text, Engine::Sqlite);
+        while let Some(token) = scan.next() {
+            tokens.push((token, scan.start..scan.offset));
+        }
+        let is_word = |at: usize, words: &[&str]| {
+            matches!(tokens.get(at), Some((Token::Word(word), _))
+                if words.iter().any(|known| word.eq_ignore_ascii_case(known)))
+        };
+        let is_symbol = |at: usize, symbol| {
+            matches!(tokens.get(at), Some((Token::Symbol(found), _)) if *found == symbol)
+        };
+        // cast(id as unsigned "big int")
+        let is_type = |at: usize| {
+            (0..at)
+                .rev()
+                .take_while(|at| matches!(tokens[*at].0, Token::Word(_) | Token::Name))
+                .any(|at| is_word(at, &["as"]))
+        };
+        // The names of a subquery belong to other tables
+        if (0..tokens.len()).any(|at| is_word(at, &["select"])) {
+            return None;
+        }
+
+        let range = tokens.iter().enumerate().find_map(|(at, (_, range))| {
+            let before = at.checked_sub(1);
+            let is_other = is_symbol(at + 1, '.')
+                || is_symbol(at + 1, '(')
+                || before.is_some_and(|at| is_symbol(at, '.') || is_word(at, &["collate", "in"]))
+                || is_type(at);
+            let word = &text[range.clone()];
+            let is_unknown = word.starts_with('"')
+                && !known.iter().any(|name| name.eq_ignore_ascii_case(&unquoted(word)));
+            (is_unknown && !is_other).then(|| range.clone())
+        })?;
+        let name = unquoted(&text[range.clone()]);
+
+        Some(DbError {
+            message: format!("no such column: {name}"),
+            position: Some(sql.position(field, range.start)),
+            ..DbError::default()
+        })
+    })
+}
+
 pub fn mistake(
     error: &DbError,
     sql: &PageSql,
