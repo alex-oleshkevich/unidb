@@ -505,7 +505,7 @@ impl Shell {
         }
         let file = self.layout_file.clone()?;
         let layout = self.current_layout(cx);
-        if self.layout.as_ref() == Some(&layout) {
+        if self.is_in_file(&layout) {
             return None;
         }
 
@@ -531,6 +531,11 @@ impl Shell {
 
             is_written
         }))
+    }
+
+    // A newer write on its way would still replace it
+    fn is_in_file(&self, layout: &Layout) -> bool {
+        self.layout_landed == self.layout_number && self.layout.as_ref() == Some(layout)
     }
 
     fn current_layout(&self, cx: &App) -> Layout {
@@ -1875,7 +1880,7 @@ impl Shell {
         // The next start brings back what the layout has
         let is_kept = self.settings.read(cx).is_on(Setting::RestoreTabs)
             && self.layout_file.is_some()
-            && self.layout.as_ref() == Some(&self.current_layout(cx));
+            && self.is_in_file(&self.current_layout(cx));
         let unsaved: Vec<String> = self
             .tabs
             .iter()
