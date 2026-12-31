@@ -291,7 +291,7 @@ pub fn misread_name(
         let is_type = |at: usize| {
             (0..at)
                 .rev()
-                .take_while(|at| matches!(tokens[*at].0, Token::Word(_)))
+                .take_while(|at| matches!(tokens[*at].0, Token::Word(_) | Token::Name))
                 .any(|at| is_word(at, &["as"]))
         };
         // The names of a subquery belong to other tables

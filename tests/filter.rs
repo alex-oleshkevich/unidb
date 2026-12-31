@@ -449,7 +449,7 @@ fn reports_a_quoted_name_that_is_no_column() {
         "\"orders\".\"status\" = 'x' and \"lower\"(status) = 'x' collate \"nocase\"",
         "id in (select \"order_id\" from lines)",
         "id in \"allowed_ids\"",
-        "cast(id as unsigned \"big int\") > 0",
+        "cast(id as unsigned \"big int\") > cast(1 as \"big\" \"int\")",
     ] {
         assert_eq!(read(filter, ""), None, "{filter}");
     }
