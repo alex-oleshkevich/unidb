@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use atomic_write_file::AtomicWriteFile;
-use rust_xlsxwriter::{Workbook, Worksheet, XlsxError};
+use rust_xlsxwriter::{Format as SheetFormat, Workbook, Worksheet, XlsxError};
 use serde_json::Number;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -76,6 +76,8 @@ pub struct Options {
     pub has_header: bool,
     // What CSV writes for a NULL
     pub null_text: String,
+    // PostgreSQL gives the numbers of an identity column itself unless the SQL insists
+    pub overrides_identity: bool,
 }
 
 impl Options {
@@ -84,6 +86,7 @@ impl Options {
             format,
             has_header: true,
             null_text: String::new(),
+            overrides_identity: false,
         }
     }
 }
@@ -158,7 +161,11 @@ impl Export {
         }
 
         let mut out = Capped(Vec::new());
+        let is_lines = self.options.format == Format::JsonLines;
         self.write(&mut out, Path::new(""), progress, runtime)?;
+        if is_lines {
+            out.0.pop();
+        }
 
         Ok(String::from_utf8(out.0)?)
     }
@@ -308,8 +315,13 @@ impl<W: Write + Send> Writer<W> {
             }
         };
         let quoted_names: Vec<String> = names.iter().map(|name| quoted(name, engine)).collect();
+        let overriding = if options.overrides_identity {
+            " overriding system value"
+        } else {
+            ""
+        };
         let insert = format!(
-            "insert into {} ({}) values (",
+            "insert into {} ({}){overriding} values (",
             quoted(table, engine),
             quoted_names.join(", ")
         );
@@ -331,8 +343,9 @@ impl<W: Write + Send> Writer<W> {
     fn start(&mut self, columns: &[&Column], folder: &Path) -> Result<()> {
         match self.options.format {
             Format::Csv | Format::Tabs if self.options.has_header => {
-                let names: Vec<String> = self.names.iter().map(|name| self.field(name)).collect();
-                self.line(&names)?;
+                let separator = separator(self.options.format);
+                let names = self.names.iter().map(|name| field(name, separator));
+                line_of(&mut self.out, separator, names)?;
             }
             Format::Json => self.out.write_all(b"[")?,
             Format::Xlsx => {
@@ -379,22 +392,29 @@ impl<W: Write + Send> Writer<W> {
 
         match self.options.format {
             Format::Csv | Format::Tabs => {
-                let fields: Vec<String> = cells.iter().map(|cell| self.cell_field(cell)).collect();
-                self.line(&fields)?;
+                // One long value at a time in memory
+                let fields = cells.iter().map(|cell| cell_field(&self.options, cell));
+                line_of(&mut self.out, separator(self.options.format), fields)?;
             }
             Format::Json => {
                 let before: &[u8] = if self.rows == 0 { b"\n" } else { b",\n" };
                 self.out.write_all(before)?;
-                self.out
-                    .write_all(json_object(&self.names, cells).as_bytes())?;
+                write_json(&mut self.out, &self.names, cells)?;
             }
-            Format::JsonLines => writeln!(self.out, "{}", json_object(&self.names, cells))?,
+            Format::JsonLines => {
+                write_json(&mut self.out, &self.names, cells)?;
+                self.out.write_all(b"\n")?;
+            }
             Format::Sql => {
-                let values: Vec<String> = cells
-                    .iter()
-                    .map(|cell| literal(cell, self.engine).unwrap_or_else(|| "null".to_string()))
-                    .collect();
-                writeln!(self.out, "{}{});", self.insert, values.join(", "))?;
+                self.out.write_all(self.insert.as_bytes())?;
+                for (place, cell) in cells.iter().enumerate() {
+                    if place > 0 {
+                        self.out.write_all(b", ")?;
+                    }
+                    let value = literal(cell, self.engine).unwrap_or_else(|| "null".to_string());
+                    self.out.write_all(value.as_bytes())?;
+                }
+                self.out.write_all(b");\n")?;
             }
             Format::Xlsx => self.sheet_row(cells)?,
             Format::Markdown => {
@@ -413,51 +433,6 @@ impl<W: Write + Send> Writer<W> {
         Ok(())
     }
 
-    fn line(&mut self, fields: &[String]) -> Result<()> {
-        // A reader skips an empty line
-        if let [only] = fields
-            && only.is_empty()
-        {
-            self.out.write_all(b"\"\"\n")?;
-            return Ok(());
-        }
-
-        let separator = self.separator().to_string();
-        writeln!(self.out, "{}", fields.join(&separator))?;
-
-        Ok(())
-    }
-
-    fn separator(&self) -> char {
-        if self.options.format == Format::Tabs {
-            '\t'
-        } else {
-            ','
-        }
-    }
-
-    fn cell_field(&self, cell: &Cell) -> String {
-        match cell {
-            Cell::Null if self.options.format == Format::Tabs => String::new(),
-            Cell::Null => self.field(&self.options.null_text),
-            // Quotes tell a text from a NULL that is written the same
-            Cell::Text(text)
-                if self.options.format == Format::Csv && *text == self.options.null_text =>
-            {
-                enclosed(text)
-            }
-            cell => self.field(&plain(cell)),
-        }
-    }
-
-    fn field(&self, text: &str) -> String {
-        if text.contains(['"', '\r', '\n', self.separator()]) {
-            enclosed(text)
-        } else {
-            text.to_string()
-        }
-    }
-
     fn sheet_row(&mut self, cells: &[&Cell]) -> Result<()> {
         let row = self.rows + usize::from(self.options.has_header);
         if row >= MAX_SHEET_ROWS {
@@ -468,6 +443,10 @@ impl<W: Write + Send> Writer<W> {
         }
 
         let sheet = self.workbook.worksheet_from_index(0)?;
+        // A row without a cell is not in the file at all
+        if cells.iter().all(|cell| matches!(cell, Cell::Null)) {
+            sheet.write_blank(row as u32, 0, &SheetFormat::new())?;
+        }
         for (place, cell) in cells.iter().enumerate() {
             let number = match cell {
                 Cell::Null => continue,
@@ -500,6 +479,55 @@ impl<W: Write + Send> Writer<W> {
         }
 
         Ok(())
+    }
+}
+
+fn separator(format: Format) -> char {
+    if format == Format::Tabs { '\t' } else { ',' }
+}
+
+fn line_of(
+    out: &mut impl Write,
+    separator: char,
+    fields: impl ExactSizeIterator<Item = String>,
+) -> Result<()> {
+    let is_only = fields.len() == 1;
+    for (place, field) in fields.enumerate() {
+        if place > 0 {
+            write!(out, "{separator}")?;
+        }
+        // A reader skips an empty line
+        let is_line_empty = is_only && field.is_empty();
+        out.write_all(if is_line_empty {
+            b"\"\""
+        } else {
+            field.as_bytes()
+        })?;
+    }
+    out.write_all(b"\n")?;
+
+    Ok(())
+}
+
+fn cell_field(options: &Options, cell: &Cell) -> String {
+    let separator = separator(options.format);
+    match cell {
+        Cell::Null if options.format == Format::Tabs => String::new(),
+        Cell::Null => field(&options.null_text, separator),
+        // Quotes tell a text from a NULL that is written the same
+        Cell::Text(text) if options.format == Format::Csv && *text == options.null_text => {
+            enclosed(text)
+        }
+        Cell::Number(text) | Cell::Text(text) => field(text, separator),
+        cell => field(&plain(cell), separator),
+    }
+}
+
+fn field(text: &str, separator: char) -> String {
+    if text.contains(['"', '\r', '\n', separator]) {
+        enclosed(text)
+    } else {
+        text.to_string()
     }
 }
 
@@ -585,22 +613,23 @@ pub fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
 }
 
 // The names are unique, and every cell is whole
-pub fn json_object(names: &[String], cells: &[&Cell]) -> String {
-    let text = |text: &str| serde_json::Value::from(text).to_string();
-    let pairs: Vec<String> = names
-        .iter()
-        .zip(cells)
-        .map(|(name, cell)| {
-            let value = match cell {
-                Cell::Null => "null".to_string(),
-                Cell::Number(number) if is_json_number(number) => number.clone(),
-                cell => text(&plain(cell)),
-            };
-            format!("{}:{value}", text(name))
-        })
-        .collect();
+pub fn write_json(out: &mut impl Write, names: &[String], cells: &[&Cell]) -> io::Result<()> {
+    out.write_all(b"{")?;
+    for (place, (name, cell)) in names.iter().zip(cells).enumerate() {
+        if place > 0 {
+            out.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut *out, name)?;
+        out.write_all(b":")?;
+        match cell {
+            Cell::Null => out.write_all(b"null")?,
+            Cell::Number(number) if is_json_number(number) => out.write_all(number.as_bytes())?,
+            Cell::Number(text) | Cell::Text(text) => serde_json::to_writer(&mut *out, text)?,
+            cell => serde_json::to_writer(&mut *out, &plain(cell))?,
+        }
+    }
 
-    format!("{{{}}}", pairs.join(","))
+    out.write_all(b"}")
 }
 
 // A number a reader would round stays text

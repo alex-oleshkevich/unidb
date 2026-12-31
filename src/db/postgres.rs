@@ -225,9 +225,10 @@ fn kind(column_type: &Type) -> Kind {
 }
 
 fn cell(value: &str, kind: Kind, sink: &mut Sink) -> Cell {
-    // The usual form of a bytea takes two digits for each byte
-    let len = match value.strip_prefix("\\x") {
-        Some(digits) if kind == Kind::Bytes => digits.len() / 2,
+    // The usual form of a bytea takes two digits for each byte, the other one up to four
+    let len = match (kind, value.strip_prefix("\\x")) {
+        (Kind::Bytes, Some(digits)) => digits.len() / 2,
+        (Kind::Bytes, None) => unescaped(value, 0).1,
         _ => value.len(),
     };
     let cap = sink.cap(len);
@@ -239,7 +240,8 @@ fn cell(value: &str, kind: Kind, sink: &mut Sink) -> Cell {
     }
     // The other form of bytea_output writes a backslash twice, so it never begins like this
     let Some(digits) = value.strip_prefix("\\x") else {
-        return unescaped(value, cap);
+        let (head, len) = unescaped(value, cap);
+        return Cell::Bytes { head, len };
     };
 
     let end = digits.len().min(cap * 2);
@@ -256,7 +258,7 @@ fn cell(value: &str, kind: Kind, sink: &mut Sink) -> Cell {
 }
 
 // bytea_output = escape: \\ is a backslash and \001 a byte in octal
-fn unescaped(value: &str, cap: usize) -> Cell {
+fn unescaped(value: &str, cap: usize) -> (Vec<u8>, usize) {
     let mut rest = value.as_bytes();
     let mut head = Vec::new();
     let mut len = 0;
@@ -279,7 +281,7 @@ fn unescaped(value: &str, cap: usize) -> Cell {
         rest = after;
     }
 
-    Cell::Bytes { head, len }
+    (head, len)
 }
 
 fn db_error(error: &Error, sql: &str) -> DbError {

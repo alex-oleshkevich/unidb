@@ -19,7 +19,7 @@ use super::{MarkAll, MarkDown, MarkLeft, MarkRight, MarkUp};
 
 use crate::db::{self, Cell, Row};
 pub use crate::export::is_whole;
-use crate::export::{json_object, unique};
+use crate::export::{unique, write_json};
 pub use crate::text::shown;
 use crate::value::is_number;
 
@@ -264,13 +264,24 @@ impl Grid {
 
     // The selection stays on its column, or on the next one when that is hidden
     fn reorder(&mut self, change: impl FnOnce(&mut Self)) {
-        let selected = self.selected.and_then(|(_, place)| self.data_column(place));
+        let [selected, anchor] = [self.selected, self.anchor]
+            .map(|cell| cell.and_then(|(_, place)| self.data_column(place)));
         change(self);
-        self.anchor = None;
-        if let Some((_, place)) = &mut self.selected {
-            let moved = self.order.iter().position(|next| Some(*next) == selected);
-            *place = moved.map_or((*place).min(self.order.len()), |place| place + 1);
+        for (cell, column) in [(&mut self.selected, selected), (&mut self.anchor, anchor)] {
+            if let Some((_, place)) = cell {
+                let moved = self.order.iter().position(|next| Some(*next) == column);
+                *place = moved.map_or((*place).min(self.order.len()), |place| place + 1);
+            }
         }
+    }
+
+    // The next selected cell is again one end of the marked cells
+    pub fn keep_marked(&mut self) {
+        self.extends = self.anchor.is_some();
+    }
+
+    pub fn unmark(&mut self) {
+        self.anchor = None;
     }
 
     pub fn select(&mut self, row: usize, column: usize, is_shift_held: bool) {
@@ -371,29 +382,27 @@ impl Grid {
         self.rows.get(row)?.get(column)
     }
 
-    // Only the columns on the screen
-    pub fn shown_json(&self, row: usize) -> Option<String> {
-        self.json(row, &self.order)
-    }
-
-    pub fn row_json(&self, row: usize) -> Option<String> {
-        self.json(row, &(0..self.columns.len()).collect::<Vec<_>>())
-    }
-
-    fn json(&self, row: usize, columns: &[usize]) -> Option<String> {
-        let row = self.rows.get(row)?;
-        let cells: Vec<&Cell> = columns.iter().map(|column| &row[*column]).collect();
+    // Written on another thread, because a row can hold many megabytes
+    pub fn row_json(&self, row: usize) -> Option<impl FnOnce() -> Option<String> + use<>> {
+        let row = self.rows.get(row)?.clone();
+        let names = unique(self.columns.iter().map(|column| column.name.as_str()));
         // Half a value must not pass for the whole one
-        if !cells.iter().all(|cell| is_whole(cell)) {
+        if !row.iter().all(is_whole) {
             return None;
         }
-        let names = unique(
-            columns
-                .iter()
-                .map(|column| self.columns[*column].name.as_str()),
-        );
 
-        Some(json_object(&names, &cells))
+        Some(move || {
+            let mut json = Vec::new();
+            write_json(&mut json, &names, &row.iter().collect::<Vec<_>>()).ok()?;
+            String::from_utf8(json).ok()
+        })
+    }
+
+    // Like `snapshot`, with one row
+    pub fn only_row(&self, row: usize) -> (Vec<db::Column>, Vec<usize>, Vec<Arc<Row>>) {
+        let rows = self.rows.get(row).cloned().into_iter().collect();
+
+        (self.columns.clone(), self.order.clone(), rows)
     }
 
     // The marked rows and the places of the marked columns; the row numbers are never marked

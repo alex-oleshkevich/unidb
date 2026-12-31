@@ -380,12 +380,21 @@ impl ValuePanel {
         cx.stop_propagation();
     }
 
-    fn copied(&self, cx: &Context<Self>) -> Option<String> {
-        if self.view == View::Row {
-            let (grid, _) = self.grid.as_ref()?;
-            return grid.read(cx).delegate().row_json(self.place?.row);
-        }
+    fn copy_row(&self, cx: &Context<Self>) -> Option<()> {
+        let (grid, _) = self.grid.as_ref()?;
+        let json = grid.read(cx).delegate().row_json(self.place?.row)?;
+        let json = cx.background_spawn(async move { json() });
+        cx.spawn(async move |_, cx| {
+            if let Some(json) = json.await {
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(json)));
+            }
+        })
+        .detach();
 
+        Some(())
+    }
+
+    fn copied(&self) -> Option<String> {
         // Half a value must not pass for the whole one
         match &self.content {
             Content::Null => Some(String::new()),
@@ -431,7 +440,9 @@ impl ValuePanel {
                         .tooltip("Copy")
                         .disabled(!can_copy)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(text) = this.copied(cx) {
+                            if this.view == View::Row {
+                                this.copy_row(cx);
+                            } else if let Some(text) = this.copied() {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                             }
                         })),

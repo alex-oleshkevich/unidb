@@ -634,6 +634,8 @@ impl TableTab {
             .as_ref()
             .is_some_and(|shown| shown.page.order == page.order);
         let headers = self.headers();
+        self.exporter
+            .update(cx, |exporter, _| exporter.know(&self.table.columns));
         let sorted = sorted(&page.order, self.connection.target.engine());
 
         self.grid.update(cx, |grid, cx| {

@@ -20,6 +20,7 @@ use super::Runtime;
 use super::controls::{form_row, normal, segments, small, text_input};
 use super::query_tab::{CLOCK, open};
 use super::result::count;
+use crate::catalog::{Fill, TableColumn};
 use crate::db::{Access, Column, Engine, Row};
 use crate::export::{Export, Format, Options, Progress, Source};
 use crate::project::Connection;
@@ -105,6 +106,9 @@ pub struct Exporter {
     pub engine: Engine,
     // What the rows are called in SQL and in the name of the file
     pub name: String,
+    // The columns an insert may not name
+    computed: Vec<String>,
+    has_identity: bool,
     scopes: &'static [Scope],
     scope: Scope,
     format: Format,
@@ -141,6 +145,8 @@ impl Exporter {
         Self {
             engine,
             name,
+            computed: Vec::new(),
+            has_identity: false,
             scopes,
             scope: scopes[0],
             format: Format::Csv,
@@ -155,6 +161,15 @@ impl Exporter {
             _copy: None,
             _done: None,
         }
+    }
+
+    pub fn know(&mut self, columns: &[TableColumn]) {
+        self.computed = columns
+            .iter()
+            .filter(|column| column.fill == Fill::Computed)
+            .map(|column| column.name.clone())
+            .collect();
+        self.has_identity = columns.iter().any(|column| column.fill == Fill::Identity);
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
@@ -192,6 +207,7 @@ impl Exporter {
             format: self.format,
             has_header: self.has_header,
             null_text: self.null_text.read(cx).value().to_string(),
+            overrides_identity: false,
         }
     }
 
@@ -327,10 +343,15 @@ impl Exporter {
     fn work(
         &self,
         place: Place,
-        job: Job,
+        mut job: Job,
         progress: Arc<Progress>,
         cx: &App,
     ) -> impl Future<Output = Result<Option<String>>> + use<> {
+        if job.options.format == Format::Sql {
+            job.options.overrides_identity = self.has_identity;
+            job.order
+                .retain(|place| !self.computed.contains(&job.columns[*place].name));
+        }
         let runtime = cx.global::<Runtime>().clone();
         let engine = self.engine;
         let table = self.name.clone();
@@ -338,6 +359,9 @@ impl Exporter {
 
         async move {
             let _guard = guard;
+            if job.order.is_empty() {
+                bail!("The server computes these columns, so no SQL can insert them");
+            }
             let source = match job.wanted {
                 Wanted::Rows(rows) => Source::Rows(rows),
                 Wanted::Table {

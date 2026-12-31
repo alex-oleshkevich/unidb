@@ -2,7 +2,7 @@ mod common;
 
 use common::{all, finish, open, server};
 use unidb::browse::{Page, PageSql, identity};
-use unidb::catalog::{Catalog, ForeignKey, ObjectKind, Table, TableColumn};
+use unidb::catalog::{Catalog, Fill, ForeignKey, ObjectKind, Table, TableColumn};
 use unidb::db::{Access, Cell, Engine, MAX_CELL_BYTES, MAX_VALUE_BYTES, Row, Session, Target};
 use unidb::value::{folded, hex_row, links, pretty_json, relations, unfolded, value_sql};
 
@@ -96,6 +96,7 @@ fn table(name: &str, columns: &[(&str, &str, Option<u32>)]) -> Table {
                 nullable: true,
                 key_place: *key_place,
                 is_invisible: false,
+                fill: Fill::Anyone,
                 values: Vec::new(),
             })
             .collect(),

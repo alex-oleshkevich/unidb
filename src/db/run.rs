@@ -205,7 +205,13 @@ pub(super) fn channel(
     cell_bytes: usize,
     spare_bytes: usize,
 ) -> (Run, Sink, watch::Receiver<bool>) {
-    let (events, receive_events) = mpsc::channel(BATCHES_IN_FLIGHT);
+    // One row of whole long values can be a batch of many megabytes
+    let batches = if cell_bytes > BATCH_BYTES {
+        1
+    } else {
+        BATCHES_IN_FLIGHT
+    };
+    let (events, receive_events) = mpsc::channel(batches);
     let (more, wait_more) = mpsc::channel(1);
     let (cancel, cancelled) = watch::channel(false);
 

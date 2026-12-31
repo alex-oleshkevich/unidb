@@ -9,7 +9,7 @@ use calamine::{Data, Reader as _, Xlsx, open_workbook};
 use common::{all, open, server};
 use tokio::runtime::Handle;
 use unidb::browse::{Page, PageSql};
-use unidb::catalog::Catalog;
+use unidb::catalog::{Catalog, Fill};
 use unidb::db::{Access, Cell, Column, Engine, Row, Session, Target};
 use unidb::export::{Export, Format, Options, Progress, Source};
 use unidb::split::statements;
@@ -508,4 +508,74 @@ async fn sql_puts_the_rows_back_in_mysql() {
            (2, null, null, '', null, null, null)"#,
     )
     .await;
+}
+
+// SQL that names a column the server computes is refused when it is run again.
+// GIVEN a table with a plain column and one computed from it, on each server
+// AND on PostgreSQL an identity column
+// WHEN the catalog is read
+// THEN it tells the three apart
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn knows_who_fills_a_column() {
+    let addresses = [
+        ("UNIDB_TEST_POSTGRES", Engine::Postgres),
+        ("UNIDB_TEST_MYSQL", Engine::MySql),
+    ];
+    for (variable, engine) in addresses {
+        let session = open(&server(variable), Access::Write).await;
+        let id = match engine {
+            Engine::Postgres => "id int generated always as identity",
+            Engine::MySql | Engine::Sqlite => "id int",
+        };
+        all(&session, "drop table if exists filled").await;
+        let created = all(
+            &session,
+            &format!(
+                "create table filled ({id}, a int, b int generated always as (a * 2) stored, \
+                 c timestamp default current_timestamp)"
+            ),
+        )
+        .await;
+        assert!(created.is_complete(), "{:?}", created.end);
+
+        let catalog = Catalog::load(&session, engine).await.unwrap();
+        all(&session, "drop table filled").await;
+
+        let table = catalog.tables.iter().find(|table| table.name == "filled");
+        let fills: Vec<Fill> = table.unwrap().columns.iter().map(|c| c.fill).collect();
+        let first = if engine == Engine::Postgres {
+            Fill::Identity
+        } else {
+            Fill::Anyone
+        };
+        assert_eq!(fills, [first, Fill::Anyone, Fill::Computed, Fill::Anyone]);
+    }
+}
+
+// One long row does not multiply in memory while it is written, and a copied line has no end.
+// GIVEN a row of a number and a text of control characters
+// WHEN it is copied as JSON Lines, and as SQL for a table with an identity column
+// THEN the JSON is one object without a line break behind it
+// AND the SQL insists on the number
+#[tokio::test(flavor = "multi_thread")]
+async fn one_row_is_one_object() {
+    let rows = vec![vec![number("1"), text("\u{1}\n")]];
+    let json = written(export(
+        Options::new(Format::JsonLines),
+        &["id", "note"],
+        rows,
+    ))
+    .await;
+    assert_eq!(json, "{\"id\":1,\"note\":\"\\u0001\\n\"}");
+
+    let options = Options {
+        overrides_identity: true,
+        ..Options::new(Format::Sql)
+    };
+    let sql = written(export(options, &["id"], vec![vec![number("1")]])).await;
+    assert_eq!(
+        sql,
+        "insert into notes (id) overriding system value values (1);\n"
+    );
 }

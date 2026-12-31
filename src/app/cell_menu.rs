@@ -103,14 +103,15 @@ pub fn copy_items(
     let grid = table.read(cx).delegate();
     let name = grid.column_name(column).map(str::to_string);
     let is_row_whole = grid.row(row).is_some_and(|row| row.iter().all(is_whole));
-    let table = table.clone();
+    let (table, exporter) = (table.clone(), exporter.clone());
     menu.item(
         menu_item("Copy row as JSON")
             .disabled(!is_row_whole)
             .on_click(move |_, _, cx| {
-                if let Some(text) = table.read(cx).delegate().shown_json(row) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
+                let only = table.read(cx).delegate().only_row(row);
+                exporter.update(cx, |exporter, cx| {
+                    exporter.copy(Options::new(Format::JsonLines), only, cx);
+                });
             }),
     )
     .item(
@@ -176,7 +177,10 @@ pub fn follow(table: &Entity<TableState<Grid>>, event: &TableEvent, window: &Win
             cx.notify();
         }),
         // Escape clears the kit's selection, and then the arrow keys select nothing
-        TableEvent::ClearSelection => table.update(cx, reselect),
+        TableEvent::ClearSelection => table.update(cx, |grid, cx| {
+            grid.delegate_mut().unmark();
+            reselect(grid, cx);
+        }),
         // The kit can drop a column before the row numbers, which stay first
         TableEvent::MoveColumn(..) => table.update(cx, |grid, cx| {
             grid.refresh(cx);
@@ -188,8 +192,9 @@ pub fn follow(table: &Entity<TableState<Grid>>, event: &TableEvent, window: &Win
 
 // The kit keeps the old place of the selected cell when the columns change
 pub fn reselect(grid: &mut TableState<Grid>, cx: &mut Context<TableState<Grid>>) {
-    let rows = grid.delegate();
+    let rows = grid.delegate_mut();
     if let Some((row, column)) = rows.selected.filter(|(row, _)| *row < rows.len()) {
+        rows.keep_marked();
         grid.set_selected_cell(row, column, cx);
     }
 }
