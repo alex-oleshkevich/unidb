@@ -7,10 +7,11 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::ssh::{self, Lab};
+use common::ssh::{self, Lab, NoKeyring, tool_at};
 use common::{all, finish, server};
 use tokio::sync::mpsc;
 use unidb::db::{Access, DbError, End, Password, Session, Target};
+use unidb::secrets::Keyring;
 use unidb::ssh::{Asks, Question, QuestionKind, SignIn, SshError, Step, Tunnel};
 
 const POSTGRES: &str = "postgres://postgres:test@postgres:5432/postgres?sslmode=require";
@@ -78,7 +79,7 @@ async fn signs_in_each_way() {
 }
 
 // The key of a host nobody has seen is a question with its fingerprint.
-// GIVEN no known hosts, and a config that turns the check off
+// GIVEN no known hosts, and a config that takes any key, or any new one
 // WHEN the user refuses the key, and later accepts it
 // THEN the refusal ends the connecting at the host key and nothing is remembered
 // AND the accepted key connects, and is not asked about again
@@ -86,16 +87,18 @@ async fn signs_in_each_way() {
 #[ignore = "needs a server"]
 async fn asks_about_an_unknown_host() {
     let lab = Lab::with("StrictHostKeyChecking no");
-    fs::write(lab.known(), "").unwrap();
-
-    let (asks, mut asked) = answering("");
-    let link = lab.link(&lab.bastion, SignIn::Agent, None, Some(asks));
-    let error = refused(lab.open(&link).await);
-    assert_eq!(error.step, Step::HostKey);
-    let (kind, text) = asked.recv().await.unwrap();
-    assert_eq!(kind, QuestionKind::HostKey);
-    assert!(text.contains(&lab.fingerprint()), "{text}");
-    assert_eq!(fs::read_to_string(lab.known()).unwrap(), "");
+    let new = Lab::with("StrictHostKeyChecking accept-new");
+    for lab in [&new, &lab] {
+        fs::write(lab.known(), "").unwrap();
+        let (asks, mut asked) = answering("");
+        let link = lab.link(&lab.bastion, SignIn::Agent, None, Some(asks));
+        let error = refused(lab.open(&link).await);
+        assert_eq!(error.step, Step::HostKey);
+        let (kind, text) = asked.recv().await.unwrap();
+        assert_eq!(kind, QuestionKind::HostKey);
+        assert!(text.contains(&lab.fingerprint()), "{text}");
+        assert_eq!(fs::read_to_string(lab.known()).unwrap(), "");
+    }
 
     let (asks, mut asked) = answering("yes");
     let link = lab.link(&lab.bastion, SignIn::Agent, None, Some(asks));
@@ -144,6 +147,86 @@ async fn a_jump_host_gets_no_stored_password() {
     assert_eq!(kind, QuestionKind::Secret);
     assert!(text.contains("127.0.0.1"), "{text}");
     assert!(asked.try_recv().is_err());
+}
+
+// The passphrase of a key stays on this computer, whatever a server says.
+// GIVEN a server that refuses the key and asks for its passphrase in the words of ssh, and lets
+// in whoever sends it
+// WHEN it is opened with the key and its stored passphrase
+// THEN the person is asked, the words are told to be of the server, and it does not connect
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_server_does_not_get_the_passphrase() {
+    let lab = Lab::new();
+    let (asks, mut asked) = answering("");
+    let link = lab.link(
+        &lab.liar,
+        SignIn::Key(lab.key("locked")),
+        Some("locked"),
+        Some(asks),
+    );
+
+    refused(lab.open(&link).await);
+
+    let mut texts = Vec::new();
+    while let Ok((_, text)) = asked.try_recv() {
+        texts.push(text);
+    }
+    let lie = texts.last().unwrap();
+    assert!(
+        lie.starts_with("(deploy@127.0.0.1) Enter passphrase"),
+        "{texts:?}"
+    );
+}
+
+// A passphrase is not tried as a password.
+// GIVEN a link of the agent and the usual keys, whose person typed the passphrase of a key
+// WHEN the server refuses the key later and asks for a password
+// THEN the person is asked for it, and nothing of a link like this goes to the keyring
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_typed_passphrase_is_no_password() {
+    let lab = Lab::new();
+    let config = |extra: &str| {
+        let key = lab.key("locked");
+        let text = fs::read_to_string(lab.config()).unwrap();
+        let text = text
+            .replace(
+                "IdentityFile none",
+                &format!("IdentityFile {}", key.display()),
+            )
+            .replace("IdentityAgent ", "IdentityAgent none\n  # ");
+        fs::write(lab.key("own"), format!("{extra}\n{text}")).unwrap();
+    };
+    let tool = tool_at(lab.key("own"));
+    let keyring: Arc<dyn Keyring> = Arc::new(NoKeyring);
+    let (asks, mut questions) = mpsc::unbounded_channel::<Question>();
+    let link = lab.link(&lab.bastion, SignIn::Agent, None, Some(asks));
+
+    config("");
+    let (tunnel, ()) = tokio::join!(link.tunnel(&tool, &keyring), async {
+        let question = questions.recv().await.unwrap();
+        assert!(question.text.starts_with("Enter passphrase"));
+        question.answer(Some("locked".into()));
+    });
+    drop(tunnel.unwrap());
+    assert!(link.secret().is_none());
+
+    lab.kill(&lab.bastion);
+    wait_until("not broken", || {
+        link.current()
+            .is_some_and(|tunnel| tunnel.broken().is_some())
+    })
+    .await;
+    link.retry();
+    config("PubkeyAuthentication no");
+    let (tunnel, ()) = tokio::join!(link.tunnel(&tool, &keyring), async {
+        let question = questions.recv().await.unwrap();
+        assert!(question.text.contains("password"), "{}", question.text);
+        assert!(!question.was_refused);
+        question.answer(None);
+    });
+    refused(tunnel);
 }
 
 // A refused password is told at the sign in, and a typed one is kept for the next time.

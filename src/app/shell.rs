@@ -1099,9 +1099,11 @@ impl Shell {
         }
 
         let connection = entry.connection.clone();
+        let approval = entry.approval.clone();
         let runtime = cx.global::<Runtime>().clone();
         let work = cx.background_spawn(async move {
-            let destination = secrets::destination(&connection, &runtime.ssh, &runtime.tokio)?;
+            let destination =
+                secrets::destination(&connection, approval.as_ref(), &runtime.ssh, &runtime.tokio)?;
             let to = destination.as_ref();
             if let Some(password) = password {
                 let account = connection.keyring_account(to);
@@ -1521,13 +1523,19 @@ impl Shell {
                 return;
             };
             let connection = entry.connection.clone();
+            let approval = entry.approval.clone();
             let access = entry.access;
             let login = entry.login.clone();
             let target_root = root.clone();
             let runtime = cx.global::<Runtime>().clone();
             let work = cx.background_spawn(async move {
                 let local = Local::system()?;
-                let to = secrets::destination(&connection, &runtime.ssh, &runtime.tokio);
+                let to = secrets::destination(
+                    &connection,
+                    approval.as_ref(),
+                    &runtime.ssh,
+                    &runtime.tokio,
+                );
                 let keyring = &*runtime.keyring;
                 save_to_project(
                     &target_root,
@@ -1698,6 +1706,7 @@ impl Shell {
         let project = home.project.clone();
         let runtime = cx.global::<Runtime>().clone();
         let connection = entry.connection.clone();
+        let approval = entry.approval.clone();
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Remove {}?", connection.name),
@@ -1717,7 +1726,12 @@ impl Shell {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .remove_connection(&connection.connection_id)?;
-                    let to = secrets::destination(&connection, &runtime.ssh, &runtime.tokio);
+                    let to = secrets::destination(
+                        &connection,
+                        approval.as_ref(),
+                        &runtime.ssh,
+                        &runtime.tokio,
+                    );
                     if let Ok(to) = to {
                         let account = connection.keyring_account(to.as_ref());
                         runtime.keyring.delete(&account).ok();

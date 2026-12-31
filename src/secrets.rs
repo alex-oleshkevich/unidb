@@ -7,6 +7,7 @@ use keyring::{Entry, Error};
 use secrecy::ExposeSecret as _;
 
 use crate::db::Password;
+use crate::local::Approval;
 use crate::project::{Connection, ssh_part};
 use crate::ssh::{Asks, Destination, Link, SignIn, Ssh, SshTool};
 
@@ -104,17 +105,28 @@ impl Login {
     }
 }
 
-// Where the passwords of a connection are. It asks `ssh`, so it stays off the main thread
+// Where the passwords of a connection are. It asks `ssh`, so it stays off the main thread, and
+// `ssh` can run a command of the user's config: a host the user has not agreed to is not named to
+// it, and has no password
 pub fn destination(
     connection: &Connection,
+    approval: Option<&Approval>,
     tool: &SshTool,
     runtime: &tokio::runtime::Handle,
 ) -> Result<Option<Destination>, SecretError> {
-    connection
-        .ssh
-        .as_ref()
-        .map(|ssh| runtime.block_on(tool.resolve(ssh)))
-        .transpose()
+    let Some(ssh) = &connection.ssh else {
+        return Ok(None);
+    };
+    if Approval::is_needed(approval, connection) {
+        let host = ssh.host();
+        return Err(SecretError::NoDestination(format!(
+            "{host} is not approved on this computer"
+        )));
+    }
+
+    runtime
+        .block_on(tool.resolve(ssh))
+        .map(Some)
         .map_err(|error| SecretError::NoDestination(error.text))
 }
 

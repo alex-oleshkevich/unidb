@@ -1,11 +1,15 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use nix::sys::socket::{SockaddrIn, getpeername, getsockname};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::task::JoinSet;
+use tokio::time::sleep;
+
+const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
 
 // `mysql_async` drops TLS without a word when it is given a socket file, and has no other way in
 // than a port. So it gets a port that only this process can use, and the bytes go on to the socket
@@ -25,11 +29,17 @@ impl Bridge {
         tasks.spawn(async move {
             // Dropped with this task, and every connection with it
             let mut open = JoinSet::new();
-            while let Ok((stream, SocketAddr::V4(peer))) = listener.accept().await {
+            loop {
+                let accepted = listener.accept().await;
                 while open.try_join_next().is_some() {}
-                // Any user of this computer can reach the port, and is turned away here
-                if is_ours(peer, own) {
-                    open.spawn(carry(stream, socket.clone()));
+                match accepted {
+                    // Any user of this computer can reach the port, and is turned away here
+                    Ok((stream, SocketAddr::V4(peer))) if is_ours(peer, own) => {
+                        open.spawn(carry(stream, socket.clone()));
+                    }
+                    Ok(_) => {}
+                    // Too many open files, and there may be fewer in a moment
+                    Err(_) => sleep(ACCEPT_AGAIN).await,
                 }
             }
         });

@@ -3211,10 +3211,12 @@ fn a_test_tells_the_failed_step(cx: &mut TestAppContext) {
     assert!(!said.iter().any(|line| line.starts_with("passed: ")));
 }
 
-// What happens behind a question of ssh does not take the keyboard from it.
+// What happens behind a question of ssh does not take the keyboard from it, and what was meant for
+// a query is no answer.
 // GIVEN a server behind "bastion" that wants a password, and a query on the screen
-// WHEN ssh asks, the user opens another query behind the question, and types the password
-// THEN the password reaches ssh, the server is online, and no query has it
+// WHEN ssh asks while the user types, and the user opens another query behind the question, and
+// then types the password
+// THEN the password alone reaches ssh, the server is online, and no query has it
 #[gpui_kit::test]
 #[ignore = "needs a server"]
 fn a_question_of_ssh_keeps_the_focus(cx: &mut TestAppContext) {
@@ -3224,8 +3226,11 @@ fn a_question_of_ssh_keeps_the_focus(cx: &mut TestAppContext) {
         opening.with(cx, |window, _| window.try_find("ssh-text").is_some())
     });
 
+    opening.with(cx, |window, cx| window.input("select 1", cx));
+    opening.press("enter", cx);
     opening.press("secondary-t", cx);
     opening.press("secondary-p", cx);
+    thread::sleep(Duration::from_millis(600));
     opening.with(cx, |window, cx| window.input("test", cx));
     opening.press("enter", cx);
 

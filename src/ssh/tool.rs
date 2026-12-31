@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -41,7 +41,8 @@ pub(super) struct Resolved {
 
 struct Answer {
     values: Vec<(String, String)>,
-    files: Vec<PathBuf>,
+    // The configs it came from
+    read: Vec<PathBuf>,
 }
 
 impl Answer {
@@ -56,11 +57,11 @@ impl Answer {
         self.get("proxyjump").filter(|jump| *jump != "none")
     }
 
-    // A key that is not checked would let anybody in between read the password
+    // A key nobody has looked at would let anybody in between read the password
     fn trusts_any_key(&self) -> bool {
-        matches!(
+        !matches!(
             self.get("stricthostkeychecking"),
-            Some("no" | "off" | "false")
+            Some("ask" | "yes" | "true")
         )
     }
 }
@@ -128,25 +129,43 @@ impl SshTool {
     }
 
     pub(super) async fn resolved(&self, ssh: &Ssh) -> Result<Resolved, SshError> {
-        let answer = self.ask(&arguments(ssh)).await?;
-        let host = answer.get("hostname").unwrap_or(&ssh.host).to_lowercase();
-        let port = answer.get("port").and_then(|port| port.parse().ok());
-
-        let trusts_any_key = answer.trusts_any_key() || self.is_any_hop_loose(&answer).await?;
+        let answer = ask(self.config.as_deref(), &arguments(ssh)).await?;
+        // OpenSSH before 8.5 does not know the first option and stops: it does not tell the words
+        // of a server from its own
         let mut config = String::from(
-            "ControlMaster no\nControlPath none\nControlPersist no\nForwardAgent no\n",
+            "PermitRemoteOpen any\nControlMaster no\nControlPath none\nControlPersist no\n\
+             ForwardAgent no\n",
         );
         if answer.get("forkafterauthentication").is_some() {
             config += "ForkAfterAuthentication no\n";
         }
-        if trusts_any_key {
-            config += "StrictHostKeyChecking ask\n";
-        }
-        for file in &answer.files {
+        // The files these include are read again with them
+        let files = match &self.config {
+            Some(config) => vec![config],
+            None => [".ssh/config", "ssh/ssh_config"]
+                .iter()
+                .filter_map(|end| answer.read.iter().find(|path| path.ends_with(end)))
+                .collect(),
+        };
+        for file in files {
             config += &format!("Include \"{}\"\n", file.display());
         }
         // The first value counts, so these are for a config that says nothing
         config += "ConnectTimeout 15\nServerAliveInterval 15\n";
+
+        // Asked again with the config the tunnel gets, so that the password belongs to the place
+        // the tunnel goes to
+        let file = tempfile::Builder::new()
+            .prefix("unidb-")
+            .tempfile()
+            .and_then(|file| std::fs::write(file.path(), &config).map(|()| file))
+            .map_err(|error| failed(format!("cannot start ssh: {error}")))?;
+        let answer = ask(Some(file.path()), &arguments(ssh)).await?;
+        if answer.trusts_any_key() || is_any_hop_loose(file.path(), &answer).await? {
+            config.insert_str(0, "StrictHostKeyChecking ask\n");
+        }
+        let host = answer.get("hostname").unwrap_or(&ssh.host).to_lowercase();
+        let port = answer.get("port").and_then(|port| port.parse().ok());
 
         Ok(Resolved {
             key_name: answer
@@ -162,78 +181,74 @@ impl SshTool {
             config,
         })
     }
+}
 
-    // Only the first hop is reached by its own config, the others through the one before
-    async fn is_any_hop_loose(&self, answer: &Answer) -> Result<bool, SshError> {
-        let mut jump = answer.jump().map(str::to_string);
-        for _ in 0..MAX_HOPS {
-            let Some(hops) = jump.take() else {
-                return Ok(false);
+// Only the first hop is reached by its own config, the others through the one before
+async fn is_any_hop_loose(config: &Path, answer: &Answer) -> Result<bool, SshError> {
+    let mut jump = answer.jump().map(str::to_string);
+    for _ in 0..MAX_HOPS {
+        let Some(hops) = jump.take() else {
+            return Ok(false);
+        };
+        for (index, hop) in hops.split(',').enumerate() {
+            let hop = hop.strip_prefix("ssh://").unwrap_or(hop);
+            // Too many, or a name in the user's own config that can not be asked about
+            let hop = Ssh::new(hop, None, None, SignIn::Agent);
+            let (Ok(hop), 0..MAX_HOPS) = (hop, index) else {
+                return Ok(true);
             };
-            for (index, hop) in hops.split(',').take(MAX_HOPS).enumerate() {
-                let hop = hop.strip_prefix("ssh://").unwrap_or(hop);
-                // A name in the user's own config that can not be asked about
-                let Ok(hop) = Ssh::new(hop, None, None, SignIn::Agent) else {
-                    return Ok(true);
-                };
-                let answer = self.ask(&arguments(&hop)).await?;
-                if answer.trusts_any_key() {
-                    return Ok(true);
-                }
-                if index == 0 {
-                    jump = answer.jump().map(str::to_string);
-                }
+            let answer = ask(Some(config), &arguments(&hop)).await?;
+            if answer.trusts_any_key() {
+                return Ok(true);
+            }
+            if index == 0 {
+                jump = answer.jump().map(str::to_string);
             }
         }
-
-        Ok(false)
     }
 
-    async fn ask(&self, arguments: &[OsString]) -> Result<Answer, SshError> {
-        let failed = |text: String| SshError {
-            step: Step::HostKey,
-            text,
-        };
-        let mut command = Command::new("ssh");
-        if let Some(config) = &self.config {
-            command.arg("-F").arg(config);
-        }
-        command
-            .args(["-v", "-G"])
-            .args(arguments)
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        let output = timeout(RESOLVE_TIMEOUT, command.output())
-            .await
-            .map_err(|_| failed("ssh -G did not answer in time".to_string()))?
-            .map_err(|error| failed(format!("cannot start ssh: {error}")))?;
-        let said = String::from_utf8_lossy(&output.stderr);
-        if !output.status.success() {
-            return Err(failed(readable(said.lines())));
-        }
+    Ok(true)
+}
 
-        let read: Vec<PathBuf> = said
-            .lines()
-            .filter_map(|line| {
-                line.trim_end()
-                    .strip_prefix("debug1: Reading configuration data ")
-            })
-            .map(PathBuf::from)
-            .collect();
-        // The files these include are read again with them
-        let files = match &self.config {
-            Some(config) => vec![config.clone()],
-            None => [".ssh/config", "ssh/ssh_config"]
-                .iter()
-                .filter_map(|end| read.iter().find(|path| path.ends_with(end)).cloned())
-                .collect(),
-        };
-        let values = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| line.split_once(' '))
-            .map(|(name, value)| (name.to_lowercase(), value.trim().to_string()))
-            .collect();
-
-        Ok(Answer { values, files })
+fn failed(text: String) -> SshError {
+    SshError {
+        step: Step::HostKey,
+        text,
     }
+}
+
+async fn ask(config: Option<&Path>, arguments: &[OsString]) -> Result<Answer, SshError> {
+    let mut command = Command::new("ssh");
+    if let Some(config) = config {
+        command.arg("-F").arg(config);
+    }
+    command
+        .args(["-v", "-G"])
+        .args(arguments)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = timeout(RESOLVE_TIMEOUT, command.output())
+        .await
+        .map_err(|_| failed("ssh -G did not answer in time".to_string()))?
+        .map_err(|error| failed(format!("cannot start ssh: {error}")))?;
+    let said = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(failed(readable(said.lines())));
+    }
+
+    let read = said
+        .lines()
+        .filter_map(|line| {
+            line.trim_end()
+                .strip_prefix("debug1: Reading configuration data ")
+        })
+        .map(PathBuf::from)
+        .collect();
+    let values = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(name, value)| (name.to_lowercase(), value.trim().to_string()))
+        .collect();
+
+    Ok(Answer { values, read })
 }

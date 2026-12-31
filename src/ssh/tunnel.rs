@@ -15,10 +15,9 @@ use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 
-use super::askpass::{Asked, Askpass, SOCKET, plain};
+use super::askpass::{Asked, Askpass, SOCKET, Secret, plain};
 use super::tool::{Resolved, arguments};
 use super::{Asks, Destination, Ssh, SshError, SshTool, Step};
-use crate::db::Password;
 
 // The whole path of a socket has about a hundred bytes, and `ssh` adds 17 while it makes one
 const MAX_DIR_BYTES: usize = 60;
@@ -182,8 +181,8 @@ impl Tunnel {
         resolved: Resolved,
         about: &str,
         asks: Option<Asks>,
-        secret: Option<Password>,
-    ) -> Result<(Self, Option<Password>), SshError> {
+        secret: Option<Secret>,
+    ) -> Result<(Self, Option<Secret>), SshError> {
         let started = Instant::now();
         let failed = |error: std::io::Error| SshError {
             step: Step::HostKey,

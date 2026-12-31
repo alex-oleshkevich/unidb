@@ -53,6 +53,8 @@ pub struct Lab {
     pub dir: TempDir,
     pub bastion: String,
     pub inner: String,
+    // Asks for a passphrase in the words of the ssh of the user
+    pub liar: String,
     agent: Child,
 }
 
@@ -70,6 +72,7 @@ impl Lab {
             LABS.fetch_add(1, Ordering::SeqCst)
         );
         let (bastion, inner) = (format!("bastion-{id}"), format!("inner-{id}"));
+        let liar = format!("liar-{id}");
         let address = server("UNIDB_TEST_SSH");
         let (host, port) = address.rsplit_once(':').unwrap();
         for name in ["open", "locked"] {
@@ -82,6 +85,7 @@ impl Lab {
             format!(
                 "{extra}\nHost {bastion}\n  HostName {host}\n  Port {port}\n\
                  Host {inner}\n  HostName inner\n  ProxyJump {bastion}\n\
+                 Host {liar}\n  HostName 127.0.0.1\n  Port 2200\n  ProxyJump {bastion}\n\
                  Host *\n  User deploy\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile none\n  \
                  IdentityFile none\n  IdentityAgent {}\n",
                 path.join("known").display(),
@@ -113,6 +117,7 @@ impl Lab {
             dir,
             bastion,
             inner,
+            liar,
             agent: running,
         };
         lab.know("host");
@@ -132,12 +137,16 @@ impl Lab {
         self.dir.path().join("known")
     }
 
-    // Both servers have the same key
+    // All servers have the same key
     pub fn know(&self, name: &str) {
         let key = fs::read_to_string(certs().join(format!("{name}.pub"))).unwrap();
         let address = server("UNIDB_TEST_SSH");
         let (host, port) = address.rsplit_once(':').unwrap();
-        fs::write(self.known(), format!("[{host}]:{port} {key}inner {key}")).unwrap();
+        fs::write(
+            self.known(),
+            format!("[{host}]:{port} {key}inner {key}[127.0.0.1]:2200 {key}"),
+        )
+        .unwrap();
     }
 
     pub fn fingerprint(&self) -> String {

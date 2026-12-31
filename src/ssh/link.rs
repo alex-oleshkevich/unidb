@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::task::spawn_blocking;
 
+use super::askpass::{Secret, SecretKind};
 use super::{Asks, Destination, SignIn, Ssh, SshError, SshTool, Step, Tunnel};
 use crate::db::Password;
 use crate::secrets::{Keyring, ssh_account};
@@ -18,7 +19,7 @@ struct Inner {
     about: String,
     asks: Option<Asks>,
     // Given in the form, or typed when `ssh` asked
-    secret: Mutex<Option<Password>>,
+    secret: Mutex<Option<Secret>>,
     tunnel: Mutex<Option<Tunnel>>,
     // Held while connecting, so that a second caller waits for the same tunnel
     failure: tokio::sync::Mutex<Option<SshError>>,
@@ -38,6 +39,8 @@ impl Link {
         secret: Option<Password>,
         asks: Option<Asks>,
     ) -> Self {
+        let secret = kept_kind(&ssh.sign_in).zip(secret);
+
         Self(Arc::new(Inner {
             ssh,
             about: about.into(),
@@ -49,11 +52,14 @@ impl Link {
         }))
     }
 
+    // For the keyring
     pub fn secret(&self) -> Option<Password> {
-        self.lock_secret().clone()
+        kept_kind(&self.0.ssh.sign_in)?;
+
+        self.lock_secret().clone().map(|(_, secret)| secret)
     }
 
-    fn lock_secret(&self) -> std::sync::MutexGuard<'_, Option<Password>> {
+    fn lock_secret(&self) -> std::sync::MutexGuard<'_, Option<Secret>> {
         self.0.secret.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -97,7 +103,8 @@ impl Link {
 
     async fn open(&self, tool: &SshTool, keyring: &Arc<dyn Keyring>) -> Result<Tunnel, SshError> {
         let resolved = tool.resolved(&self.0.ssh).await?;
-        let secret = match self.secret() {
+        let known = self.lock_secret().clone();
+        let secret = match known {
             Some(secret) => Some(secret),
             None => self.stored(&resolved.destination, keyring).await,
         };
@@ -116,10 +123,8 @@ impl Link {
         &self,
         destination: &Destination,
         keyring: &Arc<dyn Keyring>,
-    ) -> Option<Password> {
-        if self.0.ssh.sign_in == SignIn::Agent {
-            return None;
-        }
+    ) -> Option<Secret> {
+        let kind = kept_kind(&self.0.ssh.sign_in)?;
 
         let account = ssh_account(&self.0.ssh, destination);
         let keyring = keyring.clone();
@@ -127,6 +132,7 @@ impl Link {
             .await
             .ok()
             .flatten()
+            .map(|secret| (kind, secret))
     }
 
     fn lock_tunnel(&self) -> std::sync::MutexGuard<'_, Option<Tunnel>> {
@@ -142,5 +148,14 @@ impl Link {
     pub fn retry(&self) {
         self.lock_tunnel()
             .take_if(|tunnel| tunnel.broken().is_some());
+    }
+}
+
+// What is typed for the usual keys and logins of a terminal can be either, and is not kept
+fn kept_kind(sign_in: &SignIn) -> Option<SecretKind> {
+    match sign_in {
+        SignIn::Agent => None,
+        SignIn::Key(_) => Some(SecretKind::Passphrase),
+        SignIn::Password => Some(SecretKind::Password),
     }
 }

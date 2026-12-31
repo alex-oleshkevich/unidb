@@ -95,6 +95,10 @@ impl Ssh {
     }
 
     pub fn host(&self) -> String {
+        if self.port.is_none() {
+            return self.host.clone();
+        }
+
         Place {
             user: None,
             host: self.host.clone(),
@@ -168,10 +172,14 @@ impl fmt::Display for Place {
         if let Some(user) = &self.user {
             write!(out, "{user}@")?;
         }
+        if self.host.contains(':') {
+            write!(out, "[{}]", self.host)?;
+        } else {
+            write!(out, "{}", self.host)?;
+        }
         match self.port {
-            Some(port) if self.host.contains(':') => write!(out, "[{}]:{port}", self.host),
-            Some(port) => write!(out, "{}:{port}", self.host),
-            None => write!(out, "{}", self.host),
+            Some(port) => write!(out, ":{port}"),
+            None => Ok(()),
         }
     }
 }

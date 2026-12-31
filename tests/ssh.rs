@@ -9,7 +9,7 @@ use unidb::app::{Opened, save_to_project};
 use unidb::db::{Access, Password, Server, Target, Tls};
 use unidb::local::{Approval, Local};
 use unidb::project::{Connection, ConnectionKind, Project, described};
-use unidb::secrets::{Keyring, Login, SecretError, ssh_account};
+use unidb::secrets::{Keyring, Login, SecretError, destination, ssh_account};
 use unidb::ssh::{Destination, SignIn, Ssh, SshTool, hosts};
 
 const HOSTILE: [&str; 14] = [
@@ -132,6 +132,9 @@ fn reads_a_typed_host() {
         ("[fe80::1]:22".into(), Some("deploy".into()))
     );
     assert_eq!(read("::1", None), ("::1".into(), None));
+
+    let ssh = Ssh::new("db", None, Some("fe80::1,ann@fe80::2"), SignIn::Agent).unwrap();
+    assert_eq!(ssh.jump(), Some("[fe80::1],ann@[fe80::2]"));
 }
 
 // A project file with a hostile SSH host does not open a connection to it.
@@ -266,6 +269,30 @@ async fn accounts_follow_the_destination() {
     seen.sort();
     seen.dedup();
     assert_eq!(seen.len(), count, "{seen:?}");
+}
+
+// A project file does not start ssh by itself: a config can run a command for a host.
+// GIVEN a config that leaves a mark when ssh reads it, and a connection through SSH
+// WHEN its passwords are looked for before and after the user agreed to the host
+// THEN ssh is started only after
+#[test]
+fn an_unapproved_host_is_not_looked_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join("mark");
+    let tool = tool(
+        dir.path(),
+        &format!("Match exec \"touch {}\"\n  Port 22\n", mark.display()),
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let connection = through(Some(bastion(SignIn::Agent)));
+
+    let told = destination(&connection, None, &tool, runtime.handle());
+    assert!(matches!(told, Err(SecretError::NoDestination(_))));
+    assert!(!mark.exists());
+
+    let approval = Approval::new(&connection, Access::ReadOnly);
+    destination(&connection, Some(&approval), &tool, runtime.handle()).unwrap();
+    assert!(mark.exists());
 }
 
 // Saving keeps both passwords in the keyring only.

@@ -27,7 +27,7 @@ Next: export, query history and settings.
 - Linux with Wayland. X11 is not supported.
 - Rust 1.100.0, installed by `rustup` from `rust-toolchain.toml`.
 - [`just`](https://github.com/casey/just) to run the project recipes.
-- OpenSSH 8.4 or later for connections through SSH.
+- OpenSSH 8.5 or later for connections through SSH.
 - A system keyring (GNOME Keyring, KWallet or similar).
 
 ## Build and run

@@ -2,6 +2,7 @@ use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use secrecy::ExposeSecret as _;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
+use tokio::time::sleep;
 
 use super::SignIn;
 use crate::db::Password;
@@ -19,6 +21,7 @@ pub const SOCKET: &str = "UNIDB_ASKPASS";
 const MAX_PROMPT_CHARS: usize = 2_000;
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 const ANSWER: u8 = b'=';
+const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
 
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -93,11 +96,19 @@ impl Question {
 
 pub type Asks = mpsc::UnboundedSender<Question>;
 
+// One is for the server, and the other never leaves this computer
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SecretKind {
+    Password,
+    Passphrase,
+}
+
+pub(super) type Secret = (SecretKind, Password);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wanted {
     HostKey,
-    Password,
-    Passphrase,
+    Secret(SecretKind),
     Confirm,
     Notice,
     Other,
@@ -105,15 +116,21 @@ enum Wanted {
 
 impl Wanted {
     fn of(request: &Request) -> Self {
+        // `ssh` puts (user@host) before the words of a server, which can say what it likes
+        let is_of_server = request.prompt.starts_with('(');
         let prompt = request.prompt.to_lowercase();
         match request.hint.as_str() {
             "none" => Self::Notice,
             "confirm" => Self::Confirm,
-            _ if prompt.contains("(yes/no") || prompt.starts_with("please type 'yes'") => {
+            _ if !is_of_server
+                && (prompt.contains("(yes/no") || prompt.starts_with("please type 'yes'")) =>
+            {
                 Self::HostKey
             }
-            _ if prompt.contains("passphrase") => Self::Passphrase,
-            _ if prompt.contains("password") => Self::Password,
+            _ if prompt.starts_with("enter passphrase for key '") => {
+                Self::Secret(SecretKind::Passphrase)
+            }
+            _ if prompt.contains("password") => Self::Secret(SecretKind::Password),
             _ => Self::Other,
         }
     }
@@ -124,7 +141,7 @@ pub(super) struct Asked {
     pub asks: Option<Asks>,
     pub sign_in: SignIn,
     // Given in the form, stored, or typed before
-    pub secret: Option<Password>,
+    pub secret: Option<Secret>,
     // The `ssh` of the destination itself: a jump host has a process of its own
     pub destination_pid: u32,
 }
@@ -133,7 +150,7 @@ pub(super) struct Asked {
 pub(super) struct Answers {
     is_secret_used: bool,
     // What a person typed for the destination, to be used again
-    pub typed: Option<Password>,
+    pub typed: Option<Secret>,
     pub accepted_key: bool,
 }
 
@@ -172,9 +189,15 @@ impl Askpass {
         this._tasks.spawn(async move {
             // Dropped with this task, and every question with it
             let mut asking = JoinSet::new();
-            while let Ok((stream, _)) = listener.accept().await {
-                let server = server.clone();
-                asking.spawn(async move { server.serve(stream).await });
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let server = server.clone();
+                        asking.spawn(async move { server.serve(stream).await });
+                    }
+                    // Too many open files, and there may be fewer in a moment
+                    Err(_) => sleep(ACCEPT_AGAIN).await,
+                }
             }
         });
 
@@ -212,15 +235,16 @@ impl Server {
         let wanted = Wanted::of(request);
         // The secret belongs to the destination: a jump host never gets it
         let is_destination = request.asked_by == self.asked.destination_pid;
-        let is_own = is_destination
-            && matches!(
-                (&self.asked.sign_in, wanted),
-                (SignIn::Key(_), Wanted::Passphrase)
-                    | (SignIn::Password, Wanted::Password)
-                    | (SignIn::Agent, Wanted::Password | Wanted::Passphrase)
-            );
+        let own = match (&self.asked.sign_in, wanted) {
+            (SignIn::Key(_), Wanted::Secret(kind @ SecretKind::Passphrase))
+            | (SignIn::Password, Wanted::Secret(kind @ SecretKind::Password))
+            | (SignIn::Agent, Wanted::Secret(kind)) => is_destination.then_some(kind),
+            _ => None,
+        };
         let mut was_refused = false;
-        if is_own && let Some(secret) = &self.asked.secret {
+        if let Some((kind, secret)) = &self.asked.secret
+            && own == Some(*kind)
+        {
             let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
             was_refused = std::mem::replace(&mut answers.is_secret_used, true);
             if !was_refused {
@@ -234,7 +258,7 @@ impl Server {
                 Wanted::HostKey => QuestionKind::HostKey,
                 Wanted::Confirm => QuestionKind::Confirm,
                 Wanted::Notice => QuestionKind::Notice,
-                Wanted::Password | Wanted::Passphrase | Wanted::Other => QuestionKind::Secret,
+                Wanted::Secret(_) | Wanted::Other => QuestionKind::Secret,
             },
             about: self.asked.about.clone(),
             text: plain(&request.prompt),
@@ -246,8 +270,8 @@ impl Server {
         let answer = answer.await.ok().flatten()?;
 
         let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
-        if is_own {
-            answers.typed = Some(answer.clone());
+        if let Some(kind) = own {
+            answers.typed = Some((kind, answer.clone()));
         }
         answers.accepted_key |= is_destination && wanted == Wanted::HostKey;
 

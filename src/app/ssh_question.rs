@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use gpui_kit::base::{FocusTrapElement as _, TestSupportExt as _};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -17,6 +19,8 @@ use crate::db::Password;
 use crate::ssh::{Question, QuestionKind};
 
 const TITLE_CHARS: usize = 60;
+// What is typed before the first pause was meant for the place that had the focus
+const PAUSE: Duration = Duration::from_millis(500);
 
 // What `ssh` asks while it signs in. It can come at any moment, so no key pressed for something
 // else says yes
@@ -28,6 +32,8 @@ pub struct SshQuestion {
     secret: Entity<InputState>,
     cancel_focus: FocusHandle,
     trap: FocusHandle,
+    // While it is empty, how long no key was pressed
+    quiet_since: Instant,
 }
 
 // None is a refusal
@@ -36,11 +42,20 @@ impl EventEmitter<Option<Password>> for SshQuestion {}
 impl SshQuestion {
     pub fn new(question: &Question, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let secret = cx.new(|cx| InputState::new(window, cx).masked(true));
-        cx.subscribe(&secret, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.accept(cx);
-            }
-        })
+        cx.subscribe_in(
+            &secret,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                let is_key = matches!(event, InputEvent::Change | InputEvent::PressEnter { .. });
+                if is_key && this.quiet_since.elapsed() < PAUSE {
+                    this.quiet_since = Instant::now();
+                    this.secret
+                        .update(cx, |secret, cx| secret.set_value("", window, cx));
+                } else if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.accept(cx);
+                }
+            },
+        )
         .detach();
         let cancel_focus = cx.focus_handle();
         if question.kind == QuestionKind::Secret {
@@ -71,6 +86,7 @@ impl SshQuestion {
             secret,
             cancel_focus,
             trap: cx.focus_handle(),
+            quiet_since: Instant::now(),
         }
     }
 
