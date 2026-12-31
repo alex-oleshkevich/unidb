@@ -23,6 +23,8 @@ const DAY: i64 = 24 * 60 * 60 * 1_000;
 const PATIENCE: Duration = Duration::from_secs(5);
 
 static CREATING: Mutex<()> = Mutex::new(());
+// Those that got a command, one for each open project
+static USED: Mutex<Vec<History>> = Mutex::new(Vec::new());
 
 const TABLES: &str = "create table if not exists commands (
     command_id integer primary key autoincrement,
@@ -137,6 +139,14 @@ impl History {
     // Reads and writes no file, so it may run on the main thread
     pub fn push(&self, command: Command) {
         lock(&self.queue).push((now(), command));
+
+        let mut used = lock(&USED);
+        if !used
+            .iter()
+            .any(|other| Arc::ptr_eq(&other.queue, &self.queue))
+        {
+            used.push(self.clone());
+        }
     }
 
     // False when there was nothing to store
@@ -353,6 +363,14 @@ pub fn now() -> i64 {
     since.map_or(0, |since| {
         i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
     })
+}
+
+// For the end of the program: waits for the writes under way and makes those still waiting
+pub fn finish() {
+    let used = std::mem::take(&mut *lock(&USED));
+    for history in used {
+        history.flush().ok();
+    }
 }
 
 fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {

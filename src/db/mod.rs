@@ -26,7 +26,7 @@ pub const MAX_RESULT_LONG_BYTES: usize = 256 * 1024 * 1024;
 
 const MAX_MESSAGE_CHARS: usize = 2_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+pub const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_AGAIN: Duration = Duration::from_millis(50);
 const MAX_CANCEL_AGAIN: Duration = Duration::from_secs(1);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
