@@ -652,7 +652,7 @@ fn open_changed_query(cx: &mut TestAppContext) -> (Opening, PathBuf) {
     opening.press("secondary-p", cx);
     opening.with(cx, |window, cx| window.input("a.sql", cx));
     opening.press("enter", cx);
-    opening.press("secondary-end", cx);
+    opening.press("end", cx);
     opening.with(cx, |window, cx| window.input("2", cx));
 
     (opening, path)
