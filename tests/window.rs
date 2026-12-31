@@ -667,3 +667,20 @@ fn clearing_the_history_asks_once(cx: &mut TestAppContext) {
     opening.with(cx, |window, cx| window.press("enter", cx));
     opening.wait_for(cx, |_| history.list("").unwrap().is_empty());
 }
+
+// The keyboard works on after the panels are switched.
+// GIVEN a history without commands, and the focus in the database tree
+// WHEN the user shows the history and presses the key for a new query
+// THEN a new query opens
+#[gpui_kit::test]
+fn an_empty_history_keeps_the_keyboard(cx: &mut TestAppContext) {
+    let (opening, _table, _history) = open_sales(cx);
+    opening.with(cx, |window, cx| window.press("f6", cx));
+
+    opening.with(cx, |window, cx| window.click("toggle-history", cx));
+    opening.with(cx, |window, cx| window.press("secondary-t", cx));
+
+    opening.with(cx, |window, _| {
+        assert!(window.try_find_by_label("Query 1").is_some());
+    });
+}

@@ -333,12 +333,16 @@ impl Render for HistoryPanel {
                     .flex_1()
                     .min_h_0()
                     .on_action(cx.listener(|this, _: &OpenRow, _, cx| this.open_selected(cx)))
-                    .map(|place| {
-                        if is_empty {
-                            place.child(empty_state("No commands", cx))
-                        } else {
-                            place.child(self.rows(cx))
-                        }
+                    .relative()
+                    // Stays when it is empty: it can hold the focus
+                    .child(self.rows(cx))
+                    .when(is_empty, |place| {
+                        place.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .child(empty_state("No commands", cx)),
+                        )
                     }),
             )
     }
