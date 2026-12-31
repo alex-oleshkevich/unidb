@@ -175,6 +175,10 @@ fn a_command_with_a_password_is_not_stored() {
             "update wp_users set user_pass = md5('hunter2') where id = 1",
         ),
         (Engine::MySql, "set password = hunter2"),
+        (
+            Engine::MySql,
+            "insert into users (id, password) select id, 123456 from staging",
+        ),
         (Engine::MySql, "create user ann identified by 'hunter2'"),
         (
             Engine::MySql,
@@ -399,6 +403,29 @@ fn a_failed_write_keeps_the_command() {
     history.flush().unwrap();
 
     assert_eq!(heads(&history), [Some("select 1".to_string())]);
+}
+
+// A command that waits for the next write does not come back after Clear.
+// GIVEN a command that could not be written in one window
+// WHEN another window clears the history, and the first one runs "select 2"
+// THEN the list has only "select 2"
+#[test]
+fn a_waiting_command_does_not_outlive_clear() {
+    let (_dir, local) = scratch();
+    let settings = local.dir().join("local.json");
+    fs::create_dir_all(local.dir()).unwrap();
+    fs::write(&settings, "{ broken").unwrap();
+    let first = History::new(local.clone(), "shop");
+    first.push(command("select 1"));
+    let came_at = now();
+    assert!(first.flush().is_err());
+    fs::remove_file(&settings).unwrap();
+    while now() == came_at {}
+
+    History::new(local, "shop").clear().unwrap();
+    store(&first, command("select 2"));
+
+    assert_eq!(heads(&first), [Some("select 2".to_string())]);
 }
 
 // A text that is taken away leaves nothing in the file, wherever SQLite had moved it.

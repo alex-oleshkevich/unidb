@@ -27,7 +27,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 static CREATING: Mutex<()> = Mutex::new(());
 
-const TABLE: &str = "create table if not exists commands (
+const TABLES: &str = "create table if not exists commands (
     command_id integer primary key autoincrement,
     project_id text not null,
     connection_id text not null,
@@ -37,6 +37,10 @@ const TABLE: &str = "create table if not exists commands (
     millis integer not null,
     outcome text not null,
     sql text
+);
+create table if not exists clears (
+    project_id text primary key,
+    at integer not null
 )";
 
 const SECRETS: [&str; 8] = [
@@ -132,7 +136,8 @@ pub struct Text {
 pub struct History {
     local: Local,
     project_id: String,
-    queue: Arc<Mutex<Vec<Command>>>,
+    // Each with the time it came: a Clear in another window may be later
+    queue: Arc<Mutex<Vec<(i64, Command)>>>,
     writer: Arc<Mutex<()>>,
 }
 
@@ -148,23 +153,34 @@ impl History {
 
     // Reads and writes no file, so it may run on the main thread
     pub fn push(&self, command: Command) {
-        lock(&self.queue).push(command);
+        lock(&self.queue).push((now(), command));
     }
 
     // False when there was nothing to store
     pub fn flush(&self) -> Result<bool> {
         let _writer = lock(&self.writer);
-        let commands: Vec<Command> = std::mem::take(&mut *lock(&self.queue))
+        // The queue is free again before the texts are checked: push runs on the main thread
+        let waiting = std::mem::take(&mut *lock(&self.queue));
+        let commands: Vec<(i64, Command)> = waiting
             .into_iter()
-            .filter(|command| !sets_password(&command.sql, command.engine))
+            .filter(|(_, command)| !sets_password(&command.sql, command.engine))
             .collect();
         if commands.is_empty() {
             return Ok(false);
         }
 
         let stored = self.with(|db, settings| {
-            for command in &commands {
-                self.insert(db, settings, command)?;
+            let cleared_at: Option<i64> = db
+                .query_row(
+                    "select at from clears where project_id = ?1",
+                    [&self.project_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            for (came_at, command) in &commands {
+                if cleared_at.is_none_or(|cleared_at| *came_at >= cleared_at) {
+                    self.insert(db, settings, command)?;
+                }
             }
             Ok(())
         });
@@ -268,6 +284,10 @@ impl History {
             db.execute(
                 "delete from commands where project_id = ?1",
                 [&self.project_id],
+            )?;
+            db.execute(
+                "insert or replace into clears (project_id, at) values (?1, ?2)",
+                params![self.project_id, now()],
             )
         })?;
 
@@ -293,7 +313,7 @@ impl History {
         // Under the lock: another window may have just turned the texts of production off
         let settings = self.local.read()?.history;
         let run = || {
-            transaction.execute(TABLE, [])?;
+            transaction.execute_batch(TABLES)?;
             let before = prune(&transaction, settings)?;
             let result = work(&transaction, settings)?;
             let after = prune(&transaction, settings)?;
@@ -377,6 +397,7 @@ fn prune(db: &Transaction, settings: Settings) -> rusqlite::Result<usize> {
     let now = now();
     // Stored while the clock was ahead
     db.execute("update commands set at = ?1 where at > ?1", [now])?;
+    db.execute("update clears set at = ?1 where at > ?1", [now])?;
 
     let mut removed = db.execute(
         "delete from commands where at < ?1",
@@ -423,8 +444,10 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
     let mut scan = Scan::new(sql, engine);
     let mut words: Vec<&str> = Vec::new();
     let mut writes = false;
+    let mut inserts = false;
     let mut has_secret = false;
     let mut has_string = false;
+    let mut has_number = false;
     // Up to the first plain word: in "password = crypt(" a function name comes after a symbol
     let mut follows_secret = false;
     let mut follows_symbol = false;
@@ -438,6 +461,7 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
                     words.push(word);
                 }
                 writes |= is_one_of(word, &WRITES);
+                inserts |= is_one_of(word, &["insert", "replace", "merge"]);
                 // The bundled SQLite has no encryption, but the command can be typed
                 let is_key = engine == Engine::Sqlite
                     && is_one_of(words[0], &["pragma", "attach"])
@@ -469,7 +493,9 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
         };
         has_secret |= is_secret;
         follows_secret = is_secret || (follows_secret && after_symbol);
-        has_string |= is_value && !text.starts_with(|first: char| first.is_ascii_digit());
+        let is_number = text.starts_with(|first: char| first.is_ascii_digit());
+        has_string |= is_value && !is_number;
+        has_number |= is_value && is_number;
     }
 
     let first_is = |all: &[&str]| words.first().is_some_and(|word| is_one_of(word, all));
@@ -478,7 +504,9 @@ fn has_password(sql: &str, engine: Engine, depth: usize) -> bool {
     // Here a password without quotes is a typo, and it is still a password
     let is_account =
         first_is(&["set"]) || (first_is(&["create", "alter"]) && second_is(&["user", "role"]));
-    if has_secret && (is_account || (has_string && !only_reads)) {
+    // In an insert the value stands far from the name of its column
+    let has_value = has_string || (has_number && inserts);
+    if has_secret && (is_account || (has_value && !only_reads)) {
         return true;
     }
 
