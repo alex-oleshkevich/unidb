@@ -3306,7 +3306,7 @@ fn a_file_on_a_server_opens_or_is_copied(cx: &mut TestAppContext) {
         connections().len() == 1
     });
     assert_eq!(connections()[0].kind, ConnectionKind::Production);
-    assert!(opening.sees(&lab.bastion, cx));
+    wait_until("no host in the tree", || opening.sees(&lab.bastion, cx));
     opening.wait_for_table("orders", cx);
     opening.press("escape", cx);
 

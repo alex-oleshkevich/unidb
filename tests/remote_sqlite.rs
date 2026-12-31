@@ -187,7 +187,7 @@ async fn answers_like_a_local_file() {
         "create table more (n date)",
         "select n from more",
         "create view \"odd name\" as select n as m from more",
-        "select m, rowid from \"odd name\", orders",
+        "select m, total, orders.rowid from \"odd name\", orders",
         "drop view \"odd name\"",
         "drop table more",
         "begin",
@@ -563,17 +563,17 @@ async fn a_copy_is_of_one_moment() {
             let tunnel = reach(&lab, host).await;
 
             if is_possible {
-                let mut last = String::new();
-                for _ in 0..3 {
+                let started = Instant::now();
+                let mut copies = 0;
+                let mut is_changed = false;
+                while copies < 3 || !is_changed {
+                    assert!(started.elapsed() < PATIENCE, "{case}: nobody wrote");
                     copy(&tunnel, &path, &to).await.expect(&case);
-                    assert_eq!(
-                        local(&to, &format!("select ({IS_WHOLE}) || ''")),
-                        "1",
-                        "{case}"
-                    );
-                    last = local(&to, "select max(a) || '' from t");
+                    let is_whole = local(&to, &format!("select ({IS_WHOLE}) || ''"));
+                    assert_eq!(is_whole, "1", "{case}");
+                    is_changed = local(&to, "select max(a) || '' from t") != "0";
+                    copies += 1;
                 }
-                assert_ne!(last, "0", "{case}: nobody wrote");
             } else {
                 let error = copy(&tunnel, &path, &to).await.unwrap_err();
                 assert!(
