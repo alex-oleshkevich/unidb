@@ -291,6 +291,7 @@ impl TableTab {
     }
 
     pub fn connect_to(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        self.exporter.update(cx, Exporter::close);
         if let Some(shown) = self.shown.take() {
             self.first = shown.page;
         }
@@ -552,6 +553,7 @@ impl TableTab {
     }
 
     fn load(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.exporter.update(cx, Exporter::close);
         if self.needs_approval {
             let shell = self.shell.clone();
             let connection_id = self.connection.connection_id.clone();

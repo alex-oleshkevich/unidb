@@ -601,6 +601,28 @@ fn marks_copies_and_exports_cells(cx: &mut TestAppContext) {
     assert_eq!(fs::read_to_string(&path).unwrap(), "id,note\n1,first\n2,\n");
 }
 
+// The export form is about the rows on the screen.
+// GIVEN a table with the export form open
+// WHEN the user reads the rows again with F5
+// THEN the form is closed
+#[gpui_kit::test]
+fn new_rows_close_the_export_form(cx: &mut TestAppContext) {
+    let opening = open_table(ORDERS, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    opening.with(cx, |window, _| {
+        assert!(window.try_find_by_label("Save…").is_some());
+    });
+
+    opening.press("f5", cx);
+
+    opening.with(cx, |window, _| {
+        assert!(window.try_find_by_label("Save…").is_none());
+    });
+}
+
 // The query "a.sql" with "select 1", open and changed to "select 12"
 fn open_changed_query(cx: &mut TestAppContext) -> (Opening, PathBuf) {
     let opening = open_queries(SQLITE_FILE, &[("a.sql", "select 1")], cx);

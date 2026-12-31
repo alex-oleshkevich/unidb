@@ -649,7 +649,8 @@ fn sheet_number(text: &str) -> Option<f64> {
     let digits = text.trim_start_matches('-');
     let is_code =
         digits.starts_with('0') && digits[1..].starts_with(|next: char| next.is_ascii_digit());
-    let is_long = digits.len() > SHEET_DIGITS && digits.chars().all(|next| next.is_ascii_digit());
+    let whole = digits.split_once('.').map_or(digits, |(whole, _)| whole);
+    let is_long = whole.len() > SHEET_DIGITS && whole.chars().all(|next| next.is_ascii_digit());
     if is_code || is_long {
         return None;
     }

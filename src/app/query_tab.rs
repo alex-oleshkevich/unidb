@@ -500,6 +500,7 @@ impl QueryTab {
     }
 
     fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.exporter.update(cx, Exporter::close);
         self.session = None;
         // Dropping the task stops its query, and a connection still opening is never stored
         self._run = None;
@@ -799,6 +800,8 @@ impl QueryTab {
             return;
         }
 
+        // The form is about the rows that go away
+        self.exporter.update(cx, Exporter::close);
         if self.needs_approval {
             let shell = self.shell.clone();
             let connection_id = self.connection.connection_id.clone();

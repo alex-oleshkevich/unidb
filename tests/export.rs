@@ -179,6 +179,35 @@ async fn no_rows_are_an_empty_list() {
     );
 }
 
+// A sheet shows 15 digits, so a longer whole part would change on the screen.
+// GIVEN the numbers 1000000000000001.0 and 0.3333333333333333
+// WHEN they are saved as XLSX
+// THEN the first is a text and the second stays a number
+#[tokio::test(flavor = "multi_thread")]
+async fn xlsx_keeps_every_digit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("numbers.xlsx");
+    let row = vec![number("1000000000000001.0"), number("0.3333333333333333")];
+
+    saved(
+        export(Options::new(Format::Xlsx), &["a", "b"], vec![row]),
+        &path,
+    )
+    .await
+    .unwrap();
+
+    let mut book: Xlsx<_> = open_workbook(&path).unwrap();
+    let sheet = book.worksheet_range("Sheet1").unwrap();
+    assert_eq!(
+        sheet.get_value((1, 0)),
+        Some(&Data::String("1000000000000001.0".into()))
+    );
+    assert_eq!(
+        sheet.get_value((1, 1)),
+        Some(&Data::Float(0.3333333333333333))
+    );
+}
+
 // A sheet program shows the same rows, and no text becomes a formula.
 // GIVEN the notes, one of them "=1+1", another "007", and a number of 20 digits
 // WHEN they are exported to XLSX with a header and without
