@@ -941,7 +941,7 @@ fn a_hidden_column_leaves_the_marked_cells(cx: &mut TestAppContext) {
     opening.press("shift-right", cx);
 
     opening.with(cx, |window, cx| {
-        window.right_click(ElementId::from(("header", 2_usize)), cx);
+        window.right_click(ElementId::from(("col-header", 2_usize)), cx);
     });
     // The last item of the menu hides the column
     opening.press("up", cx);
