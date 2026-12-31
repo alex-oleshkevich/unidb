@@ -95,8 +95,6 @@ impl Offline {
             .id("offline")
             .flex_none()
             .flex_wrap()
-            .max_h(px(120.))
-            .overflow_y_scroll()
             .gap(px(10.))
             .px(px(10.))
             .py(px(4.))
@@ -104,9 +102,13 @@ impl Offline {
             .border_color(palette.line)
             .bg(palette.panel)
             .child(
+                // The warning about a changed host key is long, and the buttons stay in sight
                 div()
+                    .id("offline-reason")
                     .flex_1()
                     .min_w(px(200.))
+                    .max_h(px(120.))
+                    .overflow_y_scroll()
                     .text_color(palette.error)
                     .child(format!("{}: {}", self.title, self.reason)),
             )
