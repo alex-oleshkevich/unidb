@@ -904,7 +904,8 @@ impl Render for SettingsWindow {
                 let is_shown = page == self.page && !is_searching;
                 small(rever_ui::text_button(page_name(page), page_name(page), cx))
                     .w_full()
-                    .justify_start()
+                    // The kit centres what is in a button
+                    .child(div().flex_1())
                     .when(is_shown, |button| button.bg(palette.active))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.save_fields(window, cx);

@@ -75,7 +75,7 @@ pub fn local_time(text: &str, zone: &TimeZone) -> Option<String> {
     let time: Timestamp = text.parse().ok()?;
 
     Some(
-        time.to_zoned(zone.clone())
+        time.to_zoned_datetime(zone.clone())
             .strftime("%Y-%m-%d %H:%M:%S%.f%:z")
             .to_string(),
     )
