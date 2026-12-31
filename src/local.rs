@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::db::{Access, Target};
+use crate::history;
 use crate::layout::LayoutFile;
 use crate::project::{Connection, replace_file};
 
@@ -103,6 +104,7 @@ pub struct State {
     pub projects: Vec<KnownProject>,
     pub settings: Settings,
     approvals: BTreeMap<String, Approval>,
+    pub history: history::Settings,
 }
 
 impl State {
@@ -136,6 +138,10 @@ impl Local {
 
     pub fn at(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn read(&self) -> Result<State> {
@@ -200,8 +206,8 @@ impl Local {
         LayoutFile::new(self.dir.join("tabs").join(format!("{project_id}.json")))
     }
 
-    // A database opened by its address has no project, so its address names the file
-    pub fn scratchpad_of(&self, target: &Target) -> PathBuf {
+    // A database opened by its address has no project, so its address stands for the id
+    pub fn id_of(target: &Target) -> String {
         let place = match target {
             Target::Sqlite(path) => format!("{path:?}"),
             Target::Postgres(server) | Target::MySql(server) => format!(
@@ -214,7 +220,7 @@ impl Local {
             ),
         };
 
-        self.scratchpad(&hex::encode(Sha256::digest(place)))
+        hex::encode(Sha256::digest(place))
     }
 
     pub fn new_project(&self) -> Result<PathBuf> {

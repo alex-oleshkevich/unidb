@@ -1,13 +1,16 @@
 mod cell_menu;
+mod clipboard;
 mod column_order;
 mod connection_form;
 mod controls;
 mod dialogs;
 mod draft;
+mod exporter;
 mod finder;
 mod fragment;
 mod frame_stats;
 mod grid;
+mod history_panel;
 mod project_menu;
 mod prompt;
 mod query_tab;
@@ -24,14 +27,17 @@ mod window_controls;
 mod windows;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::input::ShowCompletions;
 use gpui_kit::{App, Global, KeyBinding, px, size};
 use rever_ui::Metrics;
 
-use crate::db::{Access, Password, Target, Tls};
+use crate::db::{Access, Password, QUIT_TIMEOUT, Target, Tls, shut_down};
+use crate::history::{self, History};
 use crate::layout::{Layout, LayoutFile};
 use crate::local::{AlreadyOpen, Approval, Claim, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
@@ -71,6 +77,11 @@ gpui_kit::actions!(
         CloseForm,
         CloseTab,
         CopyCell,
+        MarkUp,
+        MarkDown,
+        MarkLeft,
+        MarkRight,
+        MarkAll,
         NextPage,
         PreviousPage,
         ReloadRows,
@@ -78,6 +89,7 @@ gpui_kit::actions!(
         OpenRow,
         FilterTree,
         ToggleTree,
+        ToggleHistory,
         ToggleValue,
         ShowValue,
         NextPane,
@@ -100,6 +112,7 @@ pub struct Opened {
     pub queries: Vec<PathBuf>,
     pub password: Option<Password>,
     pub scratchpad: PathBuf,
+    pub history: History,
     // None for a database opened by its address
     pub project: Option<OpenedProject>,
     // None when nothing is to be restored, or kept for the next time
@@ -133,6 +146,7 @@ impl Opened {
             queries: project.queries()?,
             password: None,
             scratchpad: local.scratchpad(&known.project_id),
+            history: History::new(local.clone(), &known.project_id),
             project: Some(OpenedProject {
                 state: local.read()?,
                 project,
@@ -179,10 +193,13 @@ impl Opened {
     pub fn quick(address: &str) -> Result<Self> {
         let (mut connection, password) = connection_at(address)?;
         connection.target.hash_certificates();
+        let local = Local::system()?;
+        let project_id = Local::id_of(&connection.target);
 
         Ok(Self {
             name: connection.name.clone(),
-            scratchpad: Local::system()?.scratchpad_of(&connection.target),
+            scratchpad: local.scratchpad(&project_id),
+            history: History::new(local, project_id),
             connections: vec![connection],
             queries: Vec::new(),
             password,
@@ -313,6 +330,17 @@ pub fn run(mut opened: Opened) -> Result<()> {
             }
         });
 
+    // GPUI waits only 200 ms for the last commands, and a busy disk takes longer
+    let quit_at = Instant::now();
+    let (written, wait_written) = mpsc::channel();
+    thread::spawn(move || {
+        history::finish();
+        let _ = written.send(());
+    });
+    shut_down(runtime);
+    let left = QUIT_TIMEOUT.saturating_sub(quit_at.elapsed());
+    let _ = wait_written.recv_timeout(left);
+
     Ok(())
 }
 
@@ -354,6 +382,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-space", ShowCompletions, Some("Table > Input")),
         KeyBinding::new(main_key!("c"), CopyCell, Some("Query > DataTable")),
         KeyBinding::new(main_key!("c"), CopyCell, Some("Table > DataTable")),
+        KeyBinding::new("shift-up", MarkUp, Some("DataTable")),
+        KeyBinding::new("shift-down", MarkDown, Some("DataTable")),
+        KeyBinding::new("shift-left", MarkLeft, Some("DataTable")),
+        KeyBinding::new("shift-right", MarkRight, Some("DataTable")),
+        KeyBinding::new(main_key!("a"), MarkAll, Some("DataTable")),
         KeyBinding::new("alt-pagedown", NextPage, Some("Table")),
         KeyBinding::new("alt-pageup", PreviousPage, Some("Table")),
         KeyBinding::new("f5", ReloadRows, Some("Table")),

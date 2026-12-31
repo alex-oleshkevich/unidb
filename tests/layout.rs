@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::Path;
 
-use unidb::layout::{Layout, LayoutFile, Place, SavedQuery, SavedTab};
+use serde_json::Value;
+use unidb::layout::{Layout, LayoutFile, LeftPanel, Place, SavedQuery, SavedTab, SavedTable};
 
 fn query(path: &Path, text: &str, saved: Option<&str>) -> SavedTab {
     SavedTab::Query(SavedQuery {
@@ -57,6 +58,82 @@ fn a_broken_layout_is_an_error() {
     let file = LayoutFile::new(path);
 
     assert!(file.read(&dir.path().join("scratchpad.sql")).is_err());
+}
+
+fn without_each_field(value: &Value) -> Vec<(String, Value)> {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .flat_map(|(name, field)| {
+                let mut without = fields.clone();
+                without.remove(name);
+                let inner = without_each_field(field).into_iter().map(|(gone, field)| {
+                    let mut fields = fields.clone();
+                    fields.insert(name.clone(), field);
+                    (gone, Value::Object(fields))
+                });
+                std::iter::once((name.clone(), Value::Object(without)))
+                    .chain(inner)
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+        Value::Array(items) => (0..items.len())
+            .flat_map(|place| {
+                without_each_field(&items[place])
+                    .into_iter()
+                    .map(move |(gone, item)| {
+                        let mut items = items.clone();
+                        items[place] = item;
+                        (gone, Value::Array(items))
+                    })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+// A version that adds a field still reads the text the last one kept.
+// GIVEN a layout with an unsaved query and a table
+// WHEN any one field is missing from its file
+// THEN the layout is read, with both tabs and the text of the query
+#[test]
+fn a_missing_field_loses_no_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shop.json");
+    let file = LayoutFile::new(path.clone());
+    let layout = Layout {
+        tabs: vec![
+            query(&dir.path().join("a.sql"), "mine", Some("old")),
+            SavedTab::Table(SavedTable {
+                connection_id: "till".into(),
+                name: "items".into(),
+                ..SavedTable::default()
+            }),
+        ],
+        left: LeftPanel::History,
+        ..Layout::default()
+    };
+    file.write(1, &layout).unwrap();
+    let whole: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+
+    let mut count = 0;
+    for (gone, value) in without_each_field(&whole) {
+        // These hold the text itself, or name the kind of a tab
+        if ["tabs", "text", "saved", "Query", "Table", "File"].contains(&gone.as_str()) {
+            continue;
+        }
+        fs::write(&path, value.to_string()).unwrap();
+
+        let read = file.read(&dir.path().join("scratchpad.sql")).unwrap();
+
+        assert_eq!(read.tabs.len(), 2, "without {gone}");
+        let SavedTab::Query(query) = &read.tabs[0] else {
+            panic!("without {gone}");
+        };
+        assert_eq!(&*query.text, "mine", "without {gone}");
+        count += 1;
+    }
+    assert!(count > 15, "only {count} fields");
 }
 
 // A slow write does not pass for the newest one.

@@ -19,10 +19,10 @@ use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, Anchor, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle,
-    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Point, PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, WeakEntity, Window, div, px, relative,
+    Action, Anchor, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point,
+    PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Task, WeakEntity, Window, div, px, relative,
 };
 use rever_ui::{
     Palette, disabled_option_row, icon_button, key_text, menu_entry, option_row, picker,
@@ -30,18 +30,24 @@ use rever_ui::{
 use tokio::task::JoinSet;
 
 use super::cell_menu::{
-    CellMenu, copies, copy_items, copy_selected, focus_rows, follow, open_value,
+    CellMenu, copy_items, copy_marked, focus_rows, follow, menu_position, open_value,
+    select_clicked,
 };
+use super::clipboard::copy as copy_text;
 use super::controls::{menu_item, normal, segments, small, text_input};
+use super::exporter::{Asked, Exporter, NOTHING_MARKED, Scope, Wanted};
 use super::grid::{Grid, GridView};
+use super::history_panel::HistoryPanel;
 use super::result::{Closed, Offer, ResultPane, RunState, Statement, grouped};
 use super::shell::{Entry, Shell};
 use super::suggest::{SharedCatalog, SqlCompletion, accept};
 use super::tree::engine_badge;
 use super::{CopyCell, RunAll, RunCurrent, RunStatement, Runtime, SaveQuery};
 use crate::completion::{matched, table_fix};
-use crate::db::{Access, DbError, End, Engine, Event, Session};
+use crate::db::{Access, DbError, End, Engine, Event, LongValues, MAX_RESULT_LONG_BYTES, Session};
+use crate::export::{Format, Options};
 use crate::files::{self, OnDisk};
+use crate::history::{Command, Outcome, now};
 use crate::layout::{Place, SavedQuery};
 use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, NewestFile, save_query};
 use crate::secrets::Login;
@@ -106,6 +112,7 @@ pub struct QueryTab {
     total: usize,
     shown: usize,
     view: View,
+    pub exporter: Entity<Exporter>,
     // What the text view and the messages view show
     output: Entity<EditorState>,
     session: Option<Rc<Session>>,
@@ -114,6 +121,9 @@ pub struct QueryTab {
     unlock_open: bool,
     unlock_name: Entity<InputState>,
     allow_focus: FocusHandle,
+    history: Entity<HistoryPanel>,
+    // The statement that runs now, kept until its result is known
+    sent: Option<Command>,
     _run: Option<Task<()>>,
     _output: Option<Task<()>>,
     _fix: Option<Task<()>>,
@@ -166,11 +176,29 @@ impl QueryTab {
                 .folding(false)
                 .indent_guides(false)
         });
+        let exporter = cx.new(|cx| {
+            let engine = entry.connection.target.engine();
+            let scopes = &[Scope::Loaded, Scope::Marked];
+            Exporter::new(engine, "result".to_string(), scopes, window, cx)
+        });
+        cx.subscribe(&exporter, Self::export).detach();
+        cx.observe(&exporter, |_, _, cx| cx.notify()).detach();
         let unlock_name = cx.new(|cx| InputState::new(window, cx));
         cx.observe(&unlock_name, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&unlock_name, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.allow_writes(window, cx);
+            }
+        })
+        .detach();
+        cx.on_release(|this, cx| this.record_running(cx)).detach();
+        // The system can end the program without closing its windows first
+        cx.on_app_quit(|this, cx| {
+            this.record_running(cx);
+            let history = this.history.read(cx).history().clone();
+            let work = cx.background_spawn(async move { history.flush() });
+            async move {
+                work.await.ok();
             }
         })
         .detach();
@@ -200,6 +228,7 @@ impl QueryTab {
             total: 0,
             shown: 0,
             view: View::Rows,
+            exporter,
             output,
             session: None,
             caret: Position::default(),
@@ -207,6 +236,8 @@ impl QueryTab {
             unlock_open: false,
             unlock_name,
             allow_focus: cx.focus_handle(),
+            history: entry.history.clone(),
+            sent: None,
             _run: None,
             _output: None,
             _fix: None,
@@ -536,6 +567,9 @@ impl QueryTab {
 
     pub fn connect_to(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         self.connection = entry.connection.clone();
+        let engine = self.connection.target.engine();
+        self.exporter
+            .update(cx, |exporter, _| exporter.engine = engine);
         self.access = entry.access;
         self.base_access = entry.access;
         self.login = entry.login.clone();
@@ -550,6 +584,8 @@ impl QueryTab {
     }
 
     fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_running(cx);
+        self.exporter.update(cx, Exporter::close);
         self.session = None;
         // Dropping the task stops its query, and a connection still opening is never stored
         self._run = None;
@@ -657,7 +693,7 @@ impl QueryTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        follow(grid, event, cx);
+        follow(grid, event, window, cx);
         if let TableEvent::RightClickedCell(row, column) = event {
             self.open_menu(*row, *column, window, cx);
         }
@@ -674,13 +710,13 @@ impl QueryTab {
             return;
         };
         let table = pane.grid.clone();
-        table.update(cx, |grid, cx| grid.set_selected_cell(row, column, cx));
-        let copies = copies(table.read(cx).delegate(), row, column);
-        let menu = PopupMenu::build(window, cx, |menu, _, _| {
-            copy_items(open_value(menu), copies)
+        select_clicked(&table, row, column, cx);
+        let exporter = self.exporter.clone();
+        let menu = PopupMenu::build(window, cx, |menu, _, cx| {
+            copy_items(open_value(menu), &table, &exporter, row, column, cx)
         });
         let focus = table.focus_handle(cx);
-        let position = window.mouse_position();
+        let position = menu_position(&table, window, cx);
         self.menu = Some(CellMenu::open(
             focus,
             position,
@@ -693,7 +729,62 @@ impl QueryTab {
         ));
     }
 
+    // The shown result once no more rows are on their way
+    fn whole_grid(&self, cx: &App) -> Option<Entity<TableState<Grid>>> {
+        let is_busy = is_busy(&self.results.get(self.shown)?.state);
+        let grid = self.shown_grid()?;
+        let has_columns = grid.read(cx).delegate().has_columns();
+
+        (has_columns && !is_busy).then_some(grid)
+    }
+
+    // The rows on the screen; the statement never runs again
+    fn export(&mut self, exporter: Entity<Exporter>, asked: &Asked, cx: &mut Context<Self>) {
+        let Some(grid) = self.whole_grid(cx) else {
+            return;
+        };
+        let grid = grid.read(cx).delegate();
+        if asked.scope == Scope::Marked && grid.marked().is_none() {
+            exporter.update(cx, |exporter, cx| exporter.fail(NOTHING_MARKED, cx));
+            return;
+        }
+        let (columns, order, rows) = match asked.scope {
+            Scope::Marked => grid.marked_rows(false),
+            Scope::Loaded | Scope::Filtered => grid.snapshot(usize::MAX),
+        };
+
+        exporter.update(cx, |exporter, cx| {
+            exporter.start(asked.goal, columns, order, Wanted::Rows(rows), cx);
+        });
+    }
+
+    fn can_copy(&self, cx: &App) -> bool {
+        if self.view == View::Rows {
+            self.whole_grid(cx).is_some()
+        } else {
+            self.output.read(cx).text().len() > 0
+        }
+    }
+
+    // The text of the view, and of the rows as a sheet takes them
+    fn copy_result(&mut self, cx: &mut Context<Self>) {
+        if !self.can_copy(cx) {
+            return;
+        }
+
+        if self.view != View::Rows {
+            let text = self.output.read(cx).value().to_string();
+            copy_text(text, cx);
+        } else if let Some(grid) = self.whole_grid(cx) {
+            let shown = grid.read(cx).delegate().snapshot(usize::MAX);
+            let options = Options::new(Format::Tabs);
+            self.exporter
+                .update(cx, |exporter, cx| exporter.copy(options, shown, cx));
+        }
+    }
+
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.exporter.update(cx, Exporter::close);
         if let Some(menu) = self.menu.take() {
             menu.close(window, cx);
             cx.notify();
@@ -771,7 +862,7 @@ impl QueryTab {
 
     fn copy_cell(&mut self, cx: &mut Context<Self>) {
         if let Some(pane) = self.results.get(self.shown) {
-            copy_selected(&pane.grid, cx);
+            copy_marked(&pane.grid, &self.exporter, cx);
         }
     }
 
@@ -904,6 +995,7 @@ impl QueryTab {
                 return;
             }
 
+            let long = LongValues::new(MAX_RESULT_LONG_BYTES);
             for (number, statement) in queue.into_iter().enumerate() {
                 let index = number.min(MAX_RESULTS - 1);
                 let sent = this.update_in(cx, |this, window, cx| {
@@ -924,12 +1016,14 @@ impl QueryTab {
                         this.dropped += 1;
                     }
                     this.begin(index, window, cx);
+                    let long = long.part();
                     let run = if number + 1 < count {
-                        session.run_closed(sql, PAGE)
+                        session.run_closed(sql, PAGE, &long)
                     } else {
-                        session.run(sql, PAGE)
+                        session.run_sharing(sql, PAGE, &long)
                     };
                     this.results[index].control = Some(run.control());
+                    this.results[index]._long = Some(long);
                     cx.notify();
                     Some(run)
                 });
@@ -978,7 +1072,39 @@ impl QueryTab {
         cx.notify();
     }
 
+    fn record(&mut self, outcome: Outcome, millis: u128, cx: &mut App) {
+        if let Some(command) = self.sent.take() {
+            let command = Command {
+                outcome,
+                millis,
+                ..command
+            };
+            self.history
+                .update(cx, |history, cx| history.record(command, cx));
+        }
+    }
+
+    // For a tab that lets go of its query: the end of it is never told
+    fn record_running(&mut self, cx: &mut App) {
+        let is_sent = |pane: &&ResultPane| matches!(pane.state, RunState::Running { .. });
+        let running = self.results.iter().find(is_sent);
+        let millis = running.map_or(0, |pane| elapsed(&pane.state));
+        self.record(Outcome::Stopped, millis, cx);
+    }
+
     fn begin(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // The form is about the result shown before
+        self.exporter.update(cx, Exporter::close);
+
+        self.sent = Some(Command {
+            connection_id: self.connection.connection_id.clone(),
+            connection_name: self.connection.name.clone(),
+            is_production: self.connection.kind == ConnectionKind::Production,
+            at: now(),
+            millis: 0,
+            outcome: Outcome::Stopped,
+            sql: self.results[index].statement.sql.clone(),
+        });
         self.shown = index;
         self.results[index].state = RunState::Running {
             since: Instant::now(),
@@ -1011,9 +1137,9 @@ impl QueryTab {
                     Some(control) if pane.loads_all && has_room => control.more(),
                     _ => {
                         pane.loads_all = false;
-                        pane.state = RunState::AtLimit {
-                            millis: elapsed(&pane.state),
-                        };
+                        let millis = elapsed(&pane.state);
+                        pane.state = RunState::AtLimit { millis };
+                        self.record(Outcome::Done, millis, cx);
                         self.refresh_output(window, cx);
                     }
                 }
@@ -1041,6 +1167,11 @@ impl QueryTab {
         pane.grid
             .update(cx, |grid, _| grid.delegate_mut().is_done = true);
         let millis = elapsed(&pane.state);
+        let outcome = match &end {
+            End::Complete { .. } | End::Stopped => Outcome::Done,
+            End::Cancelled => Outcome::Stopped,
+            End::Failed(_) => Outcome::Failed,
+        };
         if let End::Failed(error) = &end {
             // The offers under an error are drawn with it, not in the text views
             self.view = View::Rows;
@@ -1067,6 +1198,7 @@ impl QueryTab {
             },
             end => RunState::Finished { end, millis },
         };
+        self.record(outcome, millis, cx);
         self.find_rename(cx);
         self.refresh_output(window, cx);
         cx.notify();
@@ -1263,6 +1395,9 @@ impl QueryTab {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if !self.is_running() {
+            self.exporter.update(cx, Exporter::stop);
+        }
         let is_sent = |pane: &ResultPane| matches!(pane.state, RunState::Running { .. });
         // The running statement can finish before the server hears of it, and the next must not start
         if let Some(index) = self.results.iter().position(is_sent) {
@@ -1515,6 +1650,7 @@ impl QueryTab {
             .child(self.result_bar(pane, palette, cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(self.strip(pane, palette, cx))
+            .children(self.exporter.update(cx, |exporter, cx| exporter.strip(cx)))
             .into_any_element()
     }
 
@@ -1561,13 +1697,22 @@ impl QueryTab {
                 },
             )
         });
-        let copies = self.view != View::Rows;
+        let can_export = self.whole_grid(cx).is_some();
+        let can_copy = self.can_copy(cx);
+        let copy = icon_button("copy-output", IconName::Copy, false, cx)
+            .tooltip("Copy")
+            .disabled(!can_copy)
+            .on_click(cx.listener(|this, _, _, cx| this.copy_result(cx)));
+        let export = self
+            .exporter
+            .update(cx, |exporter, cx| exporter.button(can_export, cx));
+        let status = self.exporter.update(cx, |exporter, cx| exporter.status(cx));
 
         h_flex()
             .h(px(36.))
             .flex_none()
             .pl(px(8.))
-            .pr(px(if copies { 6. } else { 12. }))
+            .pr(px(6.))
             .gap(px(8.))
             .border_b_1()
             .border_color(palette.line)
@@ -1600,22 +1745,14 @@ impl QueryTab {
                         )
                     }),
             )
+            .child(status)
             .child(
                 div()
                     .flex_none()
                     .text_color(palette.muted)
                     .child(pane.summary(cx)),
             )
-            .when(copies, |bar| {
-                bar.child(
-                    icon_button("copy-output", IconName::Copy, false, cx)
-                        .accessibility_label("Copy")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let text = this.output.read(cx).value().to_string();
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        })),
-                )
-            })
+            .child(h_flex().flex_none().gap(px(4.)).child(copy).child(export))
     }
 
     fn strip(&self, pane: &ResultPane, palette: Palette, cx: &mut Context<Self>) -> Option<Div> {

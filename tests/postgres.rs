@@ -5,7 +5,7 @@ use std::time::Duration;
 use common::{all, finish, open, server, to_limit};
 use unidb::catalog::Catalog;
 use unidb::completion::table_fix;
-use unidb::db::{Access, End, Engine, Password, Session, Target};
+use unidb::db::{Access, Cell, End, Engine, LongValues, Password, Session, Target};
 
 const ADDRESS: &str = "UNIDB_TEST_POSTGRES";
 
@@ -153,6 +153,44 @@ async fn cancels_inside_a_transaction() {
     );
 }
 
+// Closing the tab of a write that the server has not finished undoes the write.
+// GIVEN an insert that returns 40 MB of rows and waits at a limit of 10
+// WHEN its run and its session are dropped
+// THEN the server ends that session, and the table is empty
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn closing_undoes_an_unfinished_write() {
+    let watching = open(&server(ADDRESS), Access::Write).await;
+    all(&watching, "drop table if exists closed_write").await;
+    all(&watching, "create table closed_write (a int)").await;
+    let session = open(&server(ADDRESS), Access::Write).await;
+    let mut run = session.run(
+        "insert into closed_write select generate_series(1, 200000) returning repeat('x', 200)",
+        10,
+    );
+    assert_eq!(to_limit(&mut run).await, 10);
+
+    drop(run);
+    drop(session);
+
+    let writers = "select count(*) from pg_stat_activity
+        where query like 'insert into closed_write%' and pid <> pg_backend_pid()";
+    let gone = async {
+        while all(&watching, writers).await.texts() != [["0"]] {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gone)
+        .await
+        .unwrap();
+    assert_eq!(
+        all(&watching, "select count(*) from closed_write")
+            .await
+            .texts(),
+        [["0"]]
+    );
+}
+
 // Stopping the display of written rows does not undo the write.
 // GIVEN an insert that returns 1000 rows and a limit of 10
 // WHEN the run is left at the limit without asking for more
@@ -237,7 +275,7 @@ async fn a_closed_result_keeps_the_write() {
     }
 
     let sql = "insert into kept select generate_series(1, 5000) returning n";
-    let seen = finish(&mut session.run_closed(sql, 10)).await;
+    let seen = finish(&mut session.run_closed(sql, 10, &LongValues::new(0))).await;
 
     assert_eq!((seen.rows.len(), seen.end), (10, Some(End::Stopped)));
     assert_eq!(
@@ -260,7 +298,7 @@ async fn a_closed_result_tells_of_a_failed_write() {
     }
 
     let sql = "insert into once select n / 2 from generate_series(1, 5000) n returning n";
-    let seen = finish(&mut session.run_closed(sql, 10)).await;
+    let seen = finish(&mut session.run_closed(sql, 10, &LongValues::new(0))).await;
 
     assert!(matches!(seen.end, Some(End::Failed(_))), "{:?}", seen.end);
     assert_eq!(
@@ -364,4 +402,22 @@ async fn names_the_closest_table() {
     let fix = table_fix(sql, seen.error(), Engine::Postgres, &catalog, "public").unwrap();
 
     assert_eq!((fix.range, fix.insert.as_str()), (14..22, "shipments"));
+}
+
+// A long value of a query is read whole at once, for the query does not run again.
+// GIVEN a text and a binary value of 200,000 bytes each
+// WHEN both are selected in a SQL tab
+// THEN both are whole
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_query_keeps_long_values() {
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    let sql = "select repeat('x', 200000), decode(repeat('ff', 200000), 'hex')";
+
+    let seen = finish(&mut session.run(sql, 10)).await;
+
+    let [Cell::Text(text), Cell::Bytes { head, len }] = &seen.rows[0][..] else {
+        panic!("{:?}", seen.end);
+    };
+    assert_eq!((text.len(), head.len(), *len), (200_000, 200_000, 200_000));
 }

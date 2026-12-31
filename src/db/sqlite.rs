@@ -29,7 +29,7 @@ pub struct Sqlite {
 pub struct Canceller(InterruptHandle);
 
 impl Canceller {
-    pub fn cancel(self) {
+    pub fn cancel(&self) {
         self.0.interrupt();
     }
 }
@@ -79,7 +79,7 @@ impl Sqlite {
                     width
                 });
                 let cells = (0..width)
-                    .map(|index| row.get_ref(index).map(|value| cell(value, sink.cell_bytes)))
+                    .map(|index| row.get_ref(index).map(|value| cell(value, sink)))
                     .collect::<Result<_, _>>()
                     .map_err(db_error)?;
                 if !runtime.block_on(sink.row(cells)) && !writes {
@@ -113,13 +113,17 @@ fn columns(statement: &Statement<'_>) -> Vec<Column> {
         .collect()
 }
 
-fn cell(value: ValueRef<'_>, cap: usize) -> Cell {
+fn cell(value: ValueRef<'_>, sink: &mut Sink) -> Cell {
     match value {
         ValueRef::Null => Cell::Null,
         ValueRef::Integer(value) => Cell::Number(value.to_string()),
         ValueRef::Real(value) => Cell::Number(format!("{value:?}")),
-        ValueRef::Text(value) => Cell::text(&String::from_utf8_lossy(value), cap),
-        ValueRef::Blob(value) => Cell::bytes(value, cap),
+        ValueRef::Text(value) => match str::from_utf8(value) {
+            Ok(text) => Cell::text(text, sink.cap(text.len())),
+            // Letters put in for the broken ones would pass for the value
+            Err(_) => Cell::bytes(value, sink.cap(value.len())),
+        },
+        ValueRef::Blob(value) => Cell::bytes(value, sink.cap(value.len())),
     }
 }
 

@@ -175,18 +175,27 @@ pub fn hex_row(bytes: &[u8], row: usize) -> String {
     format!("{start:08x}  {:<23}  {text}", digits.join(" "))
 }
 
+// The mysql and sqlite3 programs drop a carriage return of a file they read, and end at a zero byte
 fn text_literal(text: &str, engine: Engine) -> String {
-    let has_backslash = text.contains('\\');
     match engine {
-        Engine::Postgres if has_backslash => {
-            format!("E'{}'", text.replace('\'', "''").replace('\\', "\\\\"))
+        Engine::Postgres if text.contains(['\\', '\r']) => {
+            let escaped = text.replace('\\', "\\\\").replace('\r', "\\r");
+            format!("E'{}'", escaped.replace('\'', "''"))
         }
         // What a backslash means between quotes depends on the server's sql_mode
-        Engine::MySql if has_backslash => format!("_utf8mb4 x'{}'", hex::encode(text)),
-        // A zero byte would end the statement
-        Engine::Sqlite if text.contains('\0') => {
-            let escaped = text.replace('\\', "\\\\").replace('\0', "\\0000");
-            format!("unistr('{}')", escaped.replace('\'', "''"))
+        Engine::MySql if text.contains(['\\', '\r', '\0']) => {
+            format!("_utf8mb4 x'{}'", hex::encode(text))
+        }
+        // Programs before 3.50 have no unistr
+        Engine::Sqlite if text.contains(['\r', '\0']) => {
+            let escaped = text
+                .replace('\\', "\\b")
+                .replace('\r', "\\r")
+                .replace('\0', "\\0")
+                .replace('\'', "''");
+            format!(
+                r"replace(replace(replace('{escaped}', '\r', char(13)), '\0', char(0)), '\b', '\')"
+            )
         }
         _ => format!("'{}'", text.replace('\'', "''")),
     }
@@ -222,7 +231,7 @@ fn bytes_literal(bytes: &[u8], engine: Engine) -> String {
 }
 
 // None for a value that was cut, and for NULL, which nothing equals
-fn literal(cell: &Cell, engine: Engine) -> Option<String> {
+pub(crate) fn literal(cell: &Cell, engine: Engine) -> Option<String> {
     match cell {
         Cell::Number(text) => Some(number_literal(text, engine)),
         Cell::Text(text) => Some(text_literal(text, engine)),

@@ -2,7 +2,7 @@ mod common;
 
 use common::{all, finish, open, server};
 use unidb::browse::{Page, PageSql, identity};
-use unidb::catalog::{Catalog, ForeignKey, ObjectKind, Table, TableColumn};
+use unidb::catalog::{Catalog, Fill, ForeignKey, ObjectKind, Table, TableColumn};
 use unidb::db::{Access, Cell, Engine, MAX_CELL_BYTES, MAX_VALUE_BYTES, Row, Session, Target};
 use unidb::value::{folded, hex_row, links, pretty_json, relations, unfolded, value_sql};
 
@@ -97,6 +97,7 @@ fn table(name: &str, columns: &[(&str, &str, Option<u32>)]) -> Table {
                 nullable: true,
                 key_place: *key_place,
                 is_invisible: false,
+                fill: Fill::Anyone,
                 has_order: true,
                 values: Vec::new(),
             })
@@ -192,6 +193,7 @@ fn lists_what_a_row_points_to_and_what_points_here() {
 // GIVEN numbers and texts of three servers, a text with a backslash and one with a zero byte
 // WHEN the filter of the related row is written
 // THEN a text never turns into a number, nor a number into a text the server reads otherwise
+// AND the literal of any text stays less than three times as long
 #[test]
 fn writes_literals_that_need_no_guess() {
     let filter = |engine, cell: Cell| {
@@ -221,8 +223,14 @@ fn writes_literals_that_need_no_guess() {
     assert_eq!(filter(Engine::Sqlite, number("inf")), "b = 9e999");
     assert_eq!(
         filter(Engine::Sqlite, text("a\0b")),
-        "b = unistr('a\\0000b')"
+        r"b = replace(replace(replace('a\0b', '\r', char(13)), '\0', char(0)), '\b', '\')"
     );
+
+    let hostile = format!("\\{}{}", "r".repeat(8_000), "\r".repeat(8_000));
+    for engine in [Engine::Postgres, Engine::MySql, Engine::Sqlite] {
+        let literal = filter(engine, text(&hostile));
+        assert!(literal.len() < 3 * hostile.len(), "{engine:?}");
+    }
 }
 
 // The key that is pointed to decides what counts as equal.
@@ -307,7 +315,7 @@ async fn cut_values_of(
         .table(engine, &catalog.current_schema, name)
         .unwrap();
     let page = PageSql::new(table, engine, &Page::default()).unwrap();
-    let seen = all(session, &page.text).await;
+    let seen = finish(&mut session.run_page(&page.text, 1_000)).await;
     assert!(seen.is_complete(), "{name}: {:?}", seen.end);
     let width = seen.columns.len() - identity(table, engine).len();
 
