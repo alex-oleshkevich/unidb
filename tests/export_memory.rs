@@ -19,7 +19,7 @@ async fn a_million_rows_stay_out_of_memory() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("shop.db");
     fs::write(&database, "").unwrap();
-    let start = async |format: Format| {
+    let save = async |format: Format| {
         let session = Session::open(Target::Sqlite(database.clone()), None, Access::ReadOnly)
             .await
             .unwrap();
@@ -45,12 +45,12 @@ async fn a_million_rows_stay_out_of_memory() {
         let path = dir.path().join(format.extension());
         let runtime = Handle::current();
         tokio::task::spawn_blocking(move || export.to_file(&path, &Progress::default(), &runtime))
+            .await
+            .unwrap()
+            .unwrap();
     };
 
-    let csv = start(Format::Csv).await;
-    let xlsx = start(Format::Xlsx).await;
-    csv.await.unwrap().unwrap();
-    xlsx.await.unwrap().unwrap();
+    tokio::join!(save(Format::Csv), save(Format::Xlsx));
 
     let file = BufReader::new(File::open(dir.path().join("csv")).unwrap());
     assert_eq!(file.lines().count(), ROWS + 1);

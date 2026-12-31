@@ -518,12 +518,12 @@ fn open_table(script: &str, cx: &mut TestAppContext) -> Opening {
     opened.scratchpad = data.path().join("scratchpad.sql");
     let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
 
-    // The palette knows the tables that were read before it opened
+    // The palette knows the tables that were read before it opened, and the tree shows one more
     let started = Instant::now();
     loop {
         opening.with(cx, |window, cx| window.press("secondary-p", cx));
         opening.with(cx, |window, cx| window.input("orders", cx));
-        if opening.with(cx, |window, _| window.try_find_by_label("orders").is_some()) {
+        if opening.with(cx, |window, _| window.find_all_by_label("orders").len() > 1) {
             break;
         }
         assert!(started.elapsed() < PATIENCE, "the table never came");
@@ -547,7 +547,7 @@ const ORDERS: &str = "create table orders (id integer primary key, note text);
 fn marks_copies_and_exports_cells(cx: &mut TestAppContext) {
     let opening = open_table(ORDERS, cx);
     opening.wait_for("rows", cx, |window| {
-        window.try_find_by_label("first").is_some()
+        !window.find_all_by_label("first").is_empty()
     });
 
     opening.with(cx, |window, cx| window.press("shift-down", cx));
