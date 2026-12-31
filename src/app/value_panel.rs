@@ -300,7 +300,14 @@ impl ValuePanel {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.error = error.map(SharedString::from);
+                if let Some(error) = &error
+                    && error.connection_lost
+                    && !error.is_login_refused()
+                    && let Some(OpenTab::Table(tab)) = &this.tab
+                {
+                    tab.update(cx, |tab, cx| tab.recheck(false, window, cx));
+                }
+                this.error = error.map(|error| error.message.into());
                 this.show(cell, pretty, len, window, cx);
                 cx.notify();
             })

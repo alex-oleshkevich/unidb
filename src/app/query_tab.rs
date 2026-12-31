@@ -1579,15 +1579,34 @@ impl QueryTab {
                 .into_any_element();
         };
 
-        let is_lost = matches!(
-            &pane.state,
-            RunState::Finished { end: End::Failed(error), .. } if error.connection_lost
-        );
-        let (page, strip) = if is_lost {
+        let lost = match &pane.state {
+            RunState::Finished {
+                end: End::Failed(error),
+                ..
+            } if error.connection_lost => Some(error),
+            _ => None,
+        };
+        // Rows that were read stay
+        let kept = lost.filter(|_| pane.grid.read(cx).delegate().len() > 0);
+        let (page, strip) = if lost.is_some() && kept.is_none() {
             (offline, None)
         } else {
             (None, offline)
         };
+        let reason = kept.filter(|_| strip.is_none()).map(|error| {
+            div()
+                .id("lost")
+                .flex_none()
+                .max_h(px(120.))
+                .overflow_y_scroll()
+                .px(px(10.))
+                .py(px(8.))
+                .border_t_1()
+                .border_color(palette.line)
+                .bg(palette.panel)
+                .text_color(palette.error)
+                .child(headline(error))
+        });
         let has_columns = pane.grid.read(cx).delegate().has_columns();
         let body = match &pane.state {
             _ if self.view == View::Messages => self.output_view(cx).into_any_element(),
@@ -1595,7 +1614,7 @@ impl QueryTab {
             RunState::Finished {
                 end: End::Failed(error),
                 ..
-            } => self.error(pane, error, palette, cx).into_any_element(),
+            } if kept.is_none() => self.error(pane, error, palette, cx).into_any_element(),
             _ if self.view == View::Text => self.output_view(cx).into_any_element(),
             _ if has_columns => GridView(pane.grid.clone()).into_any_element(),
             _ => div().into_any_element(),
@@ -1608,6 +1627,7 @@ impl QueryTab {
             .child(div().flex_1().min_h_0().child(body))
             .children(self.strip(pane, palette, cx))
             .children(strip.map(|offline| offline.strip(cx)))
+            .children(reason)
             .into_any_element()
     }
 

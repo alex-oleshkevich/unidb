@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use gpui_kit::Task;
 use tokio::sync::Mutex;
 
 use super::Runtime;
@@ -33,6 +34,21 @@ impl SharedReader {
         let session = open(runtime, connection, login, Access::ReadOnly, None).await?;
 
         Ok(shared.insert(Rc::new(session)).clone())
+    }
+
+    // A server that went away without a word leaves a session that never answers
+    pub async fn drop_silent(&self, patience: Task<()>) {
+        let Some(session) = self.0.lock().await.clone() else {
+            return;
+        };
+
+        let mut run = session.run_closed("select 1", 1);
+        let answer = async { while run.next().await.is_some() {} };
+        tokio::select! {
+            biased;
+            () = answer => {}
+            () = patience => self.forget(&session).await,
+        }
     }
 
     // Another caller may have connected again already

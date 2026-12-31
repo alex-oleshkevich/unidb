@@ -69,6 +69,8 @@ const MESSAGE_CHARS: usize = 500;
 const PATH_CHARS: usize = 28;
 const ROW_HEIGHT: f32 = 26.;
 const SAVE_LAYOUT: Duration = Duration::from_secs(1);
+// How long a session that worked before may take to answer
+const SILENCE: Duration = Duration::from_secs(5);
 const MAX_PROJECTS: usize = 50;
 const QUERIES_MAX_HEIGHT: f32 = 220.;
 // Narrower than this the tree gives its place to the right panel
@@ -96,6 +98,8 @@ pub struct Entry {
     pub settings: Entity<Settings>,
     // Why the server could not be reached the last time, also while it is tried again
     pub offline: Option<DbError>,
+    // A tab got an answer while the tree was still asking
+    is_reached: bool,
     approval: Option<Approval>,
 }
 
@@ -116,6 +120,7 @@ impl Entry {
             shared: Rc::new(RefCell::new(None)),
             reader: SharedReader::default(),
             offline: None,
+            is_reached: false,
             approval,
         }
     }
@@ -626,6 +631,7 @@ impl Shell {
         let entry = &mut self.entries[index];
         let had_session = matches!(entry.schema, Schema::Loaded { .. });
         entry.schema = Schema::Loading;
+        entry.is_reached = false;
         let connection = entry.connection.clone();
         let engine = connection.target.engine();
         let login = entry.login.clone();
@@ -642,6 +648,8 @@ impl Shell {
                 }
                 loaded.map(Arc::new)
             };
+            let patience = cx.background_executor().timer(SILENCE);
+            reader.drop_silent(patience).await;
             let mut loaded = load().await;
             // The session was open before, and the server may have closed it since
             if had_session && matches!(&loaded, Err(error) if error.connection_lost) {
@@ -671,6 +679,7 @@ impl Shell {
                 {
                     entry.offline = Some(error.clone());
                 }
+                let is_outdated = entry.offline.is_some() && entry.is_reached;
                 if matches!(entry.schema, Schema::Loaded { .. }) && entry.approval.is_none() {
                     let access = entry.access;
                     this.approve(index, access, cx);
@@ -709,6 +718,9 @@ impl Shell {
                 }
                 // The load above can have changed the name's case
                 this.mark_table(cx);
+                if is_outdated {
+                    this.refresh(index, window, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -974,8 +986,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = self.index_of(connection_id);
-        if index.is_some_and(|index| self.entries[index].offline.is_some() == is_reached) {
+        let Some(index) = self.index_of(connection_id) else {
+            return;
+        };
+
+        let entry = &mut self.entries[index];
+        entry.is_reached |= is_reached;
+        if entry.offline.is_some() == is_reached {
             self.load_tree(connection_id, window, cx);
         }
     }

@@ -18,9 +18,9 @@ use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use unidb::app::{self, CloseWindow, Opened, OpenedProject, ShowValue, updates};
-use unidb::db::Password;
+use unidb::db::{Access, Password};
 use unidb::layout::SavedTab;
-use unidb::local::{Claim, Local};
+use unidb::local::{Approval, Claim, Local};
 use unidb::project::{ConnectionKind, Project};
 use unidb::secrets::{Keyring, SecretError};
 use unidb::settings::{Setting, Value};
@@ -264,13 +264,17 @@ impl Opening {
     }
 
     fn filter(&self, condition: &str, cx: &mut TestAppContext) {
+        self.type_filter(condition, cx);
+        self.press("enter", cx);
+    }
+
+    fn type_filter(&self, condition: &str, cx: &mut TestAppContext) {
         self.with(cx, |window, cx| {
             let field = window.find_by_label("WHERE").bounds().center();
             click_at(window, field, MouseButton::Left, cx);
         });
         self.press("secondary-a", cx);
         self.paste(condition, cx);
-        self.press("enter", cx);
     }
 
     // What the open table would send after a restart
@@ -353,6 +357,24 @@ impl Opening {
         cx.write_to_clipboard(ClipboardItem::new_string(address.to_string()));
         self.with(cx, |window, cx| window.press("secondary-v", cx));
     }
+}
+
+// The user has allowed writes on the connection before
+fn open_writable(cx: &mut TestAppContext) -> Opening {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("unidb.toml"), SQLITE_FILE).unwrap();
+    fs::create_dir(root.path().join("queries")).unwrap();
+    let opened = opened_at(root.path(), data.path());
+    let project = opened.project.as_ref().unwrap();
+    let approval = Approval::new(&opened.connections[0], Access::Write);
+    project
+        .local
+        .update(|state| state.approve(&project.known.project_id, "till", approval))
+        .unwrap();
+    let opened = opened_at(root.path(), data.path());
+
+    show(opened, root, data, Runtime::new().unwrap(), cx)
 }
 
 // The table "items" in a tab; the project has the query "a.sql"
@@ -1435,12 +1457,12 @@ fn runs_every_statement_of_a_long_script(cx: &mut TestAppContext) {
 
 // A connection that is away says why and offers the way back, and it runs nothing by itself.
 // GIVEN a project whose SQLite file is not there
-// WHEN a statement is run, the file comes back, and Reconnect is clicked
+// WHEN a statement that may write is run, the file comes back, and Reconnect is clicked
 // THEN the tab offers Reconnect and Edit connection until the file is read
-// AND the statement has not run
+// AND the statement runs only when the user runs it again
 #[gpui_kit::test]
 fn a_lost_connection_comes_back_by_a_click(cx: &mut TestAppContext) {
-    let opening = open(SQLITE_FILE, cx);
+    let opening = open_writable(cx);
     let file = opening.root.path().join("till.db");
     opening.with(cx, |window, cx| {
         window.input("create table ran (id integer)", cx);
@@ -1459,10 +1481,46 @@ fn a_lost_connection_comes_back_by_a_click(cx: &mut TestAppContext) {
     wait_until("still offline", || {
         !opening.sees("Reconnect", cx) && !opening.sees("Connecting…", cx)
     });
-    let tables: i64 = database
-        .query_row("select count(*) from sqlite_schema", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(tables, 1);
+    let tables = || -> i64 {
+        database
+            .query_row("select count(*) from sqlite_schema", [], |row| row.get(0))
+            .unwrap()
+    };
+    // Time for a run nobody asked for
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(500) {
+        opening.with(cx, |_, _| {});
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(tables(), 1);
+    opening.press("secondary-enter", cx);
+    wait_until("the user can not run it", || {
+        opening.with(cx, |_, _| {});
+        tables() == 2
+    });
+}
+
+// What was asked for when the server went away is read when it is back, and nothing else is.
+// GIVEN the table "items" in a tab, and its file unreadable
+// WHEN "id = 1" is sent, "id = 2" is typed but not sent, and the connection comes back
+// THEN the tab reads the rows of "id = 1"
+#[gpui_kit::test]
+fn a_lost_page_is_read_when_the_server_is_back(cx: &mut TestAppContext) {
+    let opening = open_table(cx);
+    let file = opening.root.path().join("till.db");
+    let content = fs::read(&file).unwrap();
+    fs::write(&file, "x".repeat(content.len())).unwrap();
+    opening.filter("id = 1", cx);
+    wait_until("no way back", || opening.sees("Reconnect", cx));
+    opening.type_filter("id = 2", cx);
+
+    fs::write(&file, content).unwrap();
+    opening.with(cx, |window, cx| window.click("reconnect", cx));
+
+    wait_until("still away", || {
+        !opening.sees("Reconnect", cx) && !opening.sees("Connecting…", cx)
+    });
+    assert_eq!(opening.saved_filter(cx), "id = 1");
 }
 
 // A wrong address is corrected from the tab that could not use it.

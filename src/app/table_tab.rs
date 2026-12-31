@@ -67,7 +67,8 @@ enum Load {
     Failed {
         message: SharedString,
         fix: Option<(Page, Mistake)>,
-        is_lost: bool,
+        // What the server was asked for when it was away
+        lost: Option<Page>,
     },
     Stopped,
 }
@@ -301,7 +302,7 @@ impl TableTab {
         row: usize,
         column: usize,
         cx: &App,
-    ) -> Option<impl Future<Output = Result<(Value, usize), String>> + use<>> {
+    ) -> Option<impl Future<Output = Result<(Value, usize), DbError>> + use<>> {
         let engine = self.connection.target.engine();
         let grid = self.grid.read(cx).delegate();
         let cells = grid.row(row)?;
@@ -318,24 +319,24 @@ impl TableTab {
 
         Some(async move {
             let run = |session: &Session| session.run_value(sql);
-            let (_, rows) = read(reader, runtime, connection, login, run)
-                .await
-                .map_err(|error| error.message)?;
+            let (_, rows) = read(reader, runtime, connection, login, run).await?;
             if rows.len() > 1 {
-                return Err("Another row looks the same, so the rest is not shown".into());
+                return Err(DbError::new(
+                    "Another row looks the same, so the rest is not shown",
+                ));
             }
             let row = rows.into_iter().next();
             let [value, len] = row
                 .and_then(|row| <[Value; 2]>::try_from(row).ok())
                 .filter(|[value, _]| is_same(&head, value))
-                .ok_or("The row has changed since it was read")?;
+                .ok_or_else(|| DbError::new("The row has changed since it was read"))?;
             let len = match (&len, &value) {
                 (Value::Number(len), _) => len.parse().ok(),
                 (_, Value::Text(text)) => Some(text.len()),
                 (_, Value::CutText { len, .. } | Value::Bytes { len, .. }) => Some(*len),
                 _ => None,
             };
-            let len = len.ok_or("The server did not tell the length")?;
+            let len = len.ok_or_else(|| DbError::new("The server did not tell the length"))?;
 
             Ok((value, len))
         })
@@ -362,6 +363,12 @@ impl TableTab {
     pub fn connect_to(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(shown) = self.shown.take() {
             self.first = shown.page;
+        }
+        if let Load::Failed {
+            lost: Some(page), ..
+        } = &self.load
+        {
+            self.first = page.clone();
         }
         // A condition written for one server is not sent to another
         if self.connection.target != entry.connection.target {
@@ -412,23 +419,20 @@ impl TableTab {
 
     pub fn fail_first(&mut self, error: &DbError, cx: &mut Context<Self>) {
         if matches!(self.load, Load::Idle) {
-            self.fail(error.message.clone(), error.connection_lost, cx);
+            let lost = error.connection_lost.then(|| self.first.clone());
+            self.fail(error.message.clone(), lost, cx);
         }
     }
 
     // What failed because the server was away can be read now
     pub fn back_online(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.load, Load::Failed { is_lost: true, .. }) {
-            return;
+        if let Load::Failed { lost, .. } = &mut self.load
+            && let Some(page) = lost.take()
+        {
+            self.first = page;
+            self.load = Load::Idle;
+            cx.notify();
         }
-
-        self.load = if self.shown.is_some() {
-            Load::Ready
-        } else {
-            self.first = self.page(0, cx);
-            Load::Idle
-        };
-        cx.notify();
     }
 
     fn offline(&self, cx: &App) -> Option<Offline> {
@@ -439,7 +443,7 @@ impl TableTab {
             .ok()?
     }
 
-    fn recheck(&self, is_reached: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn recheck(&self, is_reached: bool, window: &mut Window, cx: &mut Context<Self>) {
         let shell = self.shell.clone();
         let connection_id = self.connection.connection_id.clone();
         window.defer(cx, move |window, cx| {
@@ -533,7 +537,8 @@ impl TableTab {
                 cx.notify();
             });
         }
-        self.fail(error.message, error.connection_lost, cx);
+        let lost = error.connection_lost.then(|| page.clone());
+        self.fail(error.message, lost, cx);
         if let Load::Failed { fix, .. } = &mut self.load {
             *fix = found
                 .filter(|found| found.column.is_some())
@@ -713,7 +718,7 @@ impl TableTab {
                 "The tree has no table {}.{}",
                 self.table.schema, self.table.name
             );
-            self.fail(message, false, cx);
+            self.fail(message, None, cx);
             return;
         };
         self.table = table;
@@ -722,7 +727,7 @@ impl TableTab {
         let sql = match PageSql::new(&self.table, engine, &page) {
             Ok(sql) => sql,
             Err(error) => {
-                self.fail(error.to_string(), false, cx);
+                self.fail(error.to_string(), None, cx);
                 return;
             }
         };
@@ -785,12 +790,12 @@ impl TableTab {
         cx.notify();
     }
 
-    fn fail(&mut self, message: String, is_lost: bool, cx: &mut Context<Self>) {
+    fn fail(&mut self, message: String, lost: Option<Page>, cx: &mut Context<Self>) {
         let message: String = message.chars().take(MESSAGE_CHARS).collect();
         self.load = Load::Failed {
             message: message.into(),
             fix: None,
-            is_lost,
+            lost,
         };
         cx.notify();
     }
@@ -1285,7 +1290,7 @@ impl Render for TableTab {
         let has_rows = self.grid.read(cx).delegate().has_columns();
         let strip = match &self.load {
             // The strip of the connection says it
-            Load::Failed { is_lost: true, .. } if offline.is_some() => None,
+            Load::Failed { lost: Some(_), .. } if offline.is_some() => None,
             Load::Failed { message, .. } if self.shown.is_some() => Some(message.clone()),
             _ => None,
         };
