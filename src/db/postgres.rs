@@ -171,9 +171,12 @@ impl Postgres {
                 Ok(SimpleQueryMessage::Row(row)) => {
                     let cells = (0..row.len())
                         .map(|index| match row.try_get(index) {
-                            Ok(Some(value)) => cell(value, kinds[index], sink.cell_bytes),
+                            Ok(Some(value)) => cell(value, kinds[index], sink),
                             Ok(None) => Cell::Null,
-                            Err(error) => Cell::text(&error.to_string(), sink.cell_bytes),
+                            Err(error) => {
+                                let message = error.to_string();
+                                Cell::text(&message, sink.cap(message.len()))
+                            }
                         })
                         .collect();
                     let was_stopped = sink.stopped();
@@ -221,7 +224,14 @@ fn kind(column_type: &Type) -> Kind {
     }
 }
 
-fn cell(value: &str, kind: Kind, cap: usize) -> Cell {
+fn cell(value: &str, kind: Kind, sink: &mut Sink) -> Cell {
+    // The usual form of a bytea takes two digits for each byte
+    let len = match value.strip_prefix("\\x") {
+        Some(digits) if kind == Kind::Bytes => digits.len() / 2,
+        _ => value.len(),
+    };
+    let cap = sink.cap(len);
+
     match kind {
         Kind::Text => return Cell::text(value, cap),
         Kind::Number => return Cell::number(value, cap),

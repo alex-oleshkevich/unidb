@@ -104,7 +104,7 @@ impl ResultPane {
     }
 }
 
-fn count(rows: usize) -> String {
+pub fn count(rows: usize) -> String {
     if rows == 1 {
         "1 row".to_string()
     } else {

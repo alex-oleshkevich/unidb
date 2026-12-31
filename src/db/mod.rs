@@ -21,6 +21,8 @@ use run::Sink;
 
 pub const MAX_CELL_BYTES: usize = 64 * 1024;
 pub const MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
+// A result can not be read again, so its long values stay whole while they fit in here
+const MAX_RESULT_LONG_BYTES: usize = 256 * 1024 * 1024;
 
 const MAX_MESSAGE_CHARS: usize = 2_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -193,21 +195,39 @@ impl Session {
     }
 
     pub fn run(&self, sql: impl Into<String>, limit: usize) -> Run {
-        self.start(sql.into(), limit, run::HOLD, MAX_CELL_BYTES)
+        let spare = MAX_RESULT_LONG_BYTES;
+        self.start(sql.into(), limit, run::HOLD, MAX_CELL_BYTES, spare)
     }
 
     // Closes the result at the limit, so that the next statement does not wait
     pub fn run_closed(&self, sql: impl Into<String>, limit: usize) -> Run {
-        self.start(sql.into(), limit, Duration::ZERO, MAX_CELL_BYTES)
+        let spare = MAX_RESULT_LONG_BYTES;
+        self.start(sql.into(), limit, Duration::ZERO, MAX_CELL_BYTES, spare)
+    }
+
+    // Long values come cut: a table reads one again when it is looked at
+    pub fn run_page(&self, sql: impl Into<String>, limit: usize) -> Run {
+        self.start(sql.into(), limit, Duration::ZERO, MAX_CELL_BYTES, 0)
+    }
+
+    pub fn run_export(&self, sql: impl Into<String>) -> Run {
+        self.start(sql.into(), usize::MAX, Duration::ZERO, MAX_VALUE_BYTES, 0)
     }
 
     // Cells as long as the value panel shows; a second row tells that the first is not the only one
     pub fn run_value(&self, sql: impl Into<String>) -> Run {
-        self.start(sql.into(), 2, Duration::ZERO, MAX_VALUE_BYTES)
+        self.start(sql.into(), 2, Duration::ZERO, MAX_VALUE_BYTES, 0)
     }
 
-    fn start(&self, sql: String, limit: usize, hold: Duration, cell_bytes: usize) -> Run {
-        let (run, sink, cancelled) = run::channel(limit, hold, cell_bytes);
+    fn start(
+        &self,
+        sql: String,
+        limit: usize,
+        hold: Duration,
+        cell_bytes: usize,
+        spare_bytes: usize,
+    ) -> Run {
+        let (run, sink, cancelled) = run::channel(limit, hold, cell_bytes, spare_bytes);
         let job = Job {
             sql,
             sink,

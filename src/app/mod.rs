@@ -3,6 +3,7 @@ mod connection_form;
 mod controls;
 mod dialogs;
 mod draft;
+mod exporter;
 mod finder;
 mod fragment;
 mod frame_stats;
@@ -67,6 +68,11 @@ gpui_kit::actions!(
         CloseForm,
         CloseTab,
         CopyCell,
+        MarkUp,
+        MarkDown,
+        MarkLeft,
+        MarkRight,
+        MarkAll,
         NextPage,
         PreviousPage,
         ReloadRows,
@@ -318,6 +324,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-space", ShowCompletions, Some("Table > Input")),
         KeyBinding::new(main_key!("c"), CopyCell, Some("Query > DataTable")),
         KeyBinding::new(main_key!("c"), CopyCell, Some("Table > DataTable")),
+        KeyBinding::new("shift-up", MarkUp, Some("DataTable")),
+        KeyBinding::new("shift-down", MarkDown, Some("DataTable")),
+        KeyBinding::new("shift-left", MarkLeft, Some("DataTable")),
+        KeyBinding::new("shift-right", MarkRight, Some("DataTable")),
+        KeyBinding::new(main_key!("a"), MarkAll, Some("DataTable")),
         KeyBinding::new("alt-pagedown", NextPage, Some("Table")),
         KeyBinding::new("alt-pageup", PreviousPage, Some("Table")),
         KeyBinding::new("f5", ReloadRows, Some("Table")),

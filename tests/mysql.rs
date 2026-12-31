@@ -241,3 +241,21 @@ async fn leaves_the_session_to_the_next_statement() {
     );
     assert_eq!(all(&writer, "select row_count()").await.texts(), [["1"]]);
 }
+
+// A long value of a query is read whole at once, for the query does not run again.
+// GIVEN a text and a binary value of 200,000 bytes each
+// WHEN both are selected in a SQL tab
+// THEN both are whole
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_query_keeps_long_values() {
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    let sql = "select repeat('x', 200000), cast(repeat('x', 200000) as binary)";
+
+    let seen = finish(&mut session.run(sql, 10)).await;
+
+    let [Cell::Text(text), Cell::Bytes { head, len }] = &seen.rows[0][..] else {
+        panic!("{:?}", seen.end);
+    };
+    assert_eq!((text.len(), head.len(), *len), (200_000, 200_000, 200_000));
+}

@@ -305,7 +305,7 @@ async fn cut_values_of(
         .table(engine, &catalog.current_schema, name)
         .unwrap();
     let page = PageSql::new(table, engine, &Page::default()).unwrap();
-    let seen = all(session, &page.text).await;
+    let seen = finish(&mut session.run_page(&page.text, 1_000)).await;
     assert!(seen.is_complete(), "{name}: {:?}", seen.end);
     let width = seen.columns.len() - identity(table, engine).len();
 

@@ -4,7 +4,7 @@ use common::{all, finish, to_limit};
 use tempfile::TempDir;
 use unidb::catalog::Catalog;
 use unidb::completion::table_fix;
-use unidb::db::{Access, Cell, End, Engine, Session, Target};
+use unidb::db::{Access, Cell, End, Engine, MAX_VALUE_BYTES, Session, Target};
 
 async fn shop(access: Access) -> (TempDir, Session) {
     let dir = tempfile::tempdir().unwrap();
@@ -270,4 +270,48 @@ async fn names_the_table_of_the_schema_it_missed() {
     let fix = table_fix(sql, seen.error(), Engine::Sqlite, &catalog, &current).unwrap();
 
     assert_eq!((fix.range, fix.insert.as_str()), (33..39, "orders"));
+}
+
+// A long value of a query is read whole at once, for the query does not run again.
+// GIVEN a text of 200,000 characters and one of 9 MB
+// WHEN both are selected in a SQL tab
+// THEN the first is whole
+// AND of the second the first 8 MB are kept with its full length
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_keeps_long_values() {
+    let (_dir, session) = shop(Access::ReadOnly).await;
+    let sql = "select printf('%.200000c', 'x'), printf('%.9437184c', 'y')";
+
+    let seen = finish(&mut session.run(sql, 10)).await;
+
+    let [Cell::Text(whole), Cell::CutText { head, len }] = &seen.rows[0][..] else {
+        panic!("a whole value and a cut one");
+    };
+    assert_eq!(whole.len(), 200_000);
+    assert_eq!((head.len(), *len), (MAX_VALUE_BYTES, 9_437_184));
+}
+
+// Long values of one result can not take all the memory.
+// GIVEN 60 texts of 6 MB each
+// WHEN they are selected in a SQL tab
+// THEN the first are whole, the last are cut, and together they take at most 300 MB
+#[tokio::test(flavor = "multi_thread")]
+async fn long_values_have_a_limit() {
+    let (_dir, session) = shop(Access::ReadOnly).await;
+    let sql = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 60)
+               select printf('%.6291456c', 'x') from n";
+
+    let seen = finish(&mut session.run(sql, 100)).await;
+
+    let kept: usize = seen
+        .rows
+        .iter()
+        .map(|row| match &row[0] {
+            Cell::Text(text) | Cell::CutText { head: text, .. } => text.len(),
+            other => panic!("{other:?}"),
+        })
+        .sum();
+    assert!(matches!(seen.rows[0][0], Cell::Text(_)));
+    assert!(matches!(seen.rows[59][0], Cell::CutText { .. }));
+    assert!(kept < 300 * 1024 * 1024, "{kept}");
 }

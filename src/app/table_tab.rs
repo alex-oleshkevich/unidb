@@ -22,9 +22,10 @@ use gpui_kit::{
 use rever_ui::{Palette, icon_button};
 
 use super::cell_menu::{
-    CellMenu, copies, copy_items, copy_selected, focus_rows, follow, open_value, reselect,
+    CellMenu, copy_items, copy_marked, focus_rows, follow, open_value, reselect, select_clicked,
 };
 use super::controls::{menu_item, normal, segments, small};
+use super::exporter::{Asked, Exporter, Scope, Wanted};
 use super::fragment::highlighter;
 use super::grid::{Grid, GridEvent, GridView, Header, grid_state, short};
 use super::query_tab::{CLOCK, mark};
@@ -81,6 +82,7 @@ pub struct TableTab {
     reader: SharedReader,
     shell: WeakEntity<Shell>,
     pub grid: Entity<TableState<Grid>>,
+    exporter: Entity<Exporter>,
     // The foreign keys of this table in the catalog they come from
     links: Option<(Arc<Catalog>, Vec<Link>)>,
     filter: Entity<EditorState>,
@@ -128,6 +130,13 @@ impl TableTab {
             field
         });
         let [filter, order] = fields;
+        let exporter = cx.new(|cx| {
+            let engine = entry.connection.target.engine();
+            let scopes = &[Scope::Filtered, Scope::Loaded, Scope::Marked];
+            Exporter::new(engine, table.name.clone(), scopes, window, cx)
+        });
+        cx.subscribe(&exporter, Self::export).detach();
+        cx.observe(&exporter, |_, _, cx| cx.notify()).detach();
 
         Self {
             table,
@@ -139,6 +148,7 @@ impl TableTab {
             reader: entry.reader.clone(),
             shell,
             grid,
+            exporter,
             links: None,
             filter,
             order,
@@ -280,6 +290,9 @@ impl TableTab {
             }
         }
         self.connection = entry.connection.clone();
+        let engine = self.connection.target.engine();
+        self.exporter
+            .update(cx, |exporter, _| exporter.engine = engine);
         self.access = entry.access;
         self.login = entry.login.clone();
         self.needs_approval = entry.is_changed();
@@ -322,6 +335,7 @@ impl TableTab {
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.load, Load::Running { .. }) {
+            self.exporter.update(cx, Exporter::stop);
             return;
         }
 
@@ -572,7 +586,7 @@ impl TableTab {
         let login = self.login.clone();
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
             let text = sql.text.clone();
-            let run = |session: &Session| session.run_closed(text, PAGE_ROWS + 1);
+            let run = |session: &Session| session.run_page(text, PAGE_ROWS + 1);
             let result = read(reader, runtime, connection, login, run).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok((columns, rows)) => {
@@ -702,7 +716,7 @@ impl TableTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        follow(grid, event, cx);
+        follow(grid, event, window, cx);
         if let TableEvent::RightClickedCell(row, column) = event {
             self.open_menu(Some(*row), *column, window, cx);
         }
@@ -731,18 +745,18 @@ impl TableTab {
     ) {
         let table = self.grid.clone();
         if let Some(row) = row {
-            table.update(cx, |grid, cx| grid.set_selected_cell(row, column, cx));
+            select_clicked(&table, row, column, cx);
         }
         let grid = table.read(cx).delegate();
         let Some(name) = grid.column_name(column).map(str::to_string) else {
             return;
         };
-        let copies = row.map(|row| copies(grid, row, column));
         let is_pinned = grid.is_pinned(column);
         let engine = self.connection.target.engine();
         let this = cx.weak_entity();
+        let exporter = self.exporter.clone();
 
-        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+        let menu = PopupMenu::build(window, cx, |menu, _, cx| {
             let act = |label: &'static str, change: fn(&mut Grid, &str)| {
                 let this = this.clone();
                 let name = name.clone();
@@ -764,8 +778,8 @@ impl TableTab {
             };
             let ascending = next_order("", &name, engine);
             let descending = next_order(&ascending, &name, engine);
-            let menu = match copies {
-                Some(copies) => copy_items(open_value(menu), copies),
+            let menu = match row {
+                Some(row) => copy_items(open_value(menu), &table, &exporter, row, column, cx),
                 None => {
                     let name = name.clone();
                     menu.item(menu_item("Copy column name").on_click(move |_, _, cx| {
@@ -804,7 +818,39 @@ impl TableTab {
         ));
     }
 
+    fn export(&mut self, exporter: Entity<Exporter>, asked: &Asked, cx: &mut Context<Self>) {
+        let grid = self.grid.read(cx).delegate();
+        let (columns, order, rows) = match asked.scope {
+            Scope::Filtered => grid.snapshot(0),
+            Scope::Loaded => grid.snapshot(usize::MAX),
+            Scope::Marked => grid.marked_rows(false),
+        };
+        let wanted = match (asked.scope, &self.shown) {
+            (Scope::Filtered, Some(shown)) => {
+                let engine = self.connection.target.engine();
+                // Text typed since the rows were read is not on the screen yet
+                match PageSql::all(&shown.table, engine, &shown.page) {
+                    Ok(sql) => Wanted::Table {
+                        connection: Box::new(self.connection.clone()),
+                        login: self.login.clone(),
+                        sql: sql.text,
+                    },
+                    Err(error) => {
+                        exporter.update(cx, |exporter, cx| exporter.fail(&error.to_string(), cx));
+                        return;
+                    }
+                }
+            }
+            _ => Wanted::Rows(rows),
+        };
+
+        exporter.update(cx, |exporter, cx| {
+            exporter.start(asked.goal, columns, order, wanted, cx);
+        });
+    }
+
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.exporter.update(cx, Exporter::close);
         if let Some(menu) = self.menu.take() {
             menu.close(window, cx);
             self.set_menu_open(false, cx);
@@ -833,6 +879,7 @@ impl TableTab {
     fn toolbar(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let is_slow =
             matches!(self.load, Load::Running { since, .. } if since.elapsed() >= STOP_AFTER);
+        let can_export = self.shown.is_some() && self.grid.read(cx).delegate().has_columns();
         let grid = self.grid.clone();
         let this = cx.weak_entity();
         let columns_menu = icon_button("columns", Lucide::Columns3, false, cx)
@@ -883,6 +930,10 @@ impl TableTab {
                     .on_click(cx.listener(|this, _, window, cx| this.turn(true, window, cx))),
             )
             .child(columns_menu)
+            .child(
+                self.exporter
+                    .update(cx, |exporter, cx| exporter.controls(can_export, cx)),
+            )
             .child(
                 icon_button("reload", Lucide::RefreshCw, false, cx)
                     .tooltip_with_action("Reload", &ReloadRows, Some("Table"))
@@ -1066,7 +1117,9 @@ impl Render for TableTab {
             .size_full()
             .key_context("Table")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &CopyCell, _, cx| copy_selected(&this.grid, cx)))
+            .on_action(cx.listener(|this, _: &CopyCell, _, cx| {
+                copy_marked(&this.grid, &this.exporter, cx);
+            }))
             .on_action(cx.listener(|this, _: &NextPage, window, cx| this.turn(true, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousPage, window, cx| {
                 this.turn(false, window, cx);
@@ -1075,6 +1128,7 @@ impl Render for TableTab {
             .child(self.toolbar(palette, cx))
             .child(self.fields(palette, window, cx))
             .child(div().flex_1().min_h_0().child(self.body(palette, cx)))
+            .children(self.exporter.update(cx, |exporter, cx| exporter.strip(cx)))
             .children(strip.map(|message| {
                 h_flex()
                     .id("table-error")
