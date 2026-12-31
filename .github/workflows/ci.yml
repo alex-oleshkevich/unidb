@@ -21,10 +21,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Free Macs are few: only a release tag and the pull request before it get one.
+        # Free Macs are few: only a release tag gets one.
         # Xcode 26 images ship without the Metal compiler that GPUI's build needs, so it is macos-15.
         include: >-
-          ${{ fromJSON((github.ref_type == 'tag' || startsWith(github.head_ref, 't3/release-'))
+          ${{ fromJSON(github.ref_type == 'tag'
           && '[{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu"},{"runner":"macos-15","target":"aarch64-apple-darwin"}]'
           || '[{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu"}]') }}
     steps:
