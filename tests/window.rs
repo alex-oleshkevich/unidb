@@ -698,7 +698,7 @@ fn open_changed_query(cx: &mut TestAppContext) -> (Opening, PathBuf) {
     opening.press("secondary-p", cx);
     opening.with(cx, |window, cx| window.input("a.sql", cx));
     opening.press("enter", cx);
-    opening.press("secondary-end", cx);
+    opening.press("end", cx);
     opening.with(cx, |window, cx| window.input("2", cx));
 
     (opening, path)
@@ -1931,7 +1931,7 @@ fn turning_the_restore_on_brings_unsaved_text_back(cx: &mut TestAppContext) {
 
 // While text is edited, one key can not do both.
 // GIVEN the page Keys
-// WHEN New query is given Ctrl+], which indents in the editor
+// WHEN New query is given Ctrl+] (Cmd+] on macOS), which indents in the editor
 // THEN it is refused with the reason, and Ctrl+T still opens a query
 #[gpui_kit::test]
 fn a_key_of_the_editor_is_refused(cx: &mut TestAppContext) {
@@ -1939,7 +1939,7 @@ fn a_key_of_the_editor_is_refused(cx: &mut TestAppContext) {
     let settings = opening.settings(cx);
     settings.click("Keys", cx);
     settings.click("new_query", cx);
-    settings.with(cx, |window, cx| window.press("ctrl-]", cx));
+    settings.with(cx, |window, cx| window.press("secondary-]", cx));
     cx.run_until_parked();
 
     let state = Local::at(opening.data.path()).read().unwrap();
