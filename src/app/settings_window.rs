@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::assets::IconName as Lucide;
@@ -25,8 +24,9 @@ use super::keys::{self, COMMANDS, Command};
 use super::preferences::{self, Preferences};
 use super::window_controls::window_controls;
 use super::{APP_ID, CloseWindow, Runtime, theme};
+use crate::local::State;
 use crate::project::{Project, described};
-use crate::secrets::{Keyring, SecretError};
+use crate::secrets::{self, SecretError};
 use crate::settings::{
     Control, Layer, MAX_TEXT_CHARS, Origin, Page, SPECS, Setting, Settings, Spec, Value, matches,
     search,
@@ -593,13 +593,11 @@ impl SettingsWindow {
 
     fn read_passwords(&mut self, cx: &mut Context<Self>) {
         self.passwords = Passwords::Reading;
-        let keyring = cx.global::<Runtime>().keyring.clone();
+        let runtime = cx.global::<Runtime>().clone();
         let local = cx.global::<Preferences>().local();
         let work = cx.background_spawn(async move {
-            let roots = local
-                .and_then(|local| local.read().ok())
-                .map(|state| state.projects.into_iter().map(|known| known.root));
-            stored(&*keyring, roots.into_iter().flatten().take(MAX_PROJECTS))
+            let state = local.and_then(|local| local.read().ok());
+            stored(&runtime, &state.unwrap_or_default())
         });
         self._passwords = Some(cx.spawn(async move |this, cx| {
             let found = work.await;
@@ -911,16 +909,21 @@ fn keys_place(command: &Command) -> usize {
 }
 
 // An entry is named after the connection that uses it; one of a gone project by itself
-fn stored(
-    keyring: &dyn Keyring,
-    roots: impl Iterator<Item = PathBuf>,
-) -> Result<Vec<Stored>, SecretError> {
-    let accounts = keyring.accounts()?;
+fn stored(runtime: &Runtime, state: &State) -> Result<Vec<Stored>, SecretError> {
+    let accounts = runtime.keyring.accounts()?;
     let mut names: HashMap<String, String> = HashMap::new();
-    for project in roots.filter_map(|root| Project::open(&root).ok()) {
+    for known in state.projects.iter().take(MAX_PROJECTS) {
+        let Ok(project) = Project::open(&known.root) else {
+            continue;
+        };
         for connection in project.connections() {
+            let approval = state.approval(&known.project_id, &connection.connection_id);
+            let to = secrets::destination(connection, approval, &runtime.ssh, &runtime.tokio);
+            let Ok(to) = to else {
+                continue;
+            };
             names
-                .entry(connection.keyring_account())
+                .entry(connection.keyring_account(to.as_ref()))
                 .or_insert_with(|| short(&connection.name));
         }
     }

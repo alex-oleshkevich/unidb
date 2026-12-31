@@ -21,6 +21,7 @@ mod reader;
 mod result;
 mod settings_window;
 mod shell;
+mod ssh_question;
 mod suggest;
 mod tab;
 mod table_tab;
@@ -36,7 +37,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Instant;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use gpui_kit::{App, Global, px, size};
 use rever_ui::Metrics;
 
@@ -45,9 +46,10 @@ use crate::history::{self, History};
 use crate::layout::{Layout, LayoutFile};
 use crate::local::{AlreadyOpen, Approval, Claim, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
-use crate::secrets::{Keyring, Login, SecretError, SystemKeyring};
+use crate::secrets::{self, Keyring, Login, SecretError, SystemKeyring};
 use crate::settings::{Layer, Setting, Settings};
-pub use draft::Draft;
+use crate::ssh::{Destination, SignIn, Ssh, SshTool};
+pub use draft::{Draft, Place};
 use windows::Windows;
 pub use windows::open;
 
@@ -108,6 +110,7 @@ gpui_kit::actions!(
 pub struct Runtime {
     pub tokio: tokio::runtime::Handle,
     pub keyring: Arc<dyn Keyring>,
+    pub ssh: SshTool,
 }
 
 impl Global for Runtime {}
@@ -199,11 +202,19 @@ impl Opened {
         }
     }
 
-    pub fn quick(address: &str) -> Result<Self> {
+    pub fn quick(address: &str, ssh: Option<&str>) -> Result<Self> {
         let (mut connection, password) = connection_at(address)?;
+        if let Some(host) = ssh {
+            if connection.target.server().is_none() {
+                bail!("--ssh needs the address of a server");
+            }
+            connection.ssh = Some(Ssh::new(host, None, None, SignIn::Agent)?);
+            // Its localhost is another computer
+            connection.kind = ConnectionKind::Production;
+        }
         connection.target.hash_certificates();
         let local = Local::system()?;
-        let project_id = Local::id_of(&connection.target);
+        let project_id = Local::id_of(&connection);
 
         Ok(Self {
             name: connection.name.clone(),
@@ -269,6 +280,7 @@ fn connection_at(address: &str) -> Result<(Connection, Option<Password>)> {
         name,
         kind,
         target,
+        ssh: None,
     };
     Ok((connection, password))
 }
@@ -281,6 +293,7 @@ pub fn save_to_project(
     connection: &Connection,
     access: Access,
     login: &Login,
+    destination: Result<Option<Destination>, SecretError>,
 ) -> Result<Option<SecretError>> {
     Project::open(root)?.save_connection(connection.clone())?;
 
@@ -288,7 +301,10 @@ pub fn save_to_project(
     let approval = Approval::new(connection, access);
     local.update(|state| state.approve(&project_id, &connection.connection_id, approval))?;
 
-    Ok(store_login(keyring, connection, login).err())
+    let stored = destination
+        .and_then(|destination| store_login(keyring, connection, login, destination.as_ref()));
+
+    Ok(stored.err())
 }
 
 // The account names the kind, and the kind may have changed since the user signed in
@@ -296,17 +312,21 @@ fn store_login(
     keyring: &dyn Keyring,
     connection: &Connection,
     login: &Login,
+    destination: Option<&Destination>,
 ) -> Result<(), SecretError> {
-    let account = connection.keyring_account();
-    if connection.target.server().is_none()
-        || matches!(login, Login::Stored(stored) if *stored == account)
-    {
+    let secret = login.link.as_ref().and_then(|link| link.secret());
+    if let (Some(ssh), Some(destination), Some(secret)) = (&connection.ssh, destination, secret) {
+        keyring.set(&secrets::ssh_account(ssh, destination), &secret)?;
+    }
+
+    let account = connection.keyring_account(destination);
+    if connection.target.server().is_none() || login.is_stored_as(&account, destination) {
         return Ok(());
     }
 
-    let password = match (login, login.password(keyring)) {
+    let password = match (login.given(), login.password(keyring, destination)) {
         // Nothing was given, so nothing is lost
-        (Login::Stored(_), Err(SecretError::NoService)) => None,
+        (None, Err(SecretError::NoService)) => None,
         (_, password) => password?,
     };
     match password {
@@ -335,6 +355,7 @@ pub fn run(mut opened: Opened) -> Result<()> {
             let runtime = Runtime {
                 tokio: handle,
                 keyring: Arc::new(SystemKeyring),
+                ssh: SshTool::system(),
             };
             init(runtime, cx);
             match user {

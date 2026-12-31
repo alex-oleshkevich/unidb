@@ -27,6 +27,7 @@ use rever_ui::{
     Palette, Panel, Panels, PanelsChanged, Side, WorkbenchState, empty_state, icon_button,
     panel_head, picker, status_bar, text_button, title_bar, workbench,
 };
+use tokio::sync::{mpsc, oneshot};
 
 use super::clipboard::{Claim, copy as copy_text};
 use super::column_order::ColumnOrder;
@@ -42,6 +43,7 @@ use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popove
 use super::query_tab::{QueryTab, Source, file_title};
 use super::reader::{Heard, SharedReader};
 use super::settings_window::{self, OpenProject};
+use super::ssh_question::SshQuestion;
 use super::suggest::SharedCatalog;
 use super::tab::{OpenTab, table_icon};
 use super::table_tab::TableTab;
@@ -63,8 +65,9 @@ use crate::files;
 use crate::layout::{Layout, LayoutFile, LeftPanel, SavedPanel, SavedTab};
 use crate::local::{Approval, KnownProject, Local, State};
 use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, Project};
-use crate::secrets::Login;
+use crate::secrets::{self, Login, SecretError};
 use crate::settings::{Setting, Settings};
+use crate::ssh::{Asks, Question};
 use crate::value::Related;
 
 const MESSAGE_CHARS: usize = 500;
@@ -105,20 +108,22 @@ pub struct Entry {
     is_reached: bool,
     pub history: Entity<HistoryPanel>,
     approval: Option<Approval>,
+    // Tells the tree when the tunnel breaks, also while nobody uses it
+    _tunnel_watch: Option<Task<()>>,
 }
 
 impl Entry {
     fn new(
         connection: Connection,
-        password: Option<Password>,
         approval: Option<Approval>,
         access: Access,
         settings: Entity<Settings>,
         history: Entity<HistoryPanel>,
+        login: Login,
     ) -> Self {
         Self {
             settings,
-            login: Login::of(&connection, password),
+            login,
             connection,
             access,
             schema: Schema::Closed,
@@ -128,6 +133,7 @@ impl Entry {
             is_reached: false,
             history,
             approval,
+            _tunnel_watch: None,
         }
     }
 
@@ -183,6 +189,12 @@ struct Tight {
     tree_comes_back: bool,
 }
 
+struct Asked {
+    dialog: Entity<SshQuestion>,
+    focus_before: FocusHandle,
+    _subscription: Subscription,
+}
+
 pub struct Shell {
     name: SharedString,
     pub settings: Entity<Settings>,
@@ -194,6 +206,9 @@ pub struct Shell {
     project_menu: Entity<ProjectMenu>,
     overlay: Option<(Overlay, Subscription)>,
     focus_before: Option<FocusHandle>,
+    // Above everything else: `ssh` waits for the answer
+    question: Option<Asked>,
+    asks: Asks,
     // The login was refused while something else had the window
     waits_to_ask: bool,
     // The window closes once its scratchpad is written
@@ -329,7 +344,7 @@ impl Shell {
             .detach();
         // A closed question gives the focus back to a place that may be hidden by now
         cx.on_focus_lost(window, |this, window, cx| {
-            if this.overlay.is_none() && !window.has_active_prompt() {
+            if !this.has_dialog() && !window.has_active_prompt() {
                 this.focus_tab(window, cx);
                 window.defer(cx, |window, _| window.refresh());
             }
@@ -353,6 +368,8 @@ impl Shell {
         let history = cx.new(|cx| HistoryPanel::new(opened.history, window, cx));
         cx.subscribe_in(&history, window, Self::on_history_event)
             .detach();
+        let (asks, questions) = mpsc::unbounded_channel();
+        Self::answer_questions(questions, window, cx);
         let entries = opened
             .connections
             .into_iter()
@@ -369,13 +386,15 @@ impl Shell {
                         (Some(Approval::new(&connection, access)), access)
                     }
                 };
+                let password = opened.password.clone();
+                let login = Login::through(&connection, password, None, Some(asks.clone()));
                 Entry::new(
                     connection,
-                    opened.password.clone(),
                     approval,
                     access,
                     settings.clone(),
                     history.clone(),
+                    login,
                 )
             })
             .collect();
@@ -391,6 +410,8 @@ impl Shell {
             project_menu,
             overlay: None,
             focus_before: None,
+            question: None,
+            asks,
             waits_to_ask: false,
             is_closing: false,
             message: cx.global::<Preferences>().error.clone(),
@@ -707,7 +728,13 @@ impl Shell {
                     }
                 }
                 let is_outdated = entry.offline.is_some() && entry.is_reached;
-                if matches!(entry.schema, Schema::Loaded { .. }) && entry.approval.is_none() {
+                let is_loaded = matches!(entry.schema, Schema::Loaded { .. });
+                // A broken one would be looked at again and again
+                if is_loaded {
+                    this.watch_tunnel(index, window, cx);
+                }
+                let entry = &mut this.entries[index];
+                if is_loaded && entry.approval.is_none() {
                     let access = entry.access;
                     this.approve(index, access, cx);
                 }
@@ -753,6 +780,87 @@ impl Shell {
         .detach();
     }
 
+    // `ssh` asks one thing after another, whatever else is open
+    fn answer_questions(
+        mut questions: mpsc::UnboundedReceiver<Question>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(mut question) = questions.recv().await {
+                let (sender, answered) = oneshot::channel();
+                let shown = this.update_in(cx, |this, window, cx| {
+                    this.show_question(&question, sender, window, cx);
+                });
+                if shown.is_err() {
+                    return;
+                }
+
+                let answer = tokio::select! {
+                    answer = answered => answer.unwrap_or(None),
+                    () = question.withdrawn() => None,
+                };
+                question.answer(answer);
+                this.update_in(cx, |this, window, cx| this.close_question(window, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn show_question(
+        &mut self,
+        question: &Question,
+        answered: oneshot::Sender<Option<Password>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_menu(window, cx);
+        let focus_before = window.focused(cx).unwrap_or(self.focus.clone());
+        let dialog = cx.new(|cx| SshQuestion::new(question, window, cx));
+        let mut answered = Some(answered);
+        let subscription = cx.subscribe(&dialog, move |_, _, answer: &Option<Password>, _| {
+            if let Some(answered) = answered.take() {
+                let _ = answered.send(answer.clone());
+            }
+        });
+        self.question = Some(Asked {
+            dialog,
+            focus_before,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    fn close_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(question) = self.question.take() {
+            question.focus_before.focus(window, cx);
+        }
+        if self.overlay.is_none() {
+            self.ask_waiting(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn watch_tunnel(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = &mut self.entries[index];
+        let tunnel = entry.login.link.as_ref().and_then(|link| link.current());
+        let Some(broken) = tunnel.map(|tunnel| tunnel.wait_broken()) else {
+            return;
+        };
+
+        let connection_id = entry.connection.connection_id.clone();
+        entry._tunnel_watch = Some(cx.spawn_in(window, async move |this, cx| {
+            // The way stays broken, so looking again only finds the reason
+            if broken.await.is_some() {
+                this.update_in(cx, |this, window, cx| {
+                    this.load_tree(&connection_id, window, cx);
+                })
+                .ok();
+            }
+        }));
+    }
+
     fn approve(&mut self, index: usize, access: Access, cx: &mut Context<Self>) {
         let entry = &mut self.entries[index];
         let approval = Approval::new(&entry.connection, access);
@@ -790,9 +898,13 @@ impl Shell {
         }
     }
 
+    fn has_dialog(&self) -> bool {
+        self.overlay.is_some() || self.question.is_some()
+    }
+
     // None while a dialog is open: what is typed in it, or waits for it, is not lost to another one
     fn make_way(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
-        if self.overlay.is_some() {
+        if self.has_dialog() {
             return None;
         }
 
@@ -828,10 +940,11 @@ impl Shell {
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = None;
-        self.focus_before
-            .take()
-            .unwrap_or(self.focus.clone())
-            .focus(window, cx);
+        let before = self.focus_before.take().unwrap_or(self.focus.clone());
+        match &mut self.question {
+            Some(question) => question.focus_before = before,
+            None => before.focus(window, cx),
+        }
         self.ask_waiting(window, cx);
         cx.notify();
     }
@@ -850,7 +963,7 @@ impl Shell {
         cx: &mut Context<Self>,
         focus: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
     ) {
-        let is_dialog_open = self.overlay.is_some() || window.has_active_prompt();
+        let is_dialog_open = self.has_dialog() || window.has_active_prompt();
         let in_dialog = window.focused(cx);
         focus(self, window, cx);
         if !is_dialog_open {
@@ -859,6 +972,8 @@ impl Shell {
 
         if self.overlay.is_some() {
             self.focus_before = window.focused(cx);
+        } else if let (Some(question), Some(focused)) = (&mut self.question, window.focused(cx)) {
+            question.focus_before = focused;
         }
         match in_dialog {
             Some(in_dialog) => in_dialog.focus(window, cx),
@@ -894,7 +1009,8 @@ impl Shell {
                         return;
                     };
                     let entry = &mut this.entries[index];
-                    entry.login = Login::of(&entry.connection, password.clone());
+                    let asks = Some(this.asks.clone());
+                    entry.login = Login::through(&entry.connection, password.clone(), None, asks);
                     this.approve(index, Access::ReadOnly, cx);
                     this.store_password(index, password.clone(), cx);
                     this.sync_tabs(index, window, cx);
@@ -925,7 +1041,7 @@ impl Shell {
         if matches!(self.overlay, Some((Overlay::SignIn(_), _))) {
             return;
         }
-        if self.overlay.is_some() || window.has_active_prompt() {
+        if self.has_dialog() || window.has_active_prompt() {
             self.waits_to_ask = true;
             return;
         }
@@ -948,7 +1064,8 @@ impl Shell {
             move |this, _, event: &DialogEvent<Password>, window, cx| {
                 this.close_overlay(window, cx);
                 if let DialogEvent::Done(password) = event {
-                    this.entries[index].login = Login::Given(password.clone());
+                    let entry = &mut this.entries[index];
+                    entry.login = entry.login.with_password(password.clone());
                     this.sync_tabs(index, window, cx);
                     this.refresh(index, window, cx);
                 }
@@ -975,13 +1092,30 @@ impl Shell {
 
     // The entry keeps the password itself, so a keyring that refuses costs nothing until the restart
     fn store_password(&mut self, index: usize, password: Option<Password>, cx: &mut Context<Self>) {
-        let Some(password) = password.filter(|_| self.home.is_some()) else {
+        let entry = &self.entries[index];
+        let ssh_secret = entry.login.link.as_ref().and_then(|link| link.secret());
+        if self.home.is_none() || password.is_none() && ssh_secret.is_none() {
             return;
-        };
+        }
 
-        let account = self.entries[index].connection.keyring_account();
-        let keyring = cx.global::<Runtime>().keyring.clone();
-        let work = cx.background_spawn(async move { keyring.set(&account, &password) });
+        let connection = entry.connection.clone();
+        let approval = entry.approval.clone();
+        let runtime = cx.global::<Runtime>().clone();
+        let work = cx.background_spawn(async move {
+            let destination =
+                secrets::destination(&connection, approval.as_ref(), &runtime.ssh, &runtime.tokio)?;
+            let to = destination.as_ref();
+            if let Some(password) = password {
+                let account = connection.keyring_account(to);
+                runtime.keyring.set(&account, &password)?;
+            }
+            if let (Some(ssh), Some(to), Some(secret)) = (&connection.ssh, to, ssh_secret) {
+                runtime
+                    .keyring
+                    .set(&secrets::ssh_account(ssh, to), &secret)?;
+            }
+            Ok::<_, SecretError>(())
+        });
         cx.spawn(async move |this, cx| {
             if let Err(error) = work.await {
                 this.update(cx, |this, cx| {
@@ -1042,7 +1176,22 @@ impl Shell {
                 tab.update(cx, |tab, _| tab.ask_lost());
             }
         }
+        if let Some(index) = self.index_of(connection_id) {
+            self.retry_tunnel(index);
+        }
         self.load_tree(connection_id, window, cx);
+    }
+
+    fn retry_tunnel(&self, index: usize) {
+        if let Some(link) = &self.entries[index].login.link {
+            link.retry();
+        }
+    }
+
+    // Asked for by the user in the tree
+    fn refresh_again(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.retry_tunnel(index);
+        self.refresh(index, window, cx);
     }
 
     // A tab has learned whether the server answers. When the tree says otherwise, it looks again
@@ -1343,8 +1492,9 @@ impl Shell {
                 name: file_title(&path).to_string(),
                 kind: ConnectionKind::Local,
                 target: Target::Sqlite(path),
+                ssh: None,
             };
-            this.save_connection(connection, None, Access::Write, window, cx);
+            this.save_connection(connection, None, None, Access::Write, window, cx);
         });
     }
 
@@ -1360,7 +1510,7 @@ impl Shell {
         };
 
         self.message = None;
-        self.show_form(None, None, window, cx);
+        self.show_form(None, None, None, window, cx);
         if let Some((Overlay::Form(form), _)) = &self.overlay {
             form.update(cx, |form, cx| form.paste(&address, window, cx));
         }
@@ -1373,13 +1523,29 @@ impl Shell {
                 return;
             };
             let connection = entry.connection.clone();
+            let approval = entry.approval.clone();
             let access = entry.access;
             let login = entry.login.clone();
             let target_root = root.clone();
-            let keyring = cx.global::<Runtime>().keyring.clone();
+            let runtime = cx.global::<Runtime>().clone();
             let work = cx.background_spawn(async move {
                 let local = Local::system()?;
-                save_to_project(&target_root, &local, &*keyring, &connection, access, &login)
+                let to = secrets::destination(
+                    &connection,
+                    approval.as_ref(),
+                    &runtime.ssh,
+                    &runtime.tokio,
+                );
+                let keyring = &*runtime.keyring;
+                save_to_project(
+                    &target_root,
+                    &local,
+                    keyring,
+                    &connection,
+                    access,
+                    &login,
+                    to,
+                )
             });
             cx.spawn(async move |this, cx| {
                 let saved = work.await;
@@ -1410,13 +1576,16 @@ impl Shell {
         let entry = index.and_then(|index| self.entries.get(index));
         let connection = entry.map(|entry| (entry.connection.clone(), entry.access));
         let password = entry.and_then(|entry| entry.login.given().cloned());
-        self.show_form(connection, password, window, cx);
+        let link = entry.and_then(|entry| entry.login.link.as_ref());
+        let ssh_secret = link.and_then(|link| link.secret());
+        self.show_form(connection, password, ssh_secret, window, cx);
     }
 
     fn show_form(
         &mut self,
         connection: Option<(Connection, Access)>,
         password: Option<Password>,
+        ssh_secret: Option<Password>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1428,17 +1597,22 @@ impl Shell {
         let Some(previous) = self.make_way(window, cx) else {
             return;
         };
-        let form = cx.new(|cx| ConnectionForm::new(root, connection, password, window, cx));
+        let asks = self.asks.clone();
+        let form = cx.new(|cx| {
+            ConnectionForm::new(root, connection, password, ssh_secret, asks, window, cx)
+        });
         let subscription =
             cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
                 FormEvent::Closed => this.close_overlay(window, cx),
                 FormEvent::Save {
                     connection,
                     password,
+                    ssh_secret,
                     access,
                 } => this.save_connection(
                     connection.as_ref().clone(),
                     password.clone(),
+                    ssh_secret.clone(),
                     *access,
                     window,
                     cx,
@@ -1451,6 +1625,7 @@ impl Shell {
         &mut self,
         connection: Connection,
         password: Option<Password>,
+        ssh_secret: Option<Password>,
         access: Access,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1488,13 +1663,15 @@ impl Shell {
                     }
                 };
 
+                let asks = Some(this.asks.clone());
+                let login = Login::through(&connection, password.clone(), ssh_secret.clone(), asks);
                 let entry = Entry::new(
                     connection,
-                    password.clone(),
                     None,
                     access,
                     this.settings.clone(),
                     this.history.clone(),
+                    login,
                 );
                 let connection_id = &entry.connection.connection_id;
                 let existing = this
@@ -1527,8 +1704,9 @@ impl Shell {
         };
 
         let project = home.project.clone();
-        let keyring = cx.global::<Runtime>().keyring.clone();
+        let runtime = cx.global::<Runtime>().clone();
         let connection = entry.connection.clone();
+        let approval = entry.approval.clone();
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Remove {}?", connection.name),
@@ -1548,7 +1726,16 @@ impl Shell {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .remove_connection(&connection.connection_id)?;
-                    keyring.delete(&connection.keyring_account()).ok();
+                    let to = secrets::destination(
+                        &connection,
+                        approval.as_ref(),
+                        &runtime.ssh,
+                        &runtime.tokio,
+                    );
+                    if let Ok(to) = to {
+                        let account = connection.keyring_account(to.as_ref());
+                        runtime.keyring.delete(&account).ok();
+                    }
                     anyhow::Ok(())
                 })
                 .await;
@@ -1590,7 +1777,7 @@ impl Shell {
     }
 
     fn toggle_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() {
+        if self.has_dialog() {
             return;
         }
         if self.left == LeftPanel::History || !self.workbench.read(cx).panels().left.open {
@@ -1653,7 +1840,7 @@ impl Shell {
                         Schema::Closed | Schema::Failed(_) | Schema::Changed
                     )
                 {
-                    self.refresh(index, window, cx);
+                    self.refresh_again(index, window, cx);
                 }
             }
         }
@@ -1690,7 +1877,7 @@ impl Shell {
                         form.update(cx, |form, cx| form.focus_password(window, cx));
                     }
                 }
-                Schema::Failed(_) | Schema::Changed => self.refresh(index, window, cx),
+                Schema::Failed(_) | Schema::Changed => self.refresh_again(index, window, cx),
                 Schema::Closed | Schema::Loading | Schema::Loaded { .. } => {}
             },
             Node::Scratchpad => self.open_scratchpad(window, cx),
@@ -1847,9 +2034,10 @@ impl Shell {
             Side::Left | Side::Bottom => &self.left_focus,
         };
         // Behind a dialog, it is where the focus goes when the dialog closes
-        let focused = match &self.overlay {
-            Some(_) => self.focus_before.clone(),
-            None => window.focused(cx),
+        let focused = match (&self.overlay, &self.question) {
+            (Some(_), _) => self.focus_before.clone(),
+            (None, Some(question)) => Some(question.focus_before.clone()),
+            (None, None) => window.focused(cx),
         };
         let has_focus = focused.is_some_and(|focused| panel.contains(&focused, window));
         self.workbench
@@ -2343,7 +2531,7 @@ impl Shell {
 
     // Tab indents in the editor, so the keyboard needs another way out of it
     fn next_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() {
+        if self.has_dialog() {
             return;
         }
 
@@ -2692,7 +2880,7 @@ impl Shell {
                 self.entries[index].schema,
                 Schema::Loaded { .. } | Schema::Failed(_)
             ) {
-                self.refresh(index, window, cx);
+                self.refresh_again(index, window, cx);
             }
         }
 
@@ -2804,7 +2992,7 @@ impl Shell {
                         })
                         .disabled(!has_project),
                     )
-                    .item(connection_item("Refresh", Self::refresh))
+                    .item(connection_item("Refresh", Self::refresh_again))
                     .separator()
                     .item(copy("Copy name"))
                     .separator()
@@ -3372,6 +3560,16 @@ impl Render for Shell {
                         layer.justify_center().items_center().p(px(16.)).occlude()
                     })
                     .child(view)
+            }))
+            .children(self.question.as_ref().map(|question| {
+                h_flex()
+                    .absolute()
+                    .inset_0()
+                    .justify_center()
+                    .items_center()
+                    .p(px(16.))
+                    .occlude()
+                    .child(question.dialog.clone())
             }))
             .when_some(self.frame_stats.clone(), |root, stats| {
                 root.child(

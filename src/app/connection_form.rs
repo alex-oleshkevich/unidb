@@ -4,8 +4,11 @@ use std::time::Instant;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
@@ -16,25 +19,30 @@ use rever_ui::{Palette, icon_button};
 use secrecy::ExposeSecret as _;
 
 use super::clipboard::copy as copy_text;
-use super::controls::{form_row, normal, segments, small, text_input};
+use super::controls::{form_row, menu_item, normal, segments, small, text_input};
 use super::dialogs::{dialog_foot, dialog_frame, dialog_head};
-use super::query_tab::{file_title, open};
-use super::{CloseForm, Draft, Runtime, connection_at};
+use super::query_tab::{file_title, open, tunnel};
+use super::{CloseForm, Draft, Place, Runtime, connection_at};
 use crate::completion::quoted;
 use crate::db::{
     Access, Cell, CertFile, ClientCert, DbError, End, Engine, Event, Password, Server, Session,
     Target, Tls, TlsMode, names_tls,
 };
-use crate::project::{Connection, ConnectionKind};
+use crate::project::{Connection, ConnectionKind, ssh_key};
 use crate::secrets::Login;
+use crate::ssh::{Asks, SignIn, Ssh, SshError, Step, Tunnel};
 
 const WIDTH: f32 = 680.;
 const MESSAGE_CHARS: usize = 300;
+// The warning of ssh about a changed host key is long, and its end says what to do
+const STEP_CHARS: usize = 2_000;
 const VERSION_CHARS: usize = 60;
 // Verified TLS shows the most rows; the dialog hangs from their top edge, so it keeps its place
 const MAX_ROWS: usize = 13;
 // With an error of two lines
 const MAX_HEIGHT: f32 = 590.;
+const MENU_HEIGHT: f32 = 320.;
+const STEPS_HEIGHT: f32 = 200.;
 
 const ENGINES: [Engine; 3] = [Engine::Postgres, Engine::MySql, Engine::Sqlite];
 const KINDS: [ConnectionKind; 3] = [
@@ -45,11 +53,28 @@ const KINDS: [ConnectionKind; 3] = [
 
 const TLS_MODES: [TlsMode; 3] = [TlsMode::Off, TlsMode::Unverified, TlsMode::Verified];
 
+const SIGN_INS: [SignInKind; 3] = [SignInKind::Agent, SignInKind::Key, SignInKind::Password];
+const FROM_CONFIG: &str = "From the SSH config";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignInKind {
+    Agent,
+    Key,
+    Password,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Connection,
+    Ssh,
+}
+
 pub enum FormEvent {
     Closed,
     Save {
         connection: Box<Connection>,
         password: Option<Password>,
+        ssh_secret: Option<Password>,
         access: Access,
     },
 }
@@ -59,6 +84,29 @@ enum Check {
     Running,
     Passed { version: String, millis: u128 },
     Failed(String),
+    // Through SSH: the host key, the sign in and the database, up to the one that failed
+    Steps(Vec<StepLine>),
+}
+
+struct StepLine {
+    is_passed: bool,
+    text: String,
+}
+
+impl StepLine {
+    fn passed(text: String) -> Self {
+        Self {
+            is_passed: true,
+            text,
+        }
+    }
+
+    fn failed(text: &str) -> Self {
+        Self {
+            is_passed: false,
+            text: text.chars().take(STEP_CHARS).collect(),
+        }
+    }
 }
 
 struct Inputs {
@@ -72,6 +120,11 @@ struct Inputs {
     ca: Entity<InputState>,
     cert: Entity<InputState>,
     key: Entity<InputState>,
+    ssh_host: Entity<InputState>,
+    ssh_user: Entity<InputState>,
+    ssh_key: Entity<InputState>,
+    ssh_secret: Entity<InputState>,
+    ssh_jump: Entity<InputState>,
 }
 
 impl Inputs {
@@ -80,7 +133,7 @@ impl Inputs {
     }
 
     // Everything but the name
-    fn of_target(&self) -> [&Entity<InputState>; 9] {
+    fn of_target(&self) -> [&Entity<InputState>; 14] {
         [
             &self.path,
             &self.host,
@@ -91,6 +144,11 @@ impl Inputs {
             &self.ca,
             &self.cert,
             &self.key,
+            &self.ssh_host,
+            &self.ssh_user,
+            &self.ssh_key,
+            &self.ssh_secret,
+            &self.ssh_jump,
         ]
     }
 }
@@ -99,6 +157,12 @@ pub struct ConnectionForm {
     root: PathBuf,
     connection_id: String,
     engine: Engine,
+    page: Page,
+    is_through_ssh: bool,
+    sign_in: SignInKind,
+    // The names in the SSH config of the user
+    ssh_hosts: Vec<SharedString>,
+    asks: Asks,
     draft: Draft,
     // Taken from an address or a file, and replaced by the next one unless the user edits it
     suggested_name: String,
@@ -108,6 +172,7 @@ pub struct ConnectionForm {
     check: Check,
     scroll: ScrollHandle,
     rows: Vec<FocusHandle>,
+    focus: FocusHandle,
     _task: Option<Task<()>>,
 }
 
@@ -118,6 +183,8 @@ impl ConnectionForm {
         root: PathBuf,
         connection: Option<(Connection, Access)>,
         password: Option<Password>,
+        ssh_secret: Option<Password>,
+        asks: Asks,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -135,17 +202,24 @@ impl ConnectionForm {
             ca: input("System certificates"),
             cert: input("None"),
             key: input("None"),
+            ssh_host: input(""),
+            ssh_user: input(FROM_CONFIG),
+            ssh_key: input(""),
+            ssh_secret: input(""),
+            ssh_jump: input(FROM_CONFIG),
         };
-        inputs
-            .password
-            .update(cx, |input, cx| input.set_masked(true, window, cx));
+        for secret in [&inputs.password, &inputs.ssh_secret] {
+            secret.update(cx, |input, cx| input.set_masked(true, window, cx));
+        }
         inputs.name.update(cx, |input, cx| input.focus(window, cx));
-        cx.subscribe(&inputs.host, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.follow_host(cx);
-            }
-        })
-        .detach();
+        for host in [&inputs.host, &inputs.ssh_host] {
+            cx.subscribe(host, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.follow_host(cx);
+                }
+            })
+            .detach();
+        }
         for input in inputs.of_target() {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -165,13 +239,30 @@ impl ConnectionForm {
             .detach();
         }
 
-        let (connection_id, name, kind, access, target) = match connection {
+        // The other page hides the field in focus, and a running test turns its button off
+        cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx))
+            .detach();
+
+        let tool = cx.global::<Runtime>().ssh.clone();
+        let hosts = cx.background_spawn(async move { tool.hosts() });
+        cx.spawn(async move |this, cx| {
+            let hosts = hosts.await;
+            this.update(cx, |this, cx| {
+                this.ssh_hosts = hosts.into_iter().map(SharedString::from).collect();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+
+        let (connection_id, name, kind, access, target, ssh) = match connection {
             Some((connection, access)) => (
                 connection.connection_id,
                 connection.name,
                 connection.kind,
                 access,
                 connection.target,
+                connection.ssh,
             ),
             None => (
                 uuid::Uuid::new_v4().to_string(),
@@ -186,30 +277,69 @@ impl ConnectionForm {
                     tls: Tls::Off,
                     client_cert: None,
                 }),
+                None,
             ),
         };
         let (host, tls) = target.server().map_or(("", TlsMode::Off), |server| {
             (server.host.as_str(), server.tls.mode())
         });
+        let ssh_host = ssh.as_ref().map(Ssh::host);
+        let place = Place::new(host, ssh_host.as_deref());
         let mut this = Self {
             root,
             connection_id,
             engine: target.engine(),
-            draft: Draft::new(host, tls, kind, access),
+            page: Page::Connection,
+            is_through_ssh: ssh.is_some(),
+            sign_in: SignInKind::Agent,
+            ssh_hosts: Vec::new(),
+            asks,
+            draft: Draft::new(place, tls, kind, access),
             suggested_name: String::new(),
             filled_files: Default::default(),
             inputs,
             check: Check::None,
             scroll: ScrollHandle::new(),
             rows,
+            focus: cx.focus_handle(),
             _task: None,
         };
         set(&this.inputs.name, name, window, cx);
         this.fill(&target, window, cx);
         this.fill_files(&target, window, cx);
         this.fill_password(password.as_ref(), window, cx);
+        if let Some(ssh) = &ssh {
+            this.fill_ssh(ssh, ssh_secret.as_ref(), window, cx);
+        }
 
         this
+    }
+
+    fn fill_ssh(
+        &mut self,
+        ssh: &Ssh,
+        secret: Option<&Password>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        set(&self.inputs.ssh_host, ssh.host(), window, cx);
+        let user = ssh.user().unwrap_or_default();
+        set(&self.inputs.ssh_user, user, window, cx);
+        let jump = ssh.jump().unwrap_or_default();
+        set(&self.inputs.ssh_jump, jump, window, cx);
+        self.sign_in = match ssh.sign_in() {
+            SignIn::Agent => SignInKind::Agent,
+            SignIn::Password => SignInKind::Password,
+            SignIn::Key(path) => {
+                set(&self.inputs.ssh_key, path.display(), window, cx);
+                SignInKind::Key
+            }
+        };
+        // Without a field of its own it would be kept unseen
+        if self.sign_in != SignInKind::Agent {
+            let secret = secret.map_or("", |secret| secret.expose_secret());
+            set(&self.inputs.ssh_secret, secret, window, cx);
+        }
     }
 
     fn fill(&mut self, target: &Target, window: &mut Window, cx: &mut App) {
@@ -266,8 +396,10 @@ impl ConnectionForm {
         let (host, tls) = target.server().map_or(("", TlsMode::Off), |server| {
             (server.host.as_str(), server.tls.mode())
         });
-        let is_saved = self.draft.is_saved(host);
-        self.draft.paste(host, names_tls(address).then_some(tls));
+        let place = Place::new(host, self.ssh_name(cx).as_deref());
+        let is_saved = self.draft.is_saved(place.clone());
+        self.page = Page::Connection;
+        self.draft.paste(place, names_tls(address).then_some(tls));
         self.fill(target, window, cx);
         self.replace_files(target, is_saved, window, cx);
         // The password typed before belongs to another address
@@ -312,12 +444,18 @@ impl ConnectionForm {
     }
 
     // A file has no host and counts as local
-    fn host(&self, cx: &App) -> String {
+    fn place(&self, cx: &App) -> Place {
         if self.engine == Engine::Sqlite {
-            return String::new();
+            return Place::default();
         }
 
-        self.inputs.host.read(cx).value().trim().to_string()
+        let host = self.inputs.host.read(cx).value();
+        Place::new(host.trim(), self.ssh_name(cx).as_deref())
+    }
+
+    fn ssh_name(&self, cx: &App) -> Option<String> {
+        let host = self.inputs.ssh_host.read(cx).value();
+        self.is_through_ssh.then(|| host.trim().to_string())
     }
 
     fn follow_host(&mut self, cx: &mut Context<Self>) {
@@ -326,8 +464,8 @@ impl ConnectionForm {
             .files()
             .iter()
             .any(|input| !input.read(cx).value().is_empty());
-        let host = self.host(cx);
-        self.draft.follow(&host, has_files);
+        let place = self.place(cx);
+        self.draft.follow(place, has_files);
         cx.notify();
     }
 
@@ -338,7 +476,7 @@ impl ConnectionForm {
     }
 
     // Names the certificate files without reading them: whoever uses the target hashes them
-    fn connection(&self, cx: &App) -> Result<Connection, &'static str> {
+    fn connection(&self, cx: &App) -> Result<Connection, String> {
         let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let required = |input, message| {
             Some(text(input))
@@ -371,8 +509,12 @@ impl ConnectionForm {
                     cert: CertFile::named(cert),
                     key,
                 }),
-                (Some(_), None) => return Err("Choose the key of the client certificate"),
-                (None, Some(_)) => return Err("Choose the certificate of the client key"),
+                (Some(_), None) => {
+                    return Err("Choose the key of the client certificate".to_string());
+                }
+                (None, Some(_)) => {
+                    return Err("Choose the certificate of the client key".to_string());
+                }
             };
             let port = text(&self.inputs.port);
             let server = Server {
@@ -394,11 +536,34 @@ impl ConnectionForm {
             }
         };
 
+        let ssh = if self.engine == Engine::Sqlite || !self.is_through_ssh {
+            None
+        } else {
+            let sign_in = match self.sign_in {
+                SignInKind::Agent => SignIn::Agent,
+                SignInKind::Password => SignIn::Password,
+                SignInKind::Key => {
+                    let path = required(&self.inputs.ssh_key, "Choose the SSH key")?;
+                    SignIn::Key(ssh_key(Path::new(&path), &self.root))
+                }
+            };
+            let user = text(&self.inputs.ssh_user);
+            let jump = text(&self.inputs.ssh_jump);
+            let ssh = Ssh::new(
+                &required(&self.inputs.ssh_host, "Enter an SSH host")?,
+                Some(user.as_str()).filter(|user| !user.is_empty()),
+                Some(jump.as_str()).filter(|jump| !jump.is_empty()),
+                sign_in,
+            );
+            Some(ssh.map_err(|error| error.to_string())?)
+        };
+
         Ok(Connection {
             connection_id: self.connection_id.clone(),
             name: required(&self.inputs.name, "Enter a name")?,
             kind: self.draft.kind,
             target,
+            ssh,
         })
     }
 
@@ -408,11 +573,20 @@ impl ConnectionForm {
             .then(|| Password::from(password.to_string()))
     }
 
+    fn ssh_secret(&self, cx: &App) -> Option<Password> {
+        let secret = self.inputs.ssh_secret.read(cx).value();
+        let is_used = self.is_through_ssh
+            && self.engine != Engine::Sqlite
+            && self.sign_in != SignInKind::Agent;
+
+        (is_used && !secret.is_empty()).then(|| Password::from(secret.to_string()))
+    }
+
     fn checked(&mut self, cx: &mut Context<Self>) -> Option<Connection> {
         match self.connection(cx) {
             Ok(connection) => Some(connection),
             Err(message) => {
-                self.fail(message.to_string(), cx);
+                self.fail(message, cx);
                 None
             }
         }
@@ -430,10 +604,10 @@ impl ConnectionForm {
 
         self.check = Check::Running;
         let password = self.password(cx);
+        let ssh_secret = self.ssh_secret(cx);
+        let asks = Some(self.asks.clone());
         let runtime = cx.global::<Runtime>().clone();
-        let started = Instant::now();
         self._task = Some(cx.spawn(async move |this, cx| {
-            let engine = connection.target.engine();
             let connection = cx
                 .background_spawn(async move {
                     connection.target.hash_certificates();
@@ -441,21 +615,44 @@ impl ConnectionForm {
                 })
                 .await;
             // The account holds the hashes
-            let login = Login::of(&connection, password);
+            let login = Login::through(&connection, password, ssh_secret, asks);
+            let mut steps = Vec::new();
+            if let (Some(ssh), Some(link)) = (&connection.ssh, &login.link) {
+                match tunnel(&runtime, link.clone()).await {
+                    Ok(tunnel) => steps = passed_steps(ssh, &tunnel),
+                    Err(error) => {
+                        this.update(cx, |this, cx| {
+                            this.check = Check::Steps(failed_steps(ssh, &error));
+                            cx.notify();
+                        })
+                        .ok();
+                        return;
+                    }
+                }
+            }
+
+            let started = Instant::now();
+            let engine = connection.target.engine();
             let opened = open(runtime, connection, login, Access::ReadOnly, None).await;
             let checked = match opened {
                 Ok(session) => version(&session, engine).await,
                 Err(error) => Err(error),
             };
-            this.update(cx, |this, cx| match checked {
-                Ok(version) => {
-                    this.check = Check::Passed {
-                        version,
-                        millis: started.elapsed().as_millis(),
-                    };
-                    cx.notify();
-                }
-                Err(error) => this.fail(error.message, cx),
+            let millis = started.elapsed().as_millis();
+            this.update(cx, |this, cx| {
+                this.check = match checked {
+                    Ok(version) if steps.is_empty() => Check::Passed { version, millis },
+                    Ok(version) => {
+                        steps.push(StepLine::passed(format!("{version}, {millis} ms")));
+                        Check::Steps(steps)
+                    }
+                    Err(error) if steps.is_empty() => return this.fail(error.message, cx),
+                    Err(error) => {
+                        steps.push(StepLine::failed(&error.message));
+                        Check::Steps(steps)
+                    }
+                };
+                cx.notify();
             })
             .ok();
         }));
@@ -471,9 +668,11 @@ impl ConnectionForm {
     fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(connection) = self.checked(cx) {
             let password = self.password(cx);
+            let ssh_secret = self.ssh_secret(cx);
             cx.emit(FormEvent::Save {
                 connection: Box::new(connection),
                 password,
+                ssh_secret,
                 access: self.draft.access,
             });
         }
@@ -517,7 +716,7 @@ impl ConnectionForm {
     // An address goes into the fields it names, whichever field it is pasted into
     fn input(&self, state: &Entity<InputState>, cx: &mut Context<Self>) -> Input {
         let form = cx.weak_entity();
-        let is_password = *state == self.inputs.password;
+        let is_password = [&self.inputs.password, &self.inputs.ssh_secret].contains(&state);
 
         text_input(state).on_paste(move |item, window, cx| {
             let text = item.text().unwrap_or_default();
@@ -595,8 +794,8 @@ impl ConnectionForm {
             position(&KINDS, &self.draft.kind),
             cx,
             |this, index, _, cx| {
-                let host = this.host(cx);
-                this.draft.choose_kind(&host, KINDS[index]);
+                let place = this.place(cx);
+                this.draft.choose_kind(place, KINDS[index]);
             },
         );
         let mut fields = vec![
@@ -631,8 +830,8 @@ impl ConnectionForm {
                 position(&TLS_MODES, &self.draft.tls),
                 cx,
                 |this, index, _, cx| {
-                    let host = this.host(cx);
-                    this.draft.choose_tls(&host, TLS_MODES[index]);
+                    let place = this.place(cx);
+                    this.draft.choose_tls(place, TLS_MODES[index]);
                 },
             );
             fields.extend([
@@ -666,6 +865,158 @@ impl ConnectionForm {
         fields
     }
 
+    fn ssh_fields(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let palette = *cx.global::<Palette>();
+        let switch = Switch::new("through-ssh")
+            .small()
+            .checked(self.is_through_ssh)
+            .accessibility_label("Through SSH")
+            .on_click(cx.listener(|this, is_on: &bool, _, cx| {
+                this.is_through_ssh = *is_on;
+                this.reset_check();
+                this.follow_host(cx);
+            }));
+        let mut fields = vec![form_row("Through SSH", h_flex().child(switch), cx)];
+        if !self.is_through_ssh {
+            return fields;
+        }
+
+        let sign_in = self.choice(
+            "sign-in",
+            ["Agent", "Key", "Password"],
+            position(&SIGN_INS, &self.sign_in),
+            cx,
+            |this, index, window, cx| {
+                if this.sign_in != SIGN_INS[index] {
+                    this.sign_in = SIGN_INS[index];
+                    set(&this.inputs.ssh_secret, "", window, cx);
+                }
+            },
+        );
+        fields.extend([
+            form_row("Host", self.ssh_host_input(cx), cx),
+            form_row(
+                "User",
+                self.input(&self.inputs.ssh_user, cx).aria_label("SSH user"),
+                cx,
+            ),
+            form_row("Sign in", sign_in, cx),
+        ]);
+        let secret = match self.sign_in {
+            SignInKind::Agent => None,
+            SignInKind::Key => {
+                fields.push(self.file_row("Key file", "choose-ssh-key", &self.inputs.ssh_key, cx));
+                Some("Passphrase")
+            }
+            SignInKind::Password => Some("Password"),
+        };
+        if let Some(label) = secret {
+            let input = self
+                .input(&self.inputs.ssh_secret, cx)
+                .aria_label(format!("SSH {}", label.to_lowercase()))
+                .suffix(div().text_color(palette.muted).child("Keyring"));
+            fields.push(form_row(label, input, cx));
+        }
+        fields.push(form_row(
+            "Jump host",
+            self.input(&self.inputs.ssh_jump, cx)
+                .aria_label("Jump host"),
+            cx,
+        ));
+
+        fields
+    }
+
+    fn ssh_host_input(&self, cx: &mut Context<Self>) -> Div {
+        let input = self.input(&self.inputs.ssh_host, cx).aria_label("SSH host");
+        if self.ssh_hosts.is_empty() {
+            return h_flex().child(input);
+        }
+
+        let hosts = self.ssh_hosts.clone();
+        let form = cx.weak_entity();
+        let known = normal(Button::new("ssh-hosts"))
+            .outline()
+            .label("~/.ssh/config")
+            .accessibility_label("Hosts of the SSH config")
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let menu = menu.scrollable(true).max_h(px(MENU_HEIGHT));
+                hosts.iter().fold(menu, |menu, host| {
+                    let form = form.clone();
+                    let name = host.clone();
+                    menu.item(menu_item(host).on_click(move |_, window, cx| {
+                        form.update(cx, |form, cx| {
+                            set(&form.inputs.ssh_host, &name, window, cx);
+                            form.reset_check();
+                            form.follow_host(cx);
+                        })
+                        .ok();
+                    }))
+                })
+            });
+
+        h_flex().gap(px(8.)).child(input).child(known)
+    }
+
+    fn steps(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let Check::Steps(steps) = &self.check else {
+            return None;
+        };
+
+        let palette = *cx.global::<Palette>();
+        let lines = steps.iter().map(|step| {
+            let (icon, color) = if step.is_passed {
+                (IconName::Check, palette.add)
+            } else {
+                (IconName::Close, palette.error)
+            };
+            h_flex()
+                .items_start()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_none()
+                        .pt(px(3.))
+                        .text_color(color)
+                        .child(Icon::new(icon).size(px(14.))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when(!step.is_passed, |line| line.text_color(color))
+                        .child(step.text.clone()),
+                )
+        });
+        let said: Vec<String> = steps
+            .iter()
+            .map(|step| {
+                let result = if step.is_passed { "passed" } else { "failed" };
+                format!("{result}: {}", step.text)
+            })
+            .collect();
+
+        Some(
+            v_flex()
+                .id("steps")
+                .role(Role::Status)
+                .aria_label(said.join("\n"))
+                .test_support()
+                .flex_none()
+                .max_h(px(STEPS_HEIGHT))
+                .overflow_y_scroll()
+                .px(px(16.))
+                .py(px(10.))
+                .gap(px(4.))
+                .border_t_1()
+                .border_color(palette.line)
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(cx.theme().mono_font_size)
+                .children(lines),
+        )
+    }
+
     fn read_only(&self, cx: &mut Context<Self>) -> Div {
         let is_server = self.engine != Engine::Sqlite;
         let switch = Switch::new("read-only")
@@ -678,8 +1029,8 @@ impl ConnectionForm {
                 } else {
                     Access::Write
                 };
-                let host = this.host(cx);
-                this.draft.choose_access(&host, access);
+                let place = this.place(cx);
+                this.draft.choose_access(place, access);
                 cx.notify();
             }));
         let copy = is_server.then(|| {
@@ -707,13 +1058,34 @@ impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.global::<Palette>();
         let (message, color) = match &self.check {
-            Check::None => (String::new(), palette.muted),
+            Check::None | Check::Steps(_) => (String::new(), palette.muted),
             Check::Running => ("Connecting…".to_string(), palette.muted),
             Check::Passed { version, millis } => (format!("{version}, {millis} ms"), palette.add),
             Check::Failed(message) => (message.clone(), palette.error),
         };
         let is_running = matches!(self.check, Check::Running);
-        let fields = self.fields(cx);
+        let is_server = self.engine != Engine::Sqlite;
+        let fields = if is_server && self.page == Page::Ssh {
+            self.ssh_fields(cx)
+        } else {
+            self.fields(cx)
+        };
+        let head = if is_server {
+            let selected = usize::from(self.page == Page::Ssh);
+            segments(
+                "page",
+                ["Connection", "SSH"],
+                selected,
+                cx,
+                |this: &mut Self, index, _, cx| {
+                    this.page = [Page::Connection, Page::Ssh][index];
+                    cx.notify();
+                },
+            )
+            .into_any_element()
+        } else {
+            "Connection".into_any_element()
+        };
         let rows = fields
             .into_iter()
             .zip(&self.rows)
@@ -722,10 +1094,11 @@ impl Render for ConnectionForm {
         let dialog = dialog_frame(WIDTH, cx)
             .max_h_full()
             .key_context("ConnectionForm")
+            .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(FormEvent::Closed)))
             .child(
                 dialog_head(palette)
-                    .child("Connection")
+                    .child(head)
                     .child(div().flex_1())
                     .child(
                         icon_button("close-form", IconName::Close, false, cx)
@@ -743,6 +1116,7 @@ impl Render for ConnectionForm {
                     .gap(px(10.))
                     .children(rows),
             )
+            .children(self.steps(cx))
             .child(
                 dialog_foot(palette)
                     .child(
@@ -783,6 +1157,28 @@ impl Render for ConnectionForm {
             .max_h_full()
             .child(dialog)
     }
+}
+
+fn passed_steps(ssh: &Ssh, tunnel: &Tunnel) -> Vec<StepLine> {
+    let host = ssh.host();
+    let key = tunnel.host_key().map(|key| format!("{key} "));
+    let user = &tunnel.destination().user;
+    let millis = tunnel.signed_in_after().as_millis();
+
+    vec![
+        StepLine::passed(format!("{host}, {}key known", key.unwrap_or_default())),
+        StepLine::passed(format!("signed in as {user}, {millis} ms")),
+    ]
+}
+
+fn failed_steps(ssh: &Ssh, error: &SshError) -> Vec<StepLine> {
+    let mut steps = Vec::new();
+    if error.step != Step::HostKey {
+        steps.push(StepLine::passed(format!("{}, key known", ssh.host())));
+    }
+    steps.push(StepLine::failed(&error.text));
+
+    steps
 }
 
 fn set(

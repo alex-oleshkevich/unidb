@@ -337,6 +337,8 @@ impl Render for Changed {
         let connection_name = short(&self.connection.name, TITLE_CHARS);
         let title = if self.approved.is_some() {
             format!("{connection_name} changed in unidb.toml")
+        } else if self.connection.ssh.is_some() {
+            format!("{connection_name} connects through SSH")
         } else {
             format!("{connection_name} signs in with a key file")
         };

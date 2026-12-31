@@ -376,7 +376,8 @@ impl TableTab {
         self.close_menu(window, cx);
         self.shown = None;
         // A condition written for one server is not sent to another
-        let is_same_server = self.connection.target == entry.connection.target;
+        let is_same_server = self.connection.target == entry.connection.target
+            && self.connection.ssh == entry.connection.ssh;
         if !is_same_server {
             self.asked = Page::default();
             for field in [&self.filter, &self.order] {
@@ -619,6 +620,9 @@ impl TableTab {
 
     // Shows the same page again; text typed since then waits for Enter
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(link) = &self.login.link {
+            link.retry();
+        }
         self.load(self.asked.clone(), window, cx);
     }
 

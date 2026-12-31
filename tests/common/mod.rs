@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod ssh;
+
 use unidb::db::{Access, Cell, Column, DbError, End, Event, Row, Run, Session, Target};
 
 #[derive(Debug, Default)]

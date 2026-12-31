@@ -1,4 +1,4 @@
-use unidb::app::Draft;
+use unidb::app::{Draft, Place};
 use unidb::db::{Access, TlsMode};
 use unidb::project::ConnectionKind;
 
@@ -218,4 +218,46 @@ fn a_saved_connection_keeps_its_settings() {
     );
     guarded.follow("127.0.0.1", false);
     assert_eq!(guarded.access, Access::ReadOnly);
+}
+
+// "localhost" at the far end of a tunnel is somebody else's computer.
+// GIVEN a saved connection to localhost, local and allowed to write, and a new one where the user
+// has picked both
+// WHEN the way through SSH is switched on
+// THEN both are production and read-only, and the bytes that only cross the far end need no TLS
+// AND without SSH the first one is as it was
+#[test]
+fn localhost_through_ssh_is_not_this_computer() {
+    let far = || Place::new("localhost", Some("bastion"));
+    let mut saved = saved_local();
+    let mut picked = saved_local();
+    picked.choose_kind("localhost", ConnectionKind::Local);
+    picked.choose_access("localhost", Access::Write);
+    for draft in [&mut saved, &mut picked] {
+        draft.follow(far(), false);
+        assert_eq!(draft.tls, TlsMode::Off);
+        assert_eq!(draft.kind, ConnectionKind::Production);
+        assert_eq!(draft.access, Access::ReadOnly);
+    }
+
+    saved.follow("localhost", false);
+    assert_eq!(saved.kind, ConnectionKind::Local);
+    assert_eq!(saved.access, Access::Write);
+}
+
+// GIVEN a saved connection through "bastion"
+// WHEN the SSH host changes, and when the same one is written in capitals
+// THEN only the second is still the saved one
+#[test]
+fn another_ssh_host_is_another_server() {
+    let draft = Draft::new(
+        Place::new(REMOTE, Some("bastion")),
+        TlsMode::Verified,
+        ConnectionKind::Staging,
+        Access::Write,
+    );
+
+    assert!(draft.is_saved(Place::new(REMOTE, Some("BASTION"))));
+    assert!(!draft.is_saved(Place::new(REMOTE, Some("gate"))));
+    assert!(!draft.is_saved(REMOTE));
 }

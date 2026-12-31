@@ -256,7 +256,7 @@ async fn opens_in_a_schema() {
 
     let (target, password) = Target::parse(&server(ADDRESS)).unwrap();
     let schema = Some("my \"own\\".to_string());
-    let reader = Session::open_in(target, password, Access::ReadOnly, schema)
+    let reader = Session::open_in(target, password, Access::ReadOnly, schema, None)
         .await
         .unwrap();
     assert_eq!(all(&reader, "select n from placed").await.texts(), [["7"]]);

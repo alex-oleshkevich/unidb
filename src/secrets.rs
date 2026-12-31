@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -7,7 +7,9 @@ use keyring::{Entry, Error};
 use secrecy::ExposeSecret as _;
 
 use crate::db::Password;
-use crate::project::Connection;
+use crate::local::Approval;
+use crate::project::{Connection, ssh_part};
+use crate::ssh::{Asks, Destination, Link, SignIn, Ssh, SshTool};
 
 const SERVICE: &str = "unidb";
 const MAX_ACCOUNTS: usize = 500;
@@ -21,6 +23,8 @@ pub enum SecretError {
     Refused(String),
     #[error("the keyring did not answer in time")]
     TimedOut,
+    #[error("{0}")]
+    NoDestination(String),
 }
 
 pub trait Keyring: Send + Sync {
@@ -31,32 +35,114 @@ pub trait Keyring: Send + Sync {
     fn accounts(&self) -> Result<Vec<String>, SecretError>;
 }
 
-// Which password opens a connection. The account is the one it was opened with: the kind
-// is a part of it, and changing the kind does not change who signs in
 #[derive(Clone, Debug)]
-pub enum Login {
-    Given(Password),
-    Stored(String),
+enum Source {
+    // With the end of the tunnel it was first used at: the user's config can move it
+    Given(Password, Arc<OnceLock<Destination>>),
+    // The one the login was made with: the kind is a part of the account, and changing the kind
+    // does not change who signs in
+    Stored(Box<Connection>),
+}
+
+// How to get into a connection: the password, and the way when it leads through SSH
+#[derive(Clone, Debug)]
+pub struct Login {
+    source: Source,
+    pub link: Option<Link>,
 }
 
 impl Login {
     pub fn of(connection: &Connection, password: Option<Password>) -> Self {
-        password.map_or_else(|| Self::Stored(connection.keyring_account()), Self::Given)
+        Self::through(connection, password, None, None)
+    }
+
+    pub fn through(
+        connection: &Connection,
+        password: Option<Password>,
+        ssh_secret: Option<Password>,
+        asks: Option<Asks>,
+    ) -> Self {
+        Self {
+            source: password.map_or_else(
+                || Source::Stored(Box::new(connection.clone())),
+                |password| Source::Given(password, Arc::default()),
+            ),
+            link: connection
+                .ssh
+                .clone()
+                .map(|ssh| Link::new(ssh, &connection.name, ssh_secret, asks)),
+        }
+    }
+
+    // The way stays: only the server has refused
+    pub fn with_password(&self, password: Password) -> Self {
+        Self {
+            source: Source::Given(password, Arc::default()),
+            link: self.link.clone(),
+        }
     }
 
     pub fn given(&self) -> Option<&Password> {
-        match self {
-            Self::Given(password) => Some(password),
-            Self::Stored(_) => None,
+        match &self.source {
+            Source::Given(password, _) => Some(password),
+            Source::Stored(_) => None,
         }
     }
 
-    pub fn password(&self, keyring: &dyn Keyring) -> Result<Option<Password>, SecretError> {
-        match self {
-            Self::Given(password) => Ok(Some(password.clone())),
-            Self::Stored(account) => keyring.get(account),
+    pub fn password(
+        &self,
+        keyring: &dyn Keyring,
+        destination: Option<&Destination>,
+    ) -> Result<Option<Password>, SecretError> {
+        match &self.source {
+            Source::Given(password, used_at) => {
+                let is_there =
+                    destination.is_none_or(|to| used_at.get_or_init(|| to.clone()) == to);
+                Ok(is_there.then(|| password.clone()))
+            }
+            Source::Stored(connection) => keyring.get(&connection.keyring_account(destination)),
         }
     }
+
+    pub fn is_stored_as(&self, account: &str, destination: Option<&Destination>) -> bool {
+        matches!(&self.source, Source::Stored(connection)
+            if connection.keyring_account(destination) == account)
+    }
+}
+
+// Where the passwords of a connection are. It asks `ssh`, so it stays off the main thread, and
+// `ssh` can run a command of the user's config: a host the user has not agreed to is not named to
+// it, and has no password
+pub fn destination(
+    connection: &Connection,
+    approval: Option<&Approval>,
+    tool: &SshTool,
+    runtime: &tokio::runtime::Handle,
+) -> Result<Option<Destination>, SecretError> {
+    let Some(ssh) = &connection.ssh else {
+        return Ok(None);
+    };
+    if Approval::is_needed(approval, connection) {
+        let host = ssh.host();
+        return Err(SecretError::NoDestination(format!(
+            "{host} is not approved on this computer"
+        )));
+    }
+
+    runtime
+        .block_on(tool.resolve(ssh))
+        .map(Some)
+        .map_err(|error| SecretError::NoDestination(error.text))
+}
+
+// Of the password or the passphrase that `ssh` wants
+pub fn ssh_account(ssh: &Ssh, destination: &Destination) -> String {
+    let secret = match ssh.sign_in() {
+        SignIn::Key(path) => format!("key {path:?}"),
+        SignIn::Agent | SignIn::Password => "password".to_string(),
+    };
+
+    format!("{} {secret}", ssh_part(destination))
 }
 
 pub struct SystemKeyring;

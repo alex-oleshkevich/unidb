@@ -1,15 +1,21 @@
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::{StreamExt as _, stream};
 use secrecy::ExposeSecret as _;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::UnixStream;
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::{ErrorPosition, Severity, SqlState};
+use tokio_postgres::tls::{MakeTlsConnect, TlsConnect, TlsStream};
 use tokio_postgres::types::Type;
-use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, Error, SimpleQueryMessage};
+use tokio_postgres::{
+    AsyncMessage, CancelToken, Client, Config, Connection, Error, SimpleQueryMessage,
+};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::run::{Cell, Column, Kind, Messages, Sink};
@@ -21,10 +27,39 @@ use super::{
 // The server takes a cancel without an answer, so this is the time to act on it
 const CANCEL_LANDS: Duration = Duration::from_millis(500);
 
+// The certificate is of the server, whatever the way to it is
+#[derive(Clone)]
+struct Tunneled {
+    socket: PathBuf,
+    host: String,
+}
+
+impl Tunneled {
+    async fn connect(
+        &self,
+        tls: &MakeRustlsConnect,
+    ) -> Result<
+        (
+            UnixStream,
+            impl TlsConnect<UnixStream, Stream: Send, Future: Send> + use<>,
+        ),
+        DbError,
+    > {
+        let tls = MakeTlsConnect::<UnixStream>::make_tls_connect(&mut tls.clone(), &self.host)
+            .map_err(|error| DbError::new(format!("TLS: {error}")))?;
+        let stream = UnixStream::connect(&self.socket)
+            .await
+            .map_err(|error| DbError::lost(format!("cannot reach the tunnel: {error}")))?;
+
+        Ok((stream, tls))
+    }
+}
+
 pub struct Postgres {
     client: Client,
     connection: AbortHandle,
     tls: MakeRustlsConnect,
+    tunneled: Option<Tunneled>,
     access: Access,
     notices: Arc<Mutex<Messages>>,
 }
@@ -32,12 +67,22 @@ pub struct Postgres {
 pub struct Canceller {
     token: CancelToken,
     tls: MakeRustlsConnect,
+    tunneled: Option<Tunneled>,
 }
 
 impl Canceller {
     pub async fn cancel(&self) -> bool {
-        let request = self.token.cancel_query(self.tls.clone());
-        matches!(timeout(CANCEL_TIMEOUT, request).await, Ok(Ok(())))
+        let request = async {
+            let Some(tunneled) = &self.tunneled else {
+                return self.token.cancel_query(self.tls.clone()).await.is_ok();
+            };
+            match tunneled.connect(&self.tls).await {
+                Ok((stream, tls)) => self.token.cancel_query_raw(stream, tls).await.is_ok(),
+                Err(_) => false,
+            }
+        };
+
+        timeout(CANCEL_TIMEOUT, request).await.unwrap_or(false)
     }
 }
 
@@ -47,6 +92,7 @@ impl Postgres {
         password: Option<&Password>,
         access: Access,
         schema: Option<&str>,
+        socket: Option<&Path>,
     ) -> Result<Self, DbError> {
         let mut config = Config::new();
         config
@@ -79,33 +125,35 @@ impl Postgres {
         }
 
         let tls = MakeRustlsConnect::new(tls::read_files(server, tls::client_config).await?);
-        let (client, mut connection) = config
-            .connect(tls.clone())
-            .await
-            .map_err(|error| db_error(&error, ""))?;
+        let tunneled = socket.map(|socket| Tunneled {
+            socket: socket.to_path_buf(),
+            // A folder with a socket has no name to check
+            host: if server.host.starts_with('/') {
+                "localhost".to_string()
+            } else {
+                server.host.clone()
+            },
+        });
         let notices = Arc::new(Mutex::new(Messages::default()));
-        let heard = notices.clone();
-        let connection = tokio::spawn(async move {
-            let mut messages = stream::poll_fn(move |cx| connection.poll_message(cx));
-            while let Some(Ok(message)) = messages.next().await {
-                if let AsyncMessage::Notice(notice) = message {
-                    let mut parts = vec![notice.severity(), ": ", notice.message()];
-                    if let Some(detail) = notice.detail() {
-                        parts.extend(["\nDETAIL: ", detail]);
-                    }
-                    if let Some(hint) = notice.hint() {
-                        parts.extend(["\nHINT: ", hint]);
-                    }
-                    lock(&heard).push(&parts);
-                }
+        let (client, connection) = match &tunneled {
+            None => {
+                let opened = config.connect(tls.clone()).await;
+                let (client, connection) = opened.map_err(|error| db_error(&error, ""))?;
+                (client, listen(connection, notices.clone()))
             }
-        })
-        .abort_handle();
+            Some(tunneled) => {
+                let (stream, tls) = tunneled.connect(&tls).await?;
+                let opened = config.connect_raw(stream, tls).await;
+                let (client, connection) = opened.map_err(|error| db_error(&error, ""))?;
+                (client, listen(connection, notices.clone()))
+            }
+        };
 
         Ok(Self {
             client,
             connection,
             tls,
+            tunneled,
             access,
             notices,
         })
@@ -115,6 +163,7 @@ impl Postgres {
         Canceller {
             token: self.client.cancel_token(),
             tls: self.tls.clone(),
+            tunneled: self.tunneled.clone(),
         }
     }
 
@@ -246,6 +295,31 @@ impl Postgres {
 
         Ok(affected)
     }
+}
+
+// Carries the session and keeps what the server says beside the results
+fn listen<S, T>(mut connection: Connection<S, T>, heard: Arc<Mutex<Messages>>) -> AbortHandle
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    T: TlsStream + Unpin + Send + 'static,
+{
+    let carrying = tokio::spawn(async move {
+        let mut messages = stream::poll_fn(move |cx| connection.poll_message(cx));
+        while let Some(Ok(message)) = messages.next().await {
+            if let AsyncMessage::Notice(notice) = message {
+                let mut parts = vec![notice.severity(), ": ", notice.message()];
+                if let Some(detail) = notice.detail() {
+                    parts.extend(["\nDETAIL: ", detail]);
+                }
+                if let Some(hint) = notice.hint() {
+                    parts.extend(["\nHINT: ", hint]);
+                }
+                lock(&heard).push(&parts);
+            }
+        }
+    });
+
+    carrying.abort_handle()
 }
 
 fn lock(messages: &Mutex<Messages>) -> MutexGuard<'_, Messages> {

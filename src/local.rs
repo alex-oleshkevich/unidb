@@ -65,14 +65,16 @@ impl Approval {
         self.target == connection.details()
     }
 
-    // A key signs in as the user, so a project file can not pick one before the user has seen it
+    // A key signs in as the user, and so does `ssh`, so a project file can not pick a key or a
+    // host for them before the user has seen it
     pub fn is_needed(approval: Option<&Self>, connection: &Connection) -> bool {
         match approval {
             Some(approval) => !approval.covers(connection),
-            None => connection
-                .target
-                .server()
-                .is_some_and(|server| server.client_cert.is_some()),
+            None => {
+                let server = connection.target.server();
+                connection.ssh.is_some()
+                    || server.is_some_and(|server| server.client_cert.is_some())
+            }
         }
     }
 
@@ -226,8 +228,9 @@ impl Local {
     }
 
     // A database opened by its address has no project, so its address stands for the id
-    pub fn id_of(target: &Target) -> String {
-        let place = match target {
+    pub fn id_of(connection: &Connection) -> String {
+        let target = &connection.target;
+        let mut place = match target {
             Target::Sqlite(path) => format!("{path:?}"),
             Target::Postgres(server) | Target::MySql(server) => format!(
                 "{:?} {} {} {:?} {:?}",
@@ -238,6 +241,9 @@ impl Local {
                 server.database
             ),
         };
+        if let Some(ssh) = &connection.ssh {
+            place += &format!(" ssh {:?} {:?} {:?}", ssh.user(), ssh.host(), ssh.jump());
+        }
 
         hex::encode(Sha256::digest(place))
     }

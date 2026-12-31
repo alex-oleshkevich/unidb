@@ -11,6 +11,7 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 use crate::db::{Access, CertFile, ClientCert, Engine, Server, Target, Tls, is_local_host};
 use crate::files::{self, OnDisk};
 use crate::settings::{Layer, SPECS, Setting, Value};
+use crate::ssh::{Destination, SignIn, Ssh};
 
 pub const FILE: &str = "unidb.toml";
 const QUERIES: &str = "queries";
@@ -53,6 +54,7 @@ pub struct Connection {
     pub name: String,
     pub kind: ConnectionKind,
     pub target: Target,
+    pub ssh: Option<Ssh>,
 }
 
 impl Connection {
@@ -106,6 +108,19 @@ impl Connection {
                 ]);
             }
         }
+        if let Some(ssh) = &self.ssh {
+            details.push(("SSH", ssh.host()));
+            details.extend(ssh.user().map(|user| ("SSH user", user.to_string())));
+            details.push((
+                "SSH sign in",
+                match ssh.sign_in() {
+                    SignIn::Agent => "Agent".to_string(),
+                    SignIn::Key(path) => path.display().to_string(),
+                    SignIn::Password => "Password".to_string(),
+                },
+            ));
+            details.extend(ssh.jump().map(|jump| ("Jump host", jump.to_string())));
+        }
 
         details
             .into_iter()
@@ -114,7 +129,18 @@ impl Connection {
     }
 
     // Every part that decides who receives the password: change one, and the stored one is not found
-    pub fn keyring_account(&self) -> String {
+    // The destination is what `ssh -G` says about the SSH host, not the name of it
+    pub fn keyring_account(&self, destination: Option<&Destination>) -> String {
+        let direct = self.direct_account();
+        match (&self.ssh, destination) {
+            (None, _) => direct,
+            (Some(_), Some(destination)) => format!("{direct} {}", ssh_part(destination)),
+            // Nothing is ever stored under it
+            (Some(_), None) => format!("{direct} ssh nowhere"),
+        }
+    }
+
+    fn direct_account(&self) -> String {
         let kind = match self.kind {
             ConnectionKind::Local => "local",
             ConnectionKind::Staging => "staging",
@@ -152,9 +178,29 @@ impl Connection {
     }
 }
 
+pub fn ssh_part(destination: &Destination) -> String {
+    let Destination {
+        user,
+        host,
+        port,
+        jump,
+    } = destination;
+
+    format!("ssh {user:?} {host:?} {port} {jump:?}")
+}
+
 // The name and the details of a keyring account, for the user to tell it from the others
 pub fn described(account: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = account.split(' ').collect();
+    if let ["ssh", user, host, port, ..] = parts[..] {
+        let [user, host] = [user, host].map(|text| text.trim_matches('"'));
+        let port = if port == "22" {
+            String::new()
+        } else {
+            format!(":{port}")
+        };
+        return Some((host.to_string(), format!("ssh {user}@{host}{port}")));
+    }
     let [engine, kind, host, port, user, database, tls, ..] = parts[..] else {
         return None;
     };
@@ -204,6 +250,11 @@ struct StoredConnection {
     ca: Option<PathBuf>,
     cert: Option<PathBuf>,
     key: Option<PathBuf>,
+    ssh_host: Option<String>,
+    ssh_user: Option<String>,
+    ssh_sign_in: Option<String>,
+    ssh_key: Option<PathBuf>,
+    ssh_jump: Option<String>,
 }
 
 pub struct Project {
@@ -566,6 +617,32 @@ fn connection(stored: StoredConnection, root: &Path) -> Result<Connection> {
     let name = stored.name.clone();
     let missing = |field: &str| format!("the connection {name:?} in {FILE} has no {field}");
 
+    let ssh = match &stored.ssh_host {
+        None => None,
+        Some(host) => {
+            let sign_in = match stored.ssh_sign_in.as_deref() {
+                None | Some("agent") => SignIn::Agent,
+                Some("key") => {
+                    let key = stored.ssh_key.as_ref();
+                    let key = key.with_context(|| missing("ssh_key"))?;
+                    SignIn::Key(ssh_key(key, root))
+                }
+                Some("password") => SignIn::Password,
+                Some(other) => {
+                    bail!("the connection {name:?} in {FILE} signs in to SSH with {other:?}")
+                }
+            };
+            let (user, jump) = (stored.ssh_user.as_deref(), stored.ssh_jump.as_deref());
+            Some(
+                Ssh::new(host, user, jump, sign_in)
+                    .with_context(|| format!("the connection {name:?} in {FILE}"))?,
+            )
+        }
+    };
+    if ssh.is_some() && stored.engine == "sqlite" {
+        bail!("the connection {name:?} in {FILE} opens a file through SSH, which unidb can not do");
+    }
+
     let target = match stored.engine.as_str() {
         "sqlite" => Target::Sqlite(root.join(stored.path.with_context(|| missing("path"))?)),
         engine @ ("postgres" | "mysql") => {
@@ -610,7 +687,17 @@ fn connection(stored: StoredConnection, root: &Path) -> Result<Connection> {
         name: stored.name,
         kind: stored.kind,
         target,
+        ssh,
     })
+}
+
+// `ssh` knows the home folder by its sign
+pub fn ssh_key(path: &Path, root: &Path) -> PathBuf {
+    if path.starts_with("~") {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
 }
 
 fn write_connection(table: &mut Table, connection: &Connection, root: &Path) -> Result<()> {
@@ -667,6 +754,25 @@ fn write_connection(table: &mut Table, connection: &Connection, root: &Path) -> 
         .map(|client_cert| relative(&client_cert.key, root))
         .transpose()?;
     set(table, "key", key);
+
+    let ssh = connection.ssh.as_ref();
+    let key = match ssh.map(Ssh::sign_in) {
+        Some(SignIn::Key(path)) => Some(relative(path, root)?),
+        _ => None,
+    };
+    set(table, "ssh_host", ssh.map(Ssh::host));
+    set(table, "ssh_user", ssh.and_then(Ssh::user));
+    set(
+        table,
+        "ssh_sign_in",
+        ssh.map(|ssh| match ssh.sign_in() {
+            SignIn::Agent => "agent",
+            SignIn::Key(_) => "key",
+            SignIn::Password => "password",
+        }),
+    );
+    set(table, "ssh_key", key);
+    set(table, "ssh_jump", ssh.and_then(Ssh::jump));
 
     Ok(())
 }

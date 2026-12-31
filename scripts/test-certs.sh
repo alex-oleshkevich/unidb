@@ -17,7 +17,7 @@ issue() { # NAME AUTHORITY COMMON_NAME EXTENSIONS
 
 authority ca
 authority other
-issue server ca localhost "subjectAltName=DNS:localhost,IP:127.0.0.1"
+issue server ca localhost "subjectAltName=DNS:localhost,DNS:postgres,DNS:mysql,IP:127.0.0.1"
 issue signed ca signed "extendedKeyUsage=clientAuth"
 issue stranger other signed "extendedKeyUsage=clientAuth"
 
@@ -29,3 +29,14 @@ printf '%s\n' "local all all trust" "hostssl all signed all cert" "host all all 
 cp ca.pem pg_hba.conf server.pem server.key server/
 chmod 755 . server
 chmod 644 server/*
+
+# "locked" has the passphrase "locked", and "other" is a host key the servers do not have
+mkdir ssh sshd
+for name in open host other; do
+    ssh-keygen -q -t ed25519 -N '' -C "$name" -f "ssh/$name"
+done
+ssh-keygen -q -t ed25519 -N locked -C locked -f ssh/locked
+cat ssh/open.pub ssh/locked.pub >sshd/authorized_keys
+mv ssh/host sshd/host
+chmod 644 sshd/host
+chmod 755 sshd

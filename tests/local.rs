@@ -12,6 +12,7 @@ fn connection(path: &str) -> Connection {
         name: "till".into(),
         kind: ConnectionKind::Local,
         target: Target::Sqlite(PathBuf::from(path)),
+        ssh: None,
     }
 }
 
