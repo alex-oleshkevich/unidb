@@ -924,11 +924,15 @@ pub fn fuzzy(typed: &str) -> impl FnMut(&str) -> Option<u32> {
 pub fn matched(typed: &str, name: &str) -> Vec<Range<usize>> {
     let (pattern, mut matcher) = matcher(typed);
     let mut places = Vec::new();
-    pattern.indices(
+    let score = pattern.indices(
         Utf32Str::new(name, &mut Vec::new()),
         &mut matcher,
         &mut places,
     );
+    // With several words the first ones leave their places even when the last does not match
+    if score.is_none() {
+        return Vec::new();
+    }
     places.sort_unstable();
     places.dedup();
 

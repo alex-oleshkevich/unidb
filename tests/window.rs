@@ -23,6 +23,13 @@ use unidb::project::Project;
 use unidb::secrets::{Keyring, SecretError};
 
 const PATIENCE: Duration = Duration::from_secs(10);
+const SQLITE_FILE: &str = r#"
+[[connections]]
+id = "till"
+name = "till"
+engine = "sqlite"
+path = "till.db"
+"#;
 const KEY_FILE: &str = r#"
 [[connections]]
 id = "shop"
@@ -66,11 +73,19 @@ struct Opening {
 }
 
 fn open(file: &str, cx: &mut TestAppContext) -> Opening {
+    open_queries(file, &[], cx)
+}
+
+fn open_queries(file: &str, queries: &[(&str, &str)], cx: &mut TestAppContext) -> Opening {
     let runtime = Runtime::new().unwrap();
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     if !file.is_empty() {
         fs::write(root.path().join("unidb.toml"), file).unwrap();
+    }
+    fs::create_dir(root.path().join("queries")).unwrap();
+    for (name, text) in queries {
+        fs::write(root.path().join("queries").join(name), text).unwrap();
     }
     let local = Local::at(data.path());
     let known = local.opened(root.path()).unwrap();
@@ -78,7 +93,7 @@ fn open(file: &str, cx: &mut TestAppContext) -> Opening {
     let opened = Opened {
         name: "test".into(),
         connections: project.connections().to_vec(),
-        queries: Vec::new(),
+        queries: project.queries().unwrap(),
         password: None,
         scratchpad: local.scratchpad(&known.project_id),
         project: Some(OpenedProject {
@@ -128,6 +143,21 @@ impl Opening {
             act(window, cx)
         })
         .unwrap()
+    }
+
+    fn sees(&self, label: &str, cx: &mut TestAppContext) -> bool {
+        self.with(cx, |window, _| !window.find_all_by_label(label).is_empty())
+    }
+
+    fn lists(&self, label: &str, cx: &mut TestAppContext) -> bool {
+        self.with(cx, |window, _| {
+            let palette = window.within("palette");
+            !palette.find_all_by_label(label).is_empty()
+        })
+    }
+
+    fn press(&self, key: &str, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| window.press(key, cx));
     }
 
     fn check(&self, cx: &mut TestAppContext) -> String {
@@ -494,4 +524,120 @@ fn a_second_address_brings_no_certificates_of_the_first(cx: &mut TestAppContext)
     for label in ["CA file", "Client cert", "Client key"] {
         assert_eq!(opening.value(label, cx), "", "{label}");
     }
+}
+
+// Ctrl+P is for tables and queries alone, and Ctrl+K is for everything.
+// GIVEN a project with the query "quiet.sql"
+// WHEN "qui" is typed after Ctrl+P, and then after Ctrl+K
+// THEN the first list has the query and not the command "Quit"
+// AND the second one has both
+#[gpui_kit::test]
+fn only_the_palette_shows_commands(cx: &mut TestAppContext) {
+    let opening = open_queries(SQLITE_FILE, &[("quiet.sql", "select 1")], cx);
+
+    opening.press("secondary-p", cx);
+    opening.with(cx, |window, cx| window.input("qui", cx));
+    assert!(opening.lists("quiet.sql", cx));
+    assert!(!opening.lists("Quit", cx));
+    opening.press("escape", cx);
+
+    opening.press("secondary-k", cx);
+    opening.with(cx, |window, cx| window.input("qui", cx));
+    assert!(opening.lists("quiet.sql", cx));
+    assert!(opening.lists("Quit", cx));
+}
+
+// A query is found by what it says when its name says nothing.
+// GIVEN the queries "a.sql" with "FROM shipments" in it and "b.sql" without
+// WHEN "from ship" is typed after Ctrl+P
+// THEN "a.sql" is the only one left
+#[gpui_kit::test]
+fn finds_a_query_by_its_text(cx: &mut TestAppContext) {
+    let queries = [("a.sql", "select *\nFROM shipments"), ("b.sql", "select 1")];
+    let opening = open_queries(SQLITE_FILE, &queries, cx);
+
+    opening.press("secondary-p", cx);
+    opening.with(cx, |window, cx| window.input("from ship", cx));
+
+    assert!(opening.lists("a.sql", cx));
+    assert!(!opening.lists("b.sql", cx));
+}
+
+// The scratchpad has its own key.
+// GIVEN a project with a connection
+// WHEN Ctrl+Shift+S is pressed
+// THEN the scratchpad is open
+#[gpui_kit::test]
+fn a_key_opens_the_scratchpad(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let shown = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| window.find_all_by_label("Scratchpad").len())
+    };
+    // The tree may name it too
+    let before = shown(cx);
+
+    opening.press("secondary-shift-s", cx);
+
+    assert!(shown(cx) > before);
+}
+
+// The lock in the status bar leads to the question that opens it.
+// GIVEN a query on a connection that may only read
+// WHEN "Read-only" in the status bar is clicked
+// THEN the tab asks whether to allow writes
+#[gpui_kit::test]
+fn the_status_bar_leads_to_allowing_writes(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    assert!(!opening.sees("Allow", cx));
+
+    opening.with(cx, |window, cx| window.click("status-read-only", cx));
+
+    assert!(opening.sees("Allow", cx));
+}
+
+// The rows keep their room in a small window.
+// GIVEN an 800 px wide window with the tree open
+// WHEN the value panel opens
+// THEN the tree is hidden, and it comes back when the panel closes
+// AND it comes back when the window becomes 1280 px wide with the panel still open
+#[gpui_kit::test]
+fn the_tree_gives_its_place_to_the_value_panel(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let resize = |width: f32, cx: &mut TestAppContext| {
+        cx.simulate_window_resize(opening.window, size(px(width), px(600.)));
+    };
+    let has_tree =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("filter").is_some());
+    resize(800., cx);
+    assert!(has_tree(cx));
+
+    opening.press("secondary-alt-b", cx);
+    assert!(!has_tree(cx));
+    opening.press("secondary-alt-b", cx);
+    assert!(has_tree(cx));
+
+    opening.press("secondary-alt-b", cx);
+    assert!(!has_tree(cx));
+    resize(1280., cx);
+    assert!(has_tree(cx));
+}
+
+// A tree the user asks for beside the panel is theirs to keep.
+// GIVEN an 800 px wide window whose tree is hidden by the value panel
+// WHEN Ctrl+B shows the tree, hides it again, and the panel closes
+// THEN the tree stays hidden, as the user left it
+#[gpui_kit::test]
+fn a_tree_closed_by_hand_stays_closed(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let has_tree =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("filter").is_some());
+    cx.simulate_window_resize(opening.window, size(px(800.), px(600.)));
+    opening.press("secondary-alt-b", cx);
+
+    opening.press("secondary-b", cx);
+    assert!(has_tree(cx));
+    opening.press("secondary-b", cx);
+    opening.press("secondary-alt-b", cx);
+
+    assert!(!has_tree(cx));
 }

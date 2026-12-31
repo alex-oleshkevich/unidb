@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
@@ -11,15 +12,17 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
     HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, StyledText, Window, div, px,
+    Styled as _, StyledText, Window, div, px, relative,
 };
 use rever_ui::{Palette, key_text, palette, palette_layer};
 
 use super::controls::small;
 use super::tree::production_dot;
 use crate::completion::{fuzzy, matched};
+use crate::project::query_texts;
 
 const MAX_SHOWN: usize = 100;
+const DETAIL_CHARS: usize = 80;
 
 pub enum Pick {
     Table { entry: usize, table: usize },
@@ -36,6 +39,11 @@ pub struct Found {
     pub pick: Pick,
 }
 
+struct QueryText {
+    start: SharedString,
+    lowercase: String,
+}
+
 pub enum FinderEvent {
     Picked(usize),
     NewQuery(usize),
@@ -44,35 +52,83 @@ pub enum FinderEvent {
 
 pub struct Finder {
     pub all: Rc<Vec<Found>>,
+    texts: Vec<Option<QueryText>>,
     shown: Vec<usize>,
     query: String,
+    placeholder: &'static str,
     command: Entity<CommandState>,
 }
 
 impl EventEmitter<FinderEvent> for Finder {}
 
 impl Finder {
-    pub fn new(all: Vec<Found>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        all: Vec<Found>,
+        queries: Vec<PathBuf>,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let command = cx.new(|cx| CommandState::new(window, cx));
         command.read(cx).focus_handle(cx).focus(window, cx);
         let mut this = Self {
             all: Rc::new(all),
+            texts: Vec::new(),
             shown: Vec::new(),
             query: String::new(),
+            placeholder,
             command,
         };
         this.search("", cx);
+        this.read(queries, cx);
 
         this
     }
 
+    // The palette opens at once, and the texts join it when they are read
+    fn read(&self, queries: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let work = cx.background_spawn(async move {
+            query_texts(&queries)
+                .into_iter()
+                .map(|text| {
+                    text.map(|text| QueryText {
+                        start: first_words(&text).into(),
+                        lowercase: text.to_lowercase(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let texts = work.await;
+            this.update(cx, |this, cx| {
+                this.texts = texts;
+                let query = this.query.clone();
+                this.search(&query, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn text(&self, found: &Found) -> Option<&QueryText> {
+        match found.pick {
+            Pick::Query(index) => self.texts.get(index)?.as_ref(),
+            Pick::Table { .. } | Pick::Scratchpad | Pick::Command(_) => None,
+        }
+    }
+
     fn search(&mut self, query: &str, cx: &mut Context<Self>) {
         let mut score = fuzzy(query);
+        let words = query.trim().to_lowercase();
         let mut scored: Vec<(u32, usize)> = self
             .all
             .iter()
             .enumerate()
-            .filter_map(|(index, found)| score(&found.label).map(|score| (score, index)))
+            .filter_map(|(index, found)| {
+                let in_text = || self.text(found)?.lowercase.contains(&words).then_some(0);
+                let score = score(&found.label).or_else(in_text)?;
+                Some((score, index))
+            })
             .collect();
         if !query.is_empty() {
             scored.sort_by_key(|(score, index)| (Reverse(*score), self.all[*index].label.len()));
@@ -101,12 +157,13 @@ impl Render for Finder {
             let all = self.all.clone();
             let index = *index;
             let marks = matched(&self.query, &all[index].label);
+            let start = self.text(&all[index]).map(|text| text.start.clone());
             CommandItem::new()
                 .label(all[index].label.clone())
-                .child(move |_, cx| found_row(&all[index], &marks, cx))
+                .child(move |_, cx| found_row(&all[index], start.clone(), &marks, cx))
         });
         let list = palette(&self.command, window)
-            .placeholder("Command or object")
+            .placeholder(self.placeholder)
             .filterable(false)
             .group(CommandGroup::new().items(items))
             .on_query(move |query, _, cx| {
@@ -192,11 +249,31 @@ impl Render for Finder {
     }
 }
 
-fn found_row(found: &Found, marks: &[Range<usize>], cx: &App) -> impl IntoElement + use<> {
+fn first_words(text: &str) -> String {
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if line.chars().count() >= DETAIL_CHARS {
+            break;
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.extend(word.chars().take(DETAIL_CHARS));
+    }
+
+    line
+}
+
+fn found_row(
+    found: &Found,
+    start: Option<SharedString>,
+    marks: &[Range<usize>],
+    cx: &App,
+) -> impl IntoElement + use<> {
     let palette = *cx.global::<Palette>();
     let detail = match &found.pick {
         Pick::Command(action) => key_text(action.as_ref(), cx).unwrap_or_default(),
-        _ => found.detail.clone(),
+        _ => start.unwrap_or(found.detail.clone()),
     };
 
     h_flex()
@@ -234,6 +311,8 @@ fn found_row(found: &Found, marks: &[Range<usize>], cx: &App) -> impl IntoElemen
         .child(
             div()
                 .flex_none()
+                .max_w(relative(0.6))
+                .truncate()
                 .text_size(px(12.))
                 .text_color(palette.faint)
                 .child(detail),

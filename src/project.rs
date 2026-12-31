@@ -1,5 +1,5 @@
-use std::fs;
-use std::io::{ErrorKind, Write as _};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -12,6 +12,8 @@ use crate::files;
 
 pub const FILE: &str = "unidb.toml";
 const QUERIES: &str = "queries";
+const MAX_SEARCHED_FILE: u64 = 64 * 1024;
+const MAX_SEARCHED: usize = 4 * 1024 * 1024;
 const MAX_MEGABYTES: u64 = 1;
 pub const MAX_QUERY_MEGABYTES: u64 = 16;
 
@@ -325,6 +327,31 @@ pub fn replace_capped(path: &Path, text: &str, max_megabytes: u64) -> Result<()>
         .with_context(|| format!("cannot save {}", path.display()))?;
 
     replace_file(path, text)
+}
+
+// What the palette searches: the start of every query, None for one it can not read
+pub fn query_texts(paths: &[PathBuf]) -> Vec<Option<String>> {
+    let mut left = MAX_SEARCHED;
+
+    paths
+        .iter()
+        .map(|path| {
+            // A pipe would hang the reader
+            if left == 0 || !fs::metadata(path).ok()?.is_file() {
+                return None;
+            }
+
+            let mut bytes = Vec::new();
+            File::open(path)
+                .ok()?
+                .take(MAX_SEARCHED_FILE.min(left as u64))
+                .read_to_end(&mut bytes)
+                .ok()?;
+            left -= bytes.len();
+
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .collect()
 }
 
 pub fn replace_file(path: &Path, text: &str) -> Result<()> {

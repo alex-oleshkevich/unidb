@@ -13,7 +13,7 @@ use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tree::{TreeEvent, TreeState, tree as kit_tree};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyView, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
@@ -27,7 +27,7 @@ use rever_ui::{
 };
 
 use super::connection_form::{ConnectionForm, FormEvent};
-use super::controls::{heading, menu_item, normal, text_input};
+use super::controls::{heading, menu_item, normal, small, text_input};
 use super::dialogs::{Changed, DialogEvent, SaveAs, SignIn};
 use super::finder::{Finder, FinderEvent, Found, Pick};
 use super::frame_stats::FrameStats;
@@ -41,9 +41,10 @@ use super::tree::{self, Node, TreeRows, connection_row, group_row, schema_row};
 use super::value_panel::ValuePanel;
 use super::window_controls::window_controls;
 use super::{
-    CloseTab, CloseWindow, FilterTree, NewConnection, NewProject, NewQuery, NextPane, OpenFinder,
-    OpenFolder, OpenRow, Opened, Quit, RunAll, RunStatement, Runtime, SaveQuery, ShowValue,
-    StopStatement, ToggleTheme, ToggleTree, ToggleValue, save_to_project, windows,
+    CloseTab, CloseWindow, FilterTree, GoToObject, NewConnection, NewProject, NewQuery, NextPane,
+    OpenFinder, OpenFolder, OpenRow, OpenScratchpad, Opened, Quit, RunAll, RunStatement, Runtime,
+    SaveQuery, ShowValue, StopStatement, ToggleTheme, ToggleTree, ToggleValue, save_to_project,
+    windows,
 };
 use crate::catalog::{Catalog, Table};
 use crate::completion::quoted;
@@ -58,6 +59,8 @@ const MESSAGE_CHARS: usize = 500;
 const PATH_CHARS: usize = 28;
 const ROW_HEIGHT: f32 = 26.;
 const QUERIES_MAX_HEIGHT: f32 = 220.;
+// Narrower than this the tree gives its place to the right panel
+const BESIDE_PANEL_WIDTH: f32 = 940.;
 
 type Act = fn(&mut Shell, Node, &mut Window, &mut Context<Shell>);
 type ActOnConnection = fn(&mut Shell, usize, &mut Window, &mut Context<Shell>);
@@ -144,6 +147,11 @@ impl Render for DraggedTab {
     }
 }
 
+// The right panel is open in a narrow window
+struct Tight {
+    tree_comes_back: bool,
+}
+
 pub struct Shell {
     name: SharedString,
     entries: Vec<Entry>,
@@ -167,6 +175,7 @@ pub struct Shell {
     active: usize,
     untitled: usize,
     workbench: Entity<WorkbenchState>,
+    tight: Option<Tight>,
     value_panel: Entity<ValuePanel>,
     focus: FocusHandle,
     frame_stats: Option<Rc<RefCell<FrameStats>>>,
@@ -207,6 +216,8 @@ impl Shell {
                 .update(cx, |shell, cx| shell.may_close(window, cx))
                 .unwrap_or(true)
         });
+        cx.observe_window_bounds(window, |this, window, cx| this.fit_tree(window, cx))
+            .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
 
@@ -264,6 +275,7 @@ impl Shell {
             active: 0,
             untitled: 0,
             workbench,
+            tight: None,
             value_panel: {
                 let shell = cx.entity();
                 cx.new(|cx| ValuePanel::new(&shell, window, cx))
@@ -1212,7 +1224,56 @@ impl Shell {
     fn toggle_value(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workbench
             .update(cx, |state, cx| state.toggle(Side::Right, window, cx));
+        self.fit_tree(window, cx);
         cx.notify();
+    }
+
+    // What the user opens or closes stays as they left it
+    fn toggle_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tight) = &mut self.tight {
+            tight.tree_comes_back = false;
+        }
+        self.switch_tree(window, cx);
+    }
+
+    fn switch_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_focus = self.in_tree(window, cx);
+        self.workbench
+            .update(cx, |state, cx| state.toggle(Side::Left, window, cx));
+        if !has_focus {
+            return;
+        }
+
+        // Keys do not reach the window from a hidden row
+        match self.tabs.get(self.active) {
+            Some(tab) => tab.focus(window, cx),
+            None => self.focus.focus(window, cx),
+        }
+    }
+
+    fn in_tree(&self, window: &Window, cx: &App) -> bool {
+        [&self.tree, &self.query_tree]
+            .iter()
+            .any(|tree| tree.focus_handle(cx).contains_focused(window, cx))
+    }
+
+    fn fit_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panels = self.workbench.read(cx).panels();
+        let is_tight = panels.right.open && window.viewport_size().width < px(BESIDE_PANEL_WIDTH);
+        if is_tight == self.tight.is_some() {
+            return;
+        }
+
+        if is_tight {
+            self.tight = Some(Tight {
+                tree_comes_back: panels.left.open,
+            });
+            if panels.left.open {
+                self.switch_tree(window, cx);
+            }
+        } else if self.tight.take().is_some_and(|tight| tight.tree_comes_back) {
+            self.switch_tree(window, cx);
+        }
     }
 
     // None while the panel is closed, so that it reads nothing
@@ -1427,7 +1488,7 @@ impl Shell {
         false
     }
 
-    fn open_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_finder(&mut self, with_commands: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay.is_some() {
             return;
         }
@@ -1472,13 +1533,16 @@ impl Shell {
                 .enumerate()
                 .map(|(index, path)| plain(Lucide::FileCode, file_title(path), Pick::Query(index))),
         );
-        all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
-        let commands: [(&str, Box<dyn gpui_kit::Action>); 16] = [
+        if with_commands {
+            all.push(plain(Lucide::Pencil, "Scratchpad".into(), Pick::Scratchpad));
+        }
+        let commands: [(&str, Box<dyn gpui_kit::Action>); 17] = [
             ("Query: Run", Box::new(RunStatement)),
             ("Query: Run all", Box::new(RunAll)),
             ("Query: Stop", Box::new(StopStatement)),
             ("Query: New", Box::new(NewQuery)),
             ("Query: Save", Box::new(SaveQuery)),
+            ("Go to table or query…", Box::new(GoToObject)),
             ("Tab: Close", Box::new(CloseTab)),
             ("Connection: New…", Box::new(NewConnection)),
             ("Project: New", Box::new(NewProject)),
@@ -1491,14 +1555,19 @@ impl Shell {
             ("Quit", Box::new(Quit)),
             ("Tables: Filter", Box::new(FilterTree)),
         ];
-        all.extend(
-            commands.into_iter().map(|(label, action)| {
+        if with_commands {
+            all.extend(commands.into_iter().map(|(label, action)| {
                 plain(Lucide::Terminal, label.into(), Pick::Command(action))
-            }),
-        );
+            }));
+        }
+        let placeholder = if with_commands {
+            "Command or object"
+        } else {
+            "Table or query"
+        };
 
         let previous = self.close_menu(window, cx);
-        let finder = cx.new(|cx| Finder::new(all, window, cx));
+        let finder = cx.new(|cx| Finder::new(all, self.queries.clone(), placeholder, window, cx));
         let subscription = cx.subscribe_in(&finder, window, |this, finder, event, window, cx| {
             if let FinderEvent::NewQuery(index) = event
                 && let Pick::Table { entry, .. } = finder.read(cx).all[*index].pick
@@ -1538,9 +1607,7 @@ impl Shell {
         }
 
         let tab = self.tabs.get(self.active).cloned();
-        let in_tree = [&self.tree, &self.query_tree]
-            .iter()
-            .any(|tree| tree.focus_handle(cx).contains_focused(window, cx));
+        let in_tree = self.in_tree(window, cx);
         let tree_open = self.workbench.read(cx).panels().left.open;
         match tab {
             Some(tab) if in_tree || !tree_open => {
@@ -2053,7 +2120,9 @@ impl Shell {
                 .child(
                     icon_button("finder", IconName::Search, false, cx)
                         .tooltip_with_action("Command palette", &OpenFinder, None)
-                        .on_click(cx.listener(|this, _, window, cx| this.open_finder(window, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_finder(true, window, cx);
+                        })),
                 )
                 .child(window_controls(window, cx)),
         )
@@ -2089,15 +2158,17 @@ impl Shell {
     fn status(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tree_open = self.workbench.read(cx).panels().left.open;
         let active = self.tabs.get(self.active);
+        let is_table = matches!(active, Some(OpenTab::Table(_)));
+        let has_session = self
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.schema, Schema::Loaded { .. }));
 
         status_bar(cx)
             .child(
                 icon_button("toggle-tree", Lucide::Database, tree_open, cx)
                     .tooltip_with_action("Databases", &ToggleTree, None)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.workbench
-                            .update(cx, |state, cx| state.toggle(Side::Left, window, cx))
-                    })),
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_tree(window, cx))),
             )
             .children(active.map(|tab| {
                 let connection = tab.connection(cx);
@@ -2115,13 +2186,19 @@ impl Shell {
                 active
                     .filter(|tab| tab.access(cx) == Access::ReadOnly)
                     .map(|_| {
-                        h_flex()
-                            .px(px(6.))
-                            .gap(px(6.))
-                            .child(Icon::new(Lucide::Lock).size(px(14.)))
-                            .child("Read-only")
+                        small(Button::new("status-read-only"))
+                            .ghost()
+                            .icon(Lucide::Lock)
+                            .label("Read-only")
+                            .disabled(is_table && self.home.is_none())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_write_access(window, cx);
+                            }))
                     }),
             )
+            .when(active.is_none() && !has_session, |bar| {
+                bar.child(div().px(px(6.)).child("No connection"))
+            })
             .child(div().flex_1())
             .children(
                 active
@@ -2129,6 +2206,19 @@ impl Shell {
                     .flat_map(|tab| tab.status(cx))
                     .map(|text| div().px(px(6.)).child(text)),
             )
+    }
+
+    // A query can be let to write on its own, a table only with its whole connection
+    fn open_write_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.get(self.active) {
+            Some(OpenTab::Query(tab)) => {
+                tab.update(cx, |tab, cx| tab.open_unlock(true, window, cx));
+            }
+            Some(OpenTab::Table(_)) => {
+                self.open_form(Some(self.current_entry(cx)), window, cx);
+            }
+            None => {}
+        }
     }
 
     fn tab_strip(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2360,7 +2450,13 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save_query(window, cx)))
             .on_action(cx.listener(|this, _: &OpenFinder, window, cx| {
-                this.open_finder(window, cx);
+                this.open_finder(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoToObject, window, cx| {
+                this.open_finder(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenScratchpad, window, cx| {
+                this.open_scratchpad(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
                 this.open_form(None, window, cx);
@@ -2387,8 +2483,7 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &NextPane, window, cx| this.next_pane(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleTree, window, cx| {
-                this.workbench
-                    .update(cx, |state, cx| state.toggle(Side::Left, window, cx))
+                this.toggle_tree(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleValue, window, cx| {
                 this.toggle_value(window, cx);
