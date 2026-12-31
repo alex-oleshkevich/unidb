@@ -2082,6 +2082,10 @@ fn a_page_on_its_way_is_lost_with_the_server(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_saved_connection_does_not_repeat_a_page(cx: &mut TestAppContext) {
     let opening = open_items(cx);
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute("insert into items values (1)", [])
+        .unwrap();
     opening.filter(
         "id <= (with recursive n(x) as (select 1 union all select x + 1 from n) \
          select count(*) from n)",
