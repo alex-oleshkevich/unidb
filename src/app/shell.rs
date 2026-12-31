@@ -1303,7 +1303,7 @@ impl Shell {
         let Some(tab) = self.tabs.get(self.active).and_then(OpenTab::query).cloned() else {
             return;
         };
-        if !tab.update(cx, |tab, cx| tab.save(window, cx)) {
+        if !tab.update(cx, |tab, cx| tab.save(false, window, cx)) {
             self.name_query(tab, false, window, cx);
         }
     }
@@ -1388,16 +1388,13 @@ impl Shell {
     }
 
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        for tab in &self.tabs {
-            if matches!(tab.source(cx), Some(Source::Scratchpad(_))) {
-                tab.flush(cx).ok();
-            }
-        }
         let unsaved: Vec<String> = self
             .tabs
             .iter()
-            .filter(|tab| tab.is_dirty(cx))
-            .map(|tab| tab.title(cx).to_string())
+            .filter_map(|tab| {
+                let is_unsaved = tab.flush(cx).is_err() || tab.is_dirty(cx);
+                is_unsaved.then(|| tab.title(cx).to_string())
+            })
             .collect();
         if unsaved.is_empty() {
             return true;
@@ -1679,15 +1676,13 @@ impl Shell {
                     return;
                 };
                 match answer {
-                    Ok(0) if matches!(tab.source(cx), Some(Source::Untitled)) => {
-                        if let Some(tab) = tab.query().cloned() {
+                    Ok(0) => {
+                        if let Some(tab) = tab.query().cloned()
+                            && !tab.update(cx, |tab, cx| tab.save(true, window, cx))
+                        {
                             this.name_query(tab, true, window, cx);
                         }
                     }
-                    Ok(0) => match tab.flush(cx) {
-                        Ok(()) => this.remove_tab(index, window, cx),
-                        Err(error) => this.show(format!("{error:#}"), cx),
-                    },
                     Ok(1) => this.remove_tab(index, window, cx),
                     _ => {}
                 }
@@ -1695,6 +1690,15 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    pub fn remove_saved(&mut self, tab_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.tabs.iter().position(|tab| tab.entity_id() == tab_id);
+        if let Some(index) = index {
+            self.focus_behind(window, cx, |this, window, cx| {
+                this.remove_tab(index, window, cx);
+            });
+        }
     }
 
     fn remove_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {

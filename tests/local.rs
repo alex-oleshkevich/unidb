@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use unidb::db::{Access, CertFile, ClientCert, Server, Target, Tls};
-use unidb::local::{Approval, Local, State};
+use unidb::local::{AlreadyOpen, Approval, Claim, Local, State};
 use unidb::project::{Connection, ConnectionKind};
 
 fn connection(path: &str) -> Connection {
@@ -124,4 +124,21 @@ fn names_new_projects_apart() {
 
     assert!(first.ends_with("untitled"));
     assert!(second.ends_with("untitled 2"));
+}
+
+// Two windows never write one scratchpad.
+// GIVEN a scratchpad that one window has
+// WHEN another window asks for it, and asks again after the first one is gone
+// THEN it is refused as already open, and then it is given
+#[test]
+fn a_scratchpad_has_one_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratchpad = Local::at(dir.path()).scratchpad("shop");
+
+    let first = Claim::new(&scratchpad).unwrap();
+    let refused = Claim::new(&scratchpad).err().unwrap();
+    assert!(refused.is::<AlreadyOpen>(), "{refused:#}");
+
+    drop(first);
+    assert!(Claim::new(&scratchpad).is_ok());
 }

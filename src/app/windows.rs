@@ -1,15 +1,21 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, Global, WeakEntity};
+use anyhow::{Context as _, Result};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Context, Global, IntoElement, PromptButton, PromptLevel,
+    Render, Styled as _, WeakEntity, Window, WindowId, div,
+};
+use rever_ui::Palette;
 
 use super::shell::Shell;
 use super::{APP_ID, Opened, theme};
+use crate::local::{AlreadyOpen, Claim};
 
 struct Open {
     root: Option<PathBuf>,
     window: AnyWindowHandle,
     shell: WeakEntity<Shell>,
+    _claim: Claim,
 }
 
 #[derive(Default)]
@@ -17,7 +23,7 @@ pub struct Windows(Vec<Open>);
 
 impl Global for Windows {}
 
-pub fn open(opened: Opened, cx: &mut App) {
+pub fn open(opened: Opened, claim: Claim, cx: &mut App) {
     if activate(&opened.root(), cx) {
         return;
     }
@@ -31,6 +37,7 @@ pub fn open(opened: Opened, cx: &mut App) {
             root,
             window: window.window_handle(),
             shell: shell.downgrade(),
+            _claim: claim,
         });
         shell
     })
@@ -56,30 +63,72 @@ fn activate(root: &Option<PathBuf>, cx: &mut App) -> bool {
     })
 }
 
+pub fn forget(cx: &mut App, window_id: WindowId) {
+    cx.global_mut::<Windows>()
+        .0
+        .retain(|open| open.window.window_id() != window_id);
+}
+
 pub fn open_project(root: PathBuf, cx: &mut App, failed: impl FnOnce(String, &mut App) + 'static) {
-    let work = cx
-        .background_executor()
-        .spawn(async move { Opened::project(root) });
+    let place = Some(root.clone());
+    let work = cx.background_executor().spawn(async move {
+        let opened = Opened::project(root)?;
+        let claim = Claim::new(&opened.scratchpad)
+            .with_context(|| format!("cannot open {}", opened.name))?;
+        Ok((opened, claim))
+    });
     cx.spawn(async move |cx| {
-        let opened: Result<Opened> = work.await;
+        let opened: Result<(Opened, Claim)> = work.await;
         cx.update(|cx| match opened {
-            Ok(opened) => open(opened, cx),
+            Ok((opened, claim)) => open(opened, claim, cx),
+            Err(error) if error.is::<AlreadyOpen>() && activate(&place, cx) => {}
             Err(error) => failed(format!("{error:#}"), cx),
         })
     })
     .detach();
 }
 
+struct Notice;
+
+impl Render for Notice {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().bg(cx.global::<Palette>().editor)
+    }
+}
+
+// Started from the desktop, the program has no other place to say it
+pub fn say_open(name: &str, cx: &mut App) {
+    let options = rever_ui::window_options(APP_ID, name, cx);
+    let message = format!("{name} is open in another window");
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        theme::follow(window, cx);
+        let answer = window.prompt(
+            PromptLevel::Info,
+            &message,
+            None,
+            &[PromptButton::ok("Close")],
+            cx,
+        );
+        window
+            .spawn(cx, async move |cx| {
+                answer.await.ok();
+                cx.update(|window, _| window.remove_window()).ok();
+            })
+            .detach();
+        cx.new(|_| Notice)
+    })
+    .detach();
+}
+
 // Asks every window in turn; the last one to close ends the program
 pub fn quit(cx: &mut App) {
-    let windows: Vec<AnyWindowHandle> = cx
+    let windows: Vec<(AnyWindowHandle, WeakEntity<Shell>)> = cx
         .global::<Windows>()
         .0
         .iter()
-        .map(|open| open.window)
+        .map(|open| (open.window, open.shell.clone()))
         .collect();
-    for (index, open_window) in windows.into_iter().enumerate() {
-        let shell = cx.global::<Windows>().0[index].shell.clone();
+    for (open_window, shell) in windows {
         open_window
             .update(cx, |_, window, cx| {
                 shell

@@ -20,6 +20,24 @@ pub fn read(path: &Path, max_megabytes: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// What stands at a path now: a save must not replace what the user has not seen
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnDisk {
+    Gone,
+    Text(String),
+    Unreadable(String),
+}
+
+impl OnDisk {
+    pub fn read(path: &Path, max_megabytes: u64) -> Self {
+        match read_text(path, max_megabytes) {
+            Ok(text) => Self::Text(text),
+            Err(error) if error.kind() == ErrorKind::NotFound => Self::Gone,
+            Err(error) => Self::Unreadable(error.to_string()),
+        }
+    }
+}
+
 pub fn check_size(bytes: usize, max_megabytes: u64) -> Result<()> {
     if bytes as u64 > max_megabytes * MEGABYTE {
         return Err(Error::other(format!(
