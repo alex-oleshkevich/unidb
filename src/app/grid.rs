@@ -1,16 +1,19 @@
+use std::cell::Cell as Shared;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::menu::ShowContextMenu;
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, FocusableExt as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, Div, Entity, EventEmitter, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, MouseButton, MouseMoveEvent, ParentElement as _, Pixels, RenderOnce, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    IntoElement, MouseButton, MouseMoveEvent, ParentElement as _, Pixels, Point, RenderOnce,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px,
 };
 use rever_ui::Palette;
 
@@ -70,7 +73,7 @@ impl RenderOnce for GridView {
             move |cx: &mut App| table.update(cx, |table, cx| extend(table, rows, columns, cx))
         };
         let (up, down, left, right) = (step(-1, 0), step(1, 0), step(0, -1), step(0, 1));
-        let all = table.clone();
+        let (all, keyed) = (table.clone(), table.clone());
         let release = |table: &Entity<TableState<Grid>>| {
             let table = table.clone();
             move |cx: &mut App| table.update(cx, |table, _| table.delegate_mut().pressed = None)
@@ -85,6 +88,7 @@ impl RenderOnce for GridView {
             .on_action(move |_: &MarkLeft, _, cx| left(cx))
             .on_action(move |_: &MarkRight, _, cx| right(cx))
             .on_action(move |_: &MarkAll, _, cx| all.update(cx, mark_all))
+            .on_action(move |_: &ShowContextMenu, _, cx| keyed.update(cx, ask_menu))
             .capture_any_mouse_down(move |_, _, cx| begin(cx))
             .capture_any_mouse_up(move |_, _, cx| end(cx))
             .on_mouse_up_out(MouseButton::Left, move |_, _, cx| end_outside(cx))
@@ -150,6 +154,15 @@ fn mark_all(table: &mut TableState<Grid>, cx: &mut Context<TableState<Grid>>) {
     mark_to(table, 0, 1, cx);
 }
 
+// The same event as a right click on the selected cell
+fn ask_menu(table: &mut TableState<Grid>, cx: &mut Context<TableState<Grid>>) {
+    let grid = table.delegate_mut();
+    if let Some((row, column)) = grid.selected.filter(|(row, _)| *row < grid.rows.len()) {
+        grid.is_menu_keyed = true;
+        cx.emit(TableEvent::RightClickedCell(row, column));
+    }
+}
+
 pub struct Header {
     pub icon: Option<Lucide>,
     pub type_name: String,
@@ -169,6 +182,10 @@ pub struct Grid {
     // A column looked at in the selected row that may have no cell on the screen
     pub inspected: Option<usize>,
     pub is_done: bool,
+    // The menu about to open was asked for with a key
+    pub is_menu_keyed: bool,
+    // Where the selected cell was painted last
+    pub selected_corner: Rc<Shared<Point<Pixels>>>,
     // The place of the first row in the whole table
     pub first_row: usize,
     // Only a table sorts by a click on a header
@@ -261,12 +278,14 @@ impl Grid {
         });
     }
 
-    // The selection stays on its columns. When one end of it is hidden it shrinks, and a single
-    // column gives way to the next one
+    // The marked cells stay the same columns, or only the selected one stays: a column that comes
+    // between the ends was never chosen. A hidden end moves inward
     fn reorder(&mut self, change: impl FnOnce(&mut Self)) {
         let ends = [self.selected, self.anchor].map(|cell| cell.map(|(_, place)| place));
         let columns = ends.map(|place| self.data_column(place?));
+        let mut marked = self.marked_columns();
         change(self);
+        marked.retain(|column| self.order.contains(column));
 
         let [selected, anchor] = columns.map(|column| self.shown_place(column?));
         if let Some((_, place)) = &mut self.selected {
@@ -279,9 +298,21 @@ impl Grid {
             let next = (*place - usize::from(is_last)).min(self.order.len());
             *place = anchor.unwrap_or(next);
         }
-        if selected.is_none() && anchor.is_none() {
+        if self.marked_columns() != marked {
             self.anchor = None;
         }
+    }
+
+    fn marked_columns(&self) -> Vec<usize> {
+        let places = self.marked().map(|(_, places)| places);
+        let mut columns: Vec<usize> = places
+            .into_iter()
+            .flatten()
+            .filter_map(|place| self.data_column(place))
+            .collect();
+        columns.sort_unstable();
+
+        columns
     }
 
     // The next selected cell is again one end of the marked cells
@@ -700,7 +731,14 @@ impl TableDelegate for Grid {
                 .child((self.first_row + row + 1).to_string());
         }
         let text = text.when(self.selected == Some((row, column)), |text| {
-            text.border_2()
+            let corner = self.selected_corner.clone();
+            let place = canvas(
+                move |bounds, _, _| corner.set(bounds.bottom_left()),
+                |_, _, _, _| {},
+            );
+            text.relative()
+                .child(place.absolute().inset_0())
+                .border_2()
                 .px(px(6.))
                 .line_height(px(ROW_HEIGHT - 4.))
                 .border_color(palette.accent)

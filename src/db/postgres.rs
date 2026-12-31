@@ -175,8 +175,10 @@ impl Postgres {
                             Ok(Some(value)) => cell(value, kinds[index], sink),
                             Ok(None) => Cell::Null,
                             Err(error) => {
-                                let message = error.to_string();
-                                Cell::text(&message, sink.cap(message.len()))
+                                // Never a whole value, so nothing copies or exports it as one
+                                let head = error.to_string();
+                                let len = head.len() + 1;
+                                Cell::CutText { head, len }
                             }
                         })
                         .collect();

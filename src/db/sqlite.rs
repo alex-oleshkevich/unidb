@@ -118,10 +118,11 @@ fn cell(value: ValueRef<'_>, sink: &mut Sink) -> Cell {
         ValueRef::Null => Cell::Null,
         ValueRef::Integer(value) => Cell::Number(value.to_string()),
         ValueRef::Real(value) => Cell::Number(format!("{value:?}")),
-        ValueRef::Text(value) => {
-            let text = String::from_utf8_lossy(value);
-            Cell::text(&text, sink.cap(text.len()))
-        }
+        ValueRef::Text(value) => match str::from_utf8(value) {
+            Ok(text) => Cell::text(text, sink.cap(text.len())),
+            // Letters put in for the broken ones would pass for the value
+            Err(_) => Cell::bytes(value, sink.cap(value.len())),
+        },
         ValueRef::Blob(value) => Cell::bytes(value, sink.cap(value.len())),
     }
 }

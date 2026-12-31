@@ -6,9 +6,10 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TextSelection;
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Copy, Cut, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -16,16 +17,17 @@ use gpui_kit::component::tree::{TreeEvent, TreeState, tree as kit_tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyView, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    PathPromptOptions, PromptButton, PromptLevel, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, px,
+    AnyView, App, AppContext as _, Context, Entity, EntityId, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
+    PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, canvas, div, px,
 };
 use rever_ui::{
     Palette, Panel, Panels, Side, WorkbenchState, empty_state, icon_button, panel_head, picker,
     status_bar, text_button, title_bar, workbench,
 };
 
+use super::clipboard::{Claim, copy as copy_text};
 use super::column_order::ColumnOrder;
 use super::connection_form::{ConnectionForm, FormEvent};
 use super::controls::{heading, menu_item, normal, small, text_input};
@@ -2281,7 +2283,7 @@ impl Shell {
             let copy = |label: &'static str| {
                 let name = name.clone();
                 menu_item(label).on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                    copy_text(name.clone(), cx);
                 })
             };
 
@@ -2739,6 +2741,19 @@ impl Render for Shell {
             .relative()
             .track_focus(&self.focus)
             .key_context("Shell")
+            // The text fields of the kit write the clipboard on their own
+            .capture_action(|_: &Copy, _, cx| {
+                Claim::new(cx);
+            })
+            .capture_action(|_: &Cut, _, cx| {
+                Claim::new(cx);
+            })
+            .on_action(|_: &Copy, window, cx| {
+                if TextSelection::selected_text(window, cx).trim().is_empty() {
+                    Claim::give_back(cx);
+                }
+                cx.propagate();
+            })
             .bg(palette.bg)
             .text_color(palette.text)
             .font_family(cx.theme().font_family.clone())

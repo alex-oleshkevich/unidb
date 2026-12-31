@@ -18,10 +18,10 @@ use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, Anchor, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle,
-    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Point, PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, WeakEntity, Window, div, px, relative,
+    Action, Anchor, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point,
+    PromptButton, PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Task, WeakEntity, Window, div, px, relative,
 };
 use rever_ui::{
     Palette, disabled_option_row, icon_button, key_text, menu_entry, option_row, picker,
@@ -29,10 +29,12 @@ use rever_ui::{
 use tokio::task::JoinSet;
 
 use super::cell_menu::{
-    CellMenu, copy_items, copy_marked, focus_rows, follow, open_value, select_clicked,
+    CellMenu, copy_items, copy_marked, focus_rows, follow, menu_position, open_value,
+    select_clicked,
 };
+use super::clipboard::copy as copy_text;
 use super::controls::{menu_item, normal, segments, small, text_input};
-use super::exporter::{Asked, Exporter, Scope, Wanted};
+use super::exporter::{Asked, Exporter, NOTHING_MARKED, Scope, Wanted};
 use super::grid::{Grid, GridView};
 use super::history_panel::HistoryPanel;
 use super::result::{Closed, Offer, ResultPane, RunState, Statement, grouped};
@@ -650,7 +652,7 @@ impl QueryTab {
             copy_items(open_value(menu), &table, &exporter, row, column, cx)
         });
         let focus = table.focus_handle(cx);
-        let position = window.mouse_position();
+        let position = menu_position(&table, window, cx);
         self.menu = Some(CellMenu::open(
             focus,
             position,
@@ -663,12 +665,25 @@ impl QueryTab {
         ));
     }
 
+    // The shown result once no more rows are on their way
+    fn whole_grid(&self, cx: &App) -> Option<Entity<TableState<Grid>>> {
+        let is_busy = is_busy(&self.results.get(self.shown)?.state);
+        let grid = self.shown_grid()?;
+        let has_columns = grid.read(cx).delegate().has_columns();
+
+        (has_columns && !is_busy).then_some(grid)
+    }
+
     // The rows on the screen; the statement never runs again
     fn export(&mut self, exporter: Entity<Exporter>, asked: &Asked, cx: &mut Context<Self>) {
-        let Some(grid) = self.shown_grid() else {
+        let Some(grid) = self.whole_grid(cx) else {
             return;
         };
         let grid = grid.read(cx).delegate();
+        if asked.scope == Scope::Marked && grid.marked().is_none() {
+            exporter.update(cx, |exporter, cx| exporter.fail(NOTHING_MARKED, cx));
+            return;
+        }
         let (columns, order, rows) = match asked.scope {
             Scope::Marked => grid.marked_rows(false),
             Scope::Loaded | Scope::Filtered => grid.snapshot(usize::MAX),
@@ -679,12 +694,24 @@ impl QueryTab {
         });
     }
 
+    fn can_copy(&self, cx: &App) -> bool {
+        if self.view == View::Rows {
+            self.whole_grid(cx).is_some()
+        } else {
+            self.output.read(cx).text().len() > 0
+        }
+    }
+
     // The text of the view, and of the rows as a sheet takes them
     fn copy_result(&mut self, cx: &mut Context<Self>) {
+        if !self.can_copy(cx) {
+            return;
+        }
+
         if self.view != View::Rows {
             let text = self.output.read(cx).value().to_string();
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        } else if let Some(grid) = self.shown_grid() {
+            copy_text(text, cx);
+        } else if let Some(grid) = self.whole_grid(cx) {
             let shown = grid.read(cx).delegate().snapshot(usize::MAX);
             let options = Options::new(Format::Tabs);
             self.exporter
@@ -819,8 +846,6 @@ impl QueryTab {
             return;
         }
 
-        // The form is about the rows that go away
-        self.exporter.update(cx, Exporter::close);
         if self.needs_approval {
             let shell = self.shell.clone();
             let connection_id = self.connection.connection_id.clone();
@@ -1004,6 +1029,9 @@ impl QueryTab {
     }
 
     fn begin(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // The form is about the result shown before
+        self.exporter.update(cx, Exporter::close);
+
         self.sent = Some(Command {
             connection_id: self.connection.connection_id.clone(),
             connection_name: self.connection.name.clone(),
@@ -1605,11 +1633,8 @@ impl QueryTab {
                 },
             )
         });
-        let has_columns = self
-            .shown_grid()
-            .is_some_and(|grid| grid.read(cx).delegate().has_columns());
-        let can_export = has_columns && !is_busy(&pane.state);
-        let can_copy = self.view != View::Rows || can_export;
+        let can_export = self.whole_grid(cx).is_some();
+        let can_copy = self.can_copy(cx);
         let copy = icon_button("copy-output", IconName::Copy, false, cx)
             .tooltip("Copy")
             .disabled(!can_copy)

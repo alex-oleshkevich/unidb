@@ -8,14 +8,14 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
-    px,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
 };
 use rever_ui::{Palette, icon_button};
 use secrecy::ExposeSecret as _;
 
+use super::clipboard::copy as copy_text;
 use super::controls::{form_row, normal, segments, small, text_input};
 use super::dialogs::{dialog_foot, dialog_frame, dialog_head};
 use super::query_tab::{file_title, open};
@@ -690,7 +690,7 @@ impl ConnectionForm {
                 .on_click(cx.listener(|this, _, _, cx| {
                     let database = this.inputs.database.read(cx).value();
                     let sql = read_only_role(this.engine, database.trim());
-                    cx.write_to_clipboard(ClipboardItem::new_string(sql));
+                    copy_text(sql, cx);
                 }))
         });
         let control = h_flex()

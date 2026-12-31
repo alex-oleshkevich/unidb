@@ -14,18 +14,19 @@ use gpui_kit::component::table::{TableDelegate as _, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window, div, px,
-    transparent_black,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, WeakEntity, Window, div, px, transparent_black,
 };
 use rever_ui::{Palette, icon_button};
 
 use super::cell_menu::{
-    CellMenu, copy_items, copy_marked, focus_rows, follow, open_value, reselect, select_clicked,
+    CellMenu, copy_items, copy_marked, focus_rows, follow, menu_position, open_value, reselect,
+    select_clicked,
 };
+use super::clipboard::copy as copy_text;
 use super::controls::{menu_item, normal, segments, small};
-use super::exporter::{Asked, Exporter, Scope, Wanted};
+use super::exporter::{Asked, Exporter, NOTHING_MARKED, Scope, Wanted};
 use super::fragment::highlighter;
 use super::grid::{Grid, GridEvent, GridView, Header, grid_state, short};
 use super::query_tab::{CLOCK, mark};
@@ -291,7 +292,7 @@ impl TableTab {
     }
 
     pub fn connect_to(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
-        self.exporter.update(cx, Exporter::close);
+        self.close_menu(window, cx);
         if let Some(shown) = self.shown.take() {
             self.first = shown.page;
         }
@@ -678,6 +679,8 @@ impl TableTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The menu and the export form are about the rows that go away
+        self.close_menu(window, cx);
         let has_next = rows.len() > PAGE_ROWS;
         rows.truncate(PAGE_ROWS);
         let hidden = identity(&self.table, self.connection.target.engine()).len();
@@ -853,7 +856,7 @@ impl TableTab {
                 None => {
                     let name = name.clone();
                     menu.item(menu_item("Copy column name").on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                        copy_text(name.clone(), cx);
                     }))
                 }
             };
@@ -874,7 +877,7 @@ impl TableTab {
         });
         self.set_menu_open(true, cx);
         let focus = table.focus_handle(cx);
-        let position = window.mouse_position();
+        let position = menu_position(&table, window, cx);
         self.menu = Some(CellMenu::open(
             focus,
             position,
@@ -889,14 +892,21 @@ impl TableTab {
     }
 
     fn export(&mut self, exporter: Entity<Exporter>, asked: &Asked, cx: &mut Context<Self>) {
+        let Some(shown) = &self.shown else {
+            return;
+        };
         let grid = self.grid.read(cx).delegate();
+        if asked.scope == Scope::Marked && grid.marked().is_none() {
+            exporter.update(cx, |exporter, cx| exporter.fail(NOTHING_MARKED, cx));
+            return;
+        }
         let (columns, order, rows) = match asked.scope {
             Scope::Filtered => grid.snapshot(0),
             Scope::Loaded => grid.snapshot(usize::MAX),
             Scope::Marked => grid.marked_rows(false),
         };
-        let wanted = match (asked.scope, &self.shown) {
-            (Scope::Filtered, Some(shown)) => {
+        let wanted = match asked.scope {
+            Scope::Filtered => {
                 let engine = self.connection.target.engine();
                 // Text typed since the rows were read is not on the screen yet
                 match PageSql::all(&shown.table, engine, &shown.page) {
@@ -911,7 +921,7 @@ impl TableTab {
                     }
                 }
             }
-            _ => Wanted::Rows(rows),
+            Scope::Loaded | Scope::Marked => Wanted::Rows(rows),
         };
 
         exporter.update(cx, |exporter, cx| {

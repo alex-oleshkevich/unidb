@@ -12,15 +12,16 @@ use gpui_kit::component::tree::{TreeItem, TreeState, tree as kit_tree};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable as _, HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, StyledText, Task, Window, div, px, transparent_black,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
+    HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, StyledText, Task, Window, div, px, transparent_black,
 };
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use rever_ui::{Palette, empty_state, icon_button, panel_head};
 
 use super::OpenRow;
+use super::clipboard::Claim;
 use super::controls::{heading, menu_item, text_input};
 use super::result::duration;
 use super::tree::production_dot;
@@ -152,8 +153,9 @@ impl HistoryPanel {
     }
 
     fn copy(&mut self, command_id: i64, cx: &mut Context<Self>) {
-        self.read(command_id, cx, |text, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.sql));
+        let claim = Claim::new(cx);
+        self.read(command_id, cx, move |text, cx| {
+            claim.fulfil(text.sql, cx);
         });
     }
 

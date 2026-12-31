@@ -615,6 +615,37 @@ fn marks_copies_and_exports_cells(cx: &mut TestAppContext) {
     assert_eq!(fs::read_to_string(&path).unwrap(), "id,note\n1,first\n2,\n");
 }
 
+// A copy that ends late does not take the place of a newer one from a text field.
+// GIVEN a table with two marked cells that are being copied
+// WHEN the user copies "newer" from the search field before the cells are ready
+// THEN the clipboard keeps "newer"
+#[gpui_kit::test]
+fn a_late_copy_leaves_a_newer_one(cx: &mut TestAppContext) {
+    let opening = open_table(ORDERS, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+
+    opening.with(cx, |window, cx| window.press("shift-down", cx));
+
+    // No answer reaches the window before this closure ends
+    opening.with(cx, |window, cx| {
+        window.press("secondary-c", cx);
+        window.press("secondary-p", cx);
+        window.input("newer", cx);
+        window.press("secondary-a", cx);
+        window.press("secondary-c", cx);
+    });
+
+    // The cells cross from the thread that writes them to the window
+    for _ in 0..30 {
+        opening.with(cx, |_, _| {});
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("newer"));
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 // The export form is about the rows on the screen.
 // GIVEN a table with the export form open
 // WHEN the user reads the rows again with F5
@@ -897,6 +928,95 @@ fn a_question_gives_no_focus_to_a_hidden_tree(cx: &mut TestAppContext) {
     assert!(!has_tree(cx));
     opening.press("secondary-b", cx);
     assert!(has_tree(cx));
+}
+
+// The export form of a query is about the result on the screen.
+// GIVEN the result of "select 'first'" with no cell selected
+// WHEN the user picks "Selected" in the export form and saves
+// THEN no file is asked for
+// AND a new run by the keyboard closes the form when it is open again
+#[gpui_kit::test]
+fn the_export_form_belongs_to_one_result(cx: &mut TestAppContext) {
+    let opening = open_table(ORDERS, cx);
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| window.input("select 'first' as a", cx));
+    opening.press("secondary-enter", cx);
+    opening.wait_for("result", cx, |window| {
+        window.try_find("copy-output").is_some() && !window.find_all_by_label("first").is_empty()
+    });
+
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    opening.with(cx, |window, cx| {
+        window.click(ElementId::from(("export-rows", 1_usize)), cx);
+    });
+    opening.with(cx, |window, cx| window.click("export-save", cx));
+    opening.with(cx, |_, _| {});
+    assert!(!cx.did_prompt_for_new_path());
+
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    assert!(opening.sees("Save…", cx));
+    opening.press("secondary-enter", cx);
+    assert!(!opening.sees("Save…", cx));
+}
+
+// Hiding a column at the end of the marked cells marks no column the user did not choose.
+// GIVEN two rows marked over the columns id and note, with the column more behind them
+// WHEN note is hidden from the menu that Shift+F10 opens, and the cells are copied
+// THEN the clipboard has the two ids alone
+#[gpui_kit::test]
+fn a_hidden_column_leaves_the_marked_cells(cx: &mut TestAppContext) {
+    let script = "create table orders (id integer primary key, note text, more text);
+                  insert into orders values (1, 'first', 'a'), (2, 'second', 'b')";
+    let opening = open_table(script, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+    opening.press("shift-down", cx);
+    opening.press("shift-right", cx);
+
+    // The last item of the menu hides the column
+    opening.press("shift-f10", cx);
+    opening.press("up", cx);
+    opening.press("enter", cx);
+    opening.press("secondary-c", cx);
+
+    let started = Instant::now();
+    let copied = loop {
+        opening.with(cx, |_, _| {});
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            break text;
+        }
+        assert!(started.elapsed() < PATIENCE, "nothing was copied");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(copied, "1\n2\n");
+}
+
+// A pinned column does not bring others between the ends of the marked cells.
+// GIVEN the columns id, note and more, and one row marked over note and more
+// WHEN more is pinned, which puts id between the two, and the cells are copied
+// THEN only the selected cell is copied
+#[gpui_kit::test]
+fn a_pinned_column_marks_no_other(cx: &mut TestAppContext) {
+    let script = "create table orders (id integer primary key, note text, more text);
+                  insert into orders values (1, 'first', 'a')";
+    let opening = open_table(script, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+    opening.press("right", cx);
+    opening.press("shift-right", cx);
+
+    // The last but one item of the menu pins the column
+    opening.press("shift-f10", cx);
+    opening.press("up", cx);
+    opening.press("up", cx);
+    opening.press("enter", cx);
+    opening.press("secondary-c", cx);
+
+    opening.with(cx, |_, _| {});
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("a"));
 }
 
 // The query "a.sql" with "select 1", open and changed to "select 12"
