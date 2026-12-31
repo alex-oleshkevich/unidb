@@ -23,8 +23,8 @@ fn default_keys_do_not_meet(cx: &mut TestAppContext) {
 
 // A key that is taken names the command that has it.
 // GIVEN Stop moved to F9 by the user
-// WHEN Run asks for F9, for a plain letter, for Ctrl+C and for the free F8
-// THEN the first names Stop, the second and the third are refused, and the last is given
+// WHEN Run asks for F9, for a plain letter, for Ctrl+C, for Shift+F10 and for the free F8
+// THEN the first names Stop, the next three are refused, and the last is given
 #[gpui_kit::test]
 fn a_taken_key_names_its_command(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -38,6 +38,7 @@ fn a_taken_key_names_its_command(cx: &mut TestAppContext) {
         assert_eq!(ask("f9").as_deref(), Some("Stop has this key"));
         assert!(ask("r").is_some());
         assert_eq!(ask("secondary-c").as_deref(), Some("Copy has this key"));
+        assert_eq!(ask("shift-f10").as_deref(), Some("Open menu has this key"));
         assert_eq!(ask("f8"), None);
         // Stop left this one
         assert_eq!(ask("secondary-."), None);

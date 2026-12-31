@@ -135,7 +135,7 @@ pub static COMMANDS: [Command; 21] = [
 ];
 
 // Editing text and rows works everywhere, so these stay where they are
-const FIXED: [(&str, &str); 7] = [
+const FIXED: [(&str, &str); 8] = [
     ("secondary-c", "Copy"),
     ("secondary-x", "Cut"),
     ("secondary-v", "Paste"),
@@ -143,6 +143,7 @@ const FIXED: [(&str, &str); 7] = [
     ("secondary-z", "Undo"),
     ("secondary-shift-z", "Redo"),
     ("secondary-y", "Redo"),
+    ("shift-f10", "Open menu"),
 ];
 
 // The keys the user chose, by the name of the command
@@ -255,7 +256,7 @@ pub fn problem(
         .map(|label| format!("{label} has this key"))
 }
 
-// The field with the focus answers first, so a command of the window would not get the key
+// While text is edited, one key can not do both
 fn is_in_editor(key: &Keystroke, cx: &App) -> bool {
     let input = KeyBindingContextPredicate::Identifier("Input".into());
 
