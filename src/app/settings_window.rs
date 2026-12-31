@@ -68,6 +68,8 @@ struct Stored {
     name: String,
     detail: String,
     is_forgotten: bool,
+    // Why it was not forgotten
+    error: Option<SharedString>,
 }
 
 enum Passwords {
@@ -321,7 +323,11 @@ impl SettingsWindow {
             Control::Number { .. } => text.parse().ok().map(Value::Number),
             _ => Some(Value::Text(text)),
         };
-        let accepted = value.filter(|value| setting.accepts(value));
+        let settings = self.settings(cx);
+        let accepted = value.filter(|value| {
+            setting.accepts(value)
+                && (self.scope == Scope::User || settings.may_replace(setting, value))
+        });
         let is_wrong = |mistake: &Option<(Setting, String)>| {
             mistake.as_ref().is_some_and(|(wrong, _)| *wrong == setting)
         };
@@ -331,14 +337,21 @@ impl SettingsWindow {
                     self.mistake = None;
                     cx.notify();
                 }
-                if self.settings(cx).find(setting).0 != value {
+                if settings.find(setting).0 != value {
                     self.set(setting, Some(value), cx);
                     self.show_values(window, cx);
                 }
             }
             None => {
                 let message = match setting.spec().control {
-                    Control::Number { min, max, .. } => format!("From {min} to {max}"),
+                    Control::Number { min, max, .. } => {
+                        let is_theirs = self.scope == Scope::Project;
+                        let most = match settings.own(setting).0 {
+                            Value::Number(own) if is_theirs && setting.is_users_most() => own,
+                            _ => max,
+                        };
+                        format!("From {min} to {most}")
+                    }
                     _ => format!("From 1 to {MAX_TEXT_CHARS} characters"),
                 };
                 self.mistake = Some((setting, message));
@@ -538,13 +551,13 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
-                this.error = result.err().map(|error| error.to_string().into());
-                if this.error.is_none()
-                    && let Passwords::Known(known) = &mut this.passwords
-                {
+                if let Passwords::Known(known) = &mut this.passwords {
+                    let error: Option<SharedString> =
+                        result.err().map(|error| error.to_string().into());
                     // The row stays, or the next one would come under a click meant for another
                     for stored in known.iter_mut().filter(|it| it.account == account) {
-                        stored.is_forgotten = true;
+                        stored.is_forgotten = error.is_none();
+                        stored.error = error.clone();
                     }
                 }
                 cx.notify();
@@ -552,6 +565,20 @@ impl SettingsWindow {
             .ok();
         })
         .detach();
+    }
+
+    fn keyring_error(&self) -> Option<SharedString> {
+        let Passwords::Known(known) = &self.passwords else {
+            return None;
+        };
+        if self.page != Page::Passwords {
+            return None;
+        }
+
+        known.iter().find_map(|stored| {
+            let error = stored.error.as_ref()?;
+            Some(format!("{}: {error}", stored.name).into())
+        })
     }
 
     fn password_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -815,21 +842,20 @@ fn stored(
         .into_iter()
         .map(|account| {
             let (name, detail) =
-                described(&account).unwrap_or_else(|| (account.clone(), String::new()));
+                described(&account).unwrap_or_else(|| (account.clone(), account.clone()));
             Stored {
                 name: names.remove(&account).unwrap_or_else(|| short(&name)),
                 detail: short(&detail),
                 account,
                 is_forgotten: false,
+                error: None,
             }
         })
         .collect();
 
-    // Two that read the same show all that tells them apart
-    let shown: Vec<(String, String)> = found
-        .iter()
-        .map(|stored| (stored.name.clone(), stored.detail.clone()))
-        .collect();
+    // Two with the same details show all that tells them apart. The name does not count: the
+    // window cuts it
+    let shown: Vec<String> = found.iter().map(|stored| stored.detail.clone()).collect();
     for (index, stored) in found.iter_mut().enumerate() {
         let is_like_another = shown
             .iter()
@@ -1001,15 +1027,20 @@ impl Render for SettingsWindow {
                     ),
             )
             // Above the rows it would move them under a click
-            .children(self.error.clone().map(|error| {
-                div()
-                    .flex_none()
-                    .px(px(16.))
-                    .py(px(6.))
-                    .border_t_1()
-                    .border_color(palette.line)
-                    .text_color(palette.error)
-                    .child(error)
-            }))
+            .children(
+                self.error
+                    .clone()
+                    .or_else(|| self.keyring_error())
+                    .map(|error| {
+                        div()
+                            .flex_none()
+                            .px(px(16.))
+                            .py(px(6.))
+                            .border_t_1()
+                            .border_color(palette.line)
+                            .text_color(palette.error)
+                            .child(error)
+                    }),
+            )
     }
 }

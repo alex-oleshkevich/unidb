@@ -158,7 +158,7 @@ impl Messages {
 
 pub struct Run {
     events: mpsc::Receiver<Event>,
-    more: mpsc::Sender<()>,
+    more: mpsc::Sender<usize>,
     cancel: Arc<watch::Sender<bool>>,
     finished: bool,
 }
@@ -166,14 +166,14 @@ pub struct Run {
 // Weak, so that dropping the run still stops the query
 #[derive(Clone)]
 pub struct Control {
-    more: mpsc::WeakSender<()>,
+    more: mpsc::WeakSender<usize>,
     cancel: Weak<watch::Sender<bool>>,
 }
 
 impl Control {
-    pub fn more(&self) {
+    pub fn more(&self, rows: usize) {
         if let Some(more) = self.more.upgrade() {
-            let _ = more.try_send(());
+            let _ = more.try_send(rows);
         }
     }
 
@@ -205,8 +205,8 @@ impl Run {
         }
     }
 
-    pub fn more(&self) {
-        self.control().more();
+    pub fn more(&self, rows: usize) {
+        self.control().more(rows);
     }
 
     pub fn cancel(&self) {
@@ -217,7 +217,7 @@ impl Run {
 pub(super) struct Sink {
     pub cell_bytes: usize,
     events: mpsc::Sender<Event>,
-    more: mpsc::Receiver<()>,
+    more: mpsc::Receiver<usize>,
     cancelled: watch::Receiver<bool>,
     limits: Limits,
     deadline: watch::Sender<Option<tokio::time::Instant>>,
@@ -299,14 +299,15 @@ impl Sink {
             self.deadline.send_replace(None);
 
             let wanted = tokio::select! {
-                more = self.more.recv() => more.is_some(),
-                _ = self.cancelled.wait_for(|cancelled| *cancelled) => false,
-                _ = tokio::time::sleep(self.limits.hold) => false,
+                more = self.more.recv() => more,
+                _ = self.cancelled.wait_for(|cancelled| *cancelled) => None,
+                _ = tokio::time::sleep(self.limits.hold) => None,
             };
-            if !wanted {
+            let Some(rows) = wanted else {
                 self.stopped = true;
                 return false;
-            }
+            };
+            self.limits.rows = rows;
             self.set_deadline();
             self.sent = 0;
         }

@@ -48,7 +48,6 @@ pub struct ResultPane {
     pub grid: Entity<TableState<Grid>>,
     pub state: RunState,
     pub control: Option<Control>,
-    pub loads_all: bool,
     pub messages: Vec<String>,
     pub offer: Option<Offer>,
 }
@@ -72,7 +71,6 @@ impl ResultPane {
             grid,
             state: RunState::Waiting,
             control: None,
-            loads_all: false,
             messages: Vec::new(),
             offer: None,
         }

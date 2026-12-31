@@ -429,17 +429,18 @@ fn consent_covers_one_unreadable_file() {
 }
 
 // A password of a connection that is gone is still told from the others.
-// GIVEN the account of a connection with a database, of one without, and one of another form
+// GIVEN the account of a connection with a database, of one without, one of another form, and one
+// whose database has a space in its name
 // WHEN each is described
-// THEN the first two have a name and an address, and the last has none
+// THEN the first two have a name and details, and the others have none
 #[test]
 fn describes_an_account() {
     let mut connection = shop();
     assert_eq!(
         described(&connection.keyring_account()),
         Some((
-            "shop, production".to_string(),
-            "ann@db.acme.dev:5432/shop postgres TLS verified".to_string()
+            "shop".to_string(),
+            "production postgres ann@db.acme.dev:5432/shop TLS verified".to_string()
         ))
     );
 
@@ -450,9 +451,15 @@ fn describes_an_account() {
     assert_eq!(
         described(&connection.keyring_account()),
         Some((
-            "db.acme.dev, production".to_string(),
-            "ann@db.acme.dev:5432 postgres TLS verified".to_string()
+            "db.acme.dev".to_string(),
+            "production postgres ann@db.acme.dev:5432 TLS verified".to_string()
         ))
     );
     assert_eq!(described("sqlite local \"/a b.db\""), None);
+
+    let Target::Postgres(server) = &mut connection.target else {
+        panic!("shop is on PostgreSQL");
+    };
+    server.database = Some("shop prod".to_string());
+    assert_eq!(described(&connection.keyring_account()), None);
 }

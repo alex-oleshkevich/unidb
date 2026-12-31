@@ -159,7 +159,7 @@ impl Command {
         let own = chosen
             .get(self.name)
             .and_then(|key| parse(key, cx))
-            .filter(is_usable);
+            .filter(|key| is_usable(key) && fixed(key, cx).is_none());
         match own {
             Some(key) => vec![key],
             None => self.keys.iter().filter_map(|key| parse(key, cx)).collect(),
@@ -210,6 +210,13 @@ fn is_same(key: &Keystroke, other: &Keystroke) -> bool {
     key.modifiers == other.modifiers && key.key == other.key
 }
 
+fn fixed(key: &Keystroke, cx: &App) -> Option<&'static str> {
+    FIXED
+        .iter()
+        .find(|(taken, _)| parse(taken, cx).is_some_and(|taken| is_same(&taken, key)))
+        .map(|(_, label)| *label)
+}
+
 // Why the command can not have this key
 pub fn problem(
     command: &Command,
@@ -221,10 +228,6 @@ pub fn problem(
         return Some("Use Ctrl, Alt or a function key".to_string());
     }
 
-    let fixed = FIXED
-        .iter()
-        .find(|(taken, _)| parse(taken, cx).is_some_and(|taken| is_same(&taken, key)))
-        .map(|(_, label)| *label);
     let other = COMMANDS
         .iter()
         .filter(|other| other.name != command.name && other.meets(command))
@@ -236,7 +239,9 @@ pub fn problem(
         })
         .map(|other| other.label);
 
-    fixed.or(other).map(|label| format!("{label} has this key"))
+    fixed(key, cx)
+        .or(other)
+        .map(|label| format!("{label} has this key"))
 }
 
 fn bindings(chosen: &ChosenKeys, cx: &App) -> Vec<KeyBinding> {

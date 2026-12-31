@@ -166,17 +166,18 @@ pub fn described(account: &str) -> Option<(String, String)> {
     let host = quoted(host)?;
     let user = quoted(user)?;
     port.parse::<u16>().ok()?;
-    let database = database
-        .strip_prefix("Some(")
-        .and_then(|text| text.strip_suffix(')'))
-        .and_then(quoted);
+    // One with a space in it came apart above
+    let database = match database {
+        "None" => None,
+        some => Some(quoted(some.strip_prefix("Some(")?.strip_suffix(')')?)?),
+    };
 
     let name = database.clone().unwrap_or_else(|| host.clone());
     let place = database.map_or_else(String::new, |database| format!("/{database}"));
     let tls = tls.to_lowercase();
     Some((
-        format!("{name}, {kind}"),
-        format!("{user}@{host}:{port}{place} {engine} TLS {tls}"),
+        name,
+        format!("{kind} {engine} {user}@{host}:{port}{place} TLS {tls}"),
     ))
 }
 

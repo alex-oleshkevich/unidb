@@ -287,6 +287,11 @@ impl Setting {
             )
     }
 
+    // Rows take memory, so a project may ask for fewer than the user does, never for more
+    pub fn is_users_most(self) -> bool {
+        matches!(self, Self::RowLimit | Self::PageRows)
+    }
+
     fn default(self) -> Value {
         match self.spec().control {
             Control::Switch(on) => Value::Switch(on),
@@ -360,14 +365,29 @@ impl Settings {
         let project = setting
             .is_for_project()
             .then(|| self.project.get(setting))
-            .flatten();
+            .flatten()
+            .filter(|value| self.may_replace(setting, value));
         if let Some(value) = project {
             return (value, Origin::Project);
         }
 
+        self.own(setting)
+    }
+
+    // Without the project
+    pub fn own(&self, setting: Setting) -> (Value, Origin) {
         match self.user.get(setting) {
             Some(value) => (value, Origin::User),
             None => (setting.default(), Origin::Default),
+        }
+    }
+
+    pub fn may_replace(&self, setting: Setting, value: &Value) -> bool {
+        match (value, self.own(setting).0) {
+            (Value::Number(number), Value::Number(own)) if setting.is_users_most() => {
+                *number <= own
+            }
+            _ => true,
         }
     }
 

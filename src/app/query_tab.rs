@@ -51,6 +51,7 @@ use crate::text;
 use crate::text::CellStyle;
 
 const ALL_ROWS: usize = 100_000;
+const MORE_ROWS: usize = 1_000;
 const MAX_RESULTS: usize = 50;
 const TEXT_ROWS: usize = 10_000;
 // Of the text view and the messages view
@@ -1026,17 +1027,10 @@ impl QueryTab {
                 cx.notify();
             }),
             Event::LimitReached => {
-                let has_room = pane.grid.read(cx).delegate().len() < ALL_ROWS;
-                match &pane.control {
-                    Some(control) if pane.loads_all && has_room => control.more(),
-                    _ => {
-                        pane.loads_all = false;
-                        pane.state = RunState::AtLimit {
-                            millis: elapsed(&pane.state),
-                        };
-                        self.refresh_output(window, cx);
-                    }
-                }
+                pane.state = RunState::AtLimit {
+                    millis: elapsed(&pane.state),
+                };
+                self.refresh_output(window, cx);
             }
             Event::Messages(messages) => pane.messages.extend(messages),
             Event::Finished(end) => self.finished(index, end, window, cx),
@@ -1290,12 +1284,11 @@ impl QueryTab {
         cx.notify();
     }
 
-    fn more(&mut self, loads_all: bool, cx: &mut Context<Self>) {
+    fn more(&mut self, rows: usize, cx: &mut Context<Self>) {
         if let Some(pane) = self.results.get_mut(self.shown)
             && let Some(control) = &pane.control
         {
-            control.more();
-            pane.loads_all = loads_all;
+            control.more(rows);
             pane.state = RunState::Running {
                 since: Instant::now(),
                 stopping: false,
@@ -1639,7 +1632,8 @@ impl QueryTab {
         };
         let buttons = match &pane.state {
             RunState::AtLimit { .. } => {
-                let is_capped = pane.grid.read(cx).delegate().len() >= ALL_ROWS;
+                let room = ALL_ROWS.saturating_sub(pane.grid.read(cx).delegate().len());
+                let is_capped = room == 0;
                 h_flex()
                     .flex_1()
                     .min_w_0()
@@ -1654,14 +1648,14 @@ impl QueryTab {
                     .child(
                         normal(Button::new("more"))
                             .label("Load 1,000 more")
-                            .on_click(cx.listener(|this, _, _, cx| this.more(false, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.more(MORE_ROWS, cx))),
                     )
                     .child(
                         normal(Button::new("all"))
                             .ghost()
                             .label("Load all")
                             .disabled(is_capped)
-                            .on_click(cx.listener(|this, _, _, cx| this.more(true, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.more(room, cx))),
                     )
             }
             RunState::Closed { why, .. } if *why != Closed::AtLimit => h_flex()
@@ -1669,7 +1663,10 @@ impl QueryTab {
                 .min_w_0()
                 .gap(px(8.))
                 .child(note(match why {
-                    Closed::Expired => "Closed after 30 s".to_string(),
+                    Closed::Expired => {
+                        let seconds = self.settings.read(cx).number(Setting::PausedResult);
+                        format!("Closed after {seconds} s")
+                    }
                     _ => "Closed".to_string(),
                 }))
                 .child(

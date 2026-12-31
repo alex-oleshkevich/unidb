@@ -19,8 +19,8 @@ pub struct Preferences {
     // None before the first project is open, and when the file can not be read
     local: Option<Local>,
     saving: Option<Saving>,
-    // The settings of a project, once for every save of theirs that still runs
-    unsaved: Vec<EntityId>,
+    // Whose settings each running save has, None for the user
+    unsaved: Vec<Option<EntityId>>,
 }
 
 // Runs in the background to its end, whoever still waits for it
@@ -29,7 +29,8 @@ type Saving = Shared<Task<Saved>>;
 #[derive(Clone)]
 struct Saved {
     error: Option<SharedString>,
-    // What the file of the project has now
+    // What the file has now
+    user: Option<State>,
     project: Option<Layer>,
 }
 
@@ -59,6 +60,13 @@ pub fn start(local: Local, state: &State, cx: &mut App) {
         return;
     }
 
+    let preferences = cx.global_mut::<Preferences>();
+    preferences.error = None;
+    preferences.local = Some(local);
+    adopt(state, cx);
+}
+
+fn adopt(state: &State, cx: &mut App) {
     let chosen: ChosenKeys = state
         .keys
         .iter()
@@ -66,10 +74,10 @@ pub fn start(local: Local, state: &State, cx: &mut App) {
         .collect();
     let preferences = cx.global_mut::<Preferences>();
     preferences.user = state.settings.clone();
-    preferences.keys = chosen.clone();
-    preferences.error = None;
-    preferences.local = Some(local);
-    keys::apply(&chosen, cx);
+    if preferences.keys != chosen {
+        preferences.keys = chosen.clone();
+        keys::apply(&chosen, cx);
+    }
 }
 
 pub fn fail(error: String, cx: &mut App) {
@@ -124,6 +132,7 @@ pub fn set_of_project(
 
         Saved {
             error: saved.err().map(|error| format!("{error:#}").into()),
+            user: None,
             project: Some(project.settings()),
         }
     };
@@ -141,6 +150,7 @@ fn save_user(change: impl FnOnce(&mut State) + Send + 'static, cx: &mut App) {
             .update(change)
             .err()
             .map(|error| format!("{error:#}").into()),
+        user: local.read().ok(),
         project: None,
     };
     save(work, None, cx);
@@ -165,9 +175,8 @@ fn save(
     let preferences = cx.global_mut::<Preferences>();
     preferences.error = None;
     preferences.saving = Some(saving.clone());
-    preferences
-        .unsaved
-        .extend(settings.iter().map(Entity::entity_id));
+    let owner = settings.as_ref().map(Entity::entity_id);
+    preferences.unsaved.push(owner);
 
     cx.spawn(async move |cx| {
         let saved = saving.await;
@@ -175,16 +184,23 @@ fn save(
             if let Some(error) = saved.error {
                 cx.global_mut::<Preferences>().error = Some(error);
             }
-            let (Some(settings), Some(project)) = (settings, saved.project) else {
-                return;
-            };
-
             let unsaved = &mut cx.global_mut::<Preferences>().unsaved;
-            if let Some(place) = unsaved.iter().position(|id| *id == settings.entity_id()) {
+            if let Some(place) = unsaved.iter().position(|other| *other == owner) {
                 unsaved.remove(place);
             }
             // A later save has put its value on the screen already
-            if !unsaved.contains(&settings.entity_id()) {
+            if unsaved.contains(&owner) {
+                return;
+            }
+
+            if let Some(state) = saved.user {
+                let is_new = cx.global::<Preferences>().user != state.settings;
+                adopt(&state, cx);
+                if is_new {
+                    theme::apply_chosen(cx);
+                }
+            }
+            if let (Some(settings), Some(project)) = (settings, saved.project) {
                 settings.update(cx, |settings, cx| {
                     settings.project = project;
                     cx.notify();

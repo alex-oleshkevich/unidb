@@ -106,7 +106,7 @@ async fn pages_through_a_result_and_stops() {
     let mut run = session.run(LONG, 500);
 
     assert_eq!(to_limit(&mut run).await, 500);
-    run.more();
+    run.more(500);
     assert_eq!(to_limit(&mut run).await, 500);
     run.cancel();
     let seen = tokio::time::timeout(Duration::from_secs(10), finish(&mut run))

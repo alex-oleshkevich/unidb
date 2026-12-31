@@ -178,7 +178,7 @@ async fn a_paused_result_does_not_time_out() {
     assert_eq!(common::to_limit(&mut run).await, 2);
 
     tokio::time::sleep(Duration::from_millis(600)).await;
-    run.more();
+    run.more(2);
 
     let seen = common::finish(&mut run).await;
     assert_eq!(seen.rows.len(), 1);
@@ -265,4 +265,29 @@ fn an_odd_key_does_not_hide_the_rest() {
 
     assert_eq!(state.keys["stop"], "f9");
     assert_eq!(state.keys["run"], 5);
+}
+
+// Rows take memory, and a project from git does not decide how much.
+// GIVEN a user with a row limit of 100, and a project that asks for 100,000 rows and bigger pages
+// WHEN the settings are read
+// THEN the user's limit and the default page are in force, and a smaller limit of the project is too
+#[test]
+fn a_project_asks_for_fewer_rows_only() {
+    let mut settings = Settings::default();
+    let limit = |number| Some(Value::Number(number));
+    settings.user.set(Setting::RowLimit, limit(100));
+    settings.project.set(Setting::RowLimit, limit(100_000));
+    settings.project.set(Setting::PageRows, limit(10_000));
+
+    assert_eq!(
+        settings.find(Setting::RowLimit),
+        (Value::Number(100), Origin::User)
+    );
+    assert_eq!(settings.find(Setting::PageRows).1, Origin::Default);
+
+    settings.project.set(Setting::RowLimit, limit(50));
+    assert_eq!(
+        settings.find(Setting::RowLimit),
+        (Value::Number(50), Origin::Project)
+    );
 }

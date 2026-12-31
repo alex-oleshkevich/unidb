@@ -43,3 +43,17 @@ fn a_taken_key_names_its_command(cx: &mut TestAppContext) {
         assert_eq!(ask("secondary-."), None);
     });
 }
+
+// The file of the keys can not take Paste away, nor make it run SQL.
+// GIVEN a file that gives Run the key of Paste
+// WHEN the keys of Run are read
+// THEN it has its own ones
+#[gpui_kit::test]
+fn a_fixed_key_in_the_file_is_no_key(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let chosen = BTreeMap::from([("run".to_string(), "secondary-v".to_string())]);
+        let run = COMMANDS.iter().find(|it| it.name == "run").unwrap();
+
+        assert_eq!(run.keys(&chosen, cx), run.keys(&BTreeMap::new(), cx));
+    });
+}

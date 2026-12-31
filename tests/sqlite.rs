@@ -125,8 +125,8 @@ async fn pages_through_a_result_and_stops() {
     let mut run = session.run(ENDLESS, 500);
 
     assert_eq!(to_limit(&mut run).await, 500);
-    run.more();
-    assert_eq!(to_limit(&mut run).await, 500);
+    run.more(70);
+    assert_eq!(to_limit(&mut run).await, 70);
     run.cancel();
     assert_eq!(finish(&mut run).await.end, Some(End::Cancelled));
 

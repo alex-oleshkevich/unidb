@@ -114,7 +114,7 @@ async fn holds_a_long_result_without_reading_it() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     let grown = resident_kb().saturating_sub(before);
     assert!(grown < 50_000, "grew by {grown} kB");
-    run.more();
+    run.more(500);
     assert_eq!(to_limit(&mut run).await, 500);
     run.cancel();
     assert_eq!(finish(&mut run).await.end, Some(End::Cancelled));
