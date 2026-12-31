@@ -394,7 +394,7 @@ impl TableTab {
         self._load = None;
         let waits = match &self.load {
             Load::Restored { is_asked } => !is_asked || self.needs_approval,
-            Load::Failed { lost, .. } => is_same_server && *lost == Some(Reach::Sent),
+            Load::Failed { lost, .. } => is_same_server && *lost != Some(Reach::Unsent),
             Load::Running { reach, .. } => is_same_server && reach.get() == Reach::Sent,
             Load::Stopped => is_same_server,
             Load::Idle | Load::Ready => false,
