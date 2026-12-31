@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::{TreeEntry, TreeItem};
@@ -392,6 +393,7 @@ pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, has_focus: bool, cx: 
                         .text_size(SMALL_TEXT)
                         .text_color(palette.faint)
                         .child(detail)
+                        .test_support()
                 }))
                 .when(row.is_offline, |row| {
                     row.child(

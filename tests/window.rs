@@ -3325,9 +3325,16 @@ fn a_file_on_a_server_opens_or_is_copied(cx: &mut TestAppContext) {
     opening.with(cx, |window, cx| window.click(("page", 1_usize), cx));
     opening.with(cx, |window, cx| window.click(("sign-in", 2_usize), cx));
     opening.type_into("SSH password", "test", cx);
-    assert_eq!(opening.value("SSH password", cx), "test");
+    opening.with(cx, |window, cx| window.click("test", cx));
+    let said = steps_shown(&opening, cx);
+    assert!(said[1].starts_with("passed: signed in"), "{said:?}");
     opening.type_into("SSH user", "deploy", cx);
-    assert_eq!(opening.value("SSH password", cx), "");
+    opening.with(cx, |window, cx| window.click("test", cx));
+    wait_until("the password went to another user", || {
+        opening.with(cx, |window, _| window.try_find("ssh-text").is_some())
+    });
+    opening.press("escape", cx);
+    steps_shown(&opening, cx);
     opening.with(cx, |window, cx| window.click(("sign-in", 0_usize), cx));
     opening.with(cx, |window, cx| window.click(("page", 0_usize), cx));
 
