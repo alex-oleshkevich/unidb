@@ -34,6 +34,7 @@ const MESSAGE_CHARS: usize = 500;
 pub enum HistoryEvent {
     Open(Text),
     Clear,
+    Removed,
 }
 
 type Marks = Rc<Vec<(Range<usize>, HighlightStyle)>>;
@@ -59,6 +60,7 @@ pub struct HistoryPanel {
     message: Option<SharedString>,
     focus: FocusHandle,
     _load: Option<Task<()>>,
+    _removals: Task<()>,
 }
 
 impl EventEmitter<HistoryEvent> for HistoryPanel {}
@@ -88,6 +90,16 @@ impl HistoryPanel {
             }
         })
         .detach();
+        // Before the first look at the history, which may already delete some
+        let mut removals = history.removals();
+        let removals = cx.spawn(async move |this, cx| {
+            while removals.changed().await.is_ok() {
+                let told = this.update(cx, |this, cx| this.drop_removed(cx));
+                if told.is_err() {
+                    break;
+                }
+            }
+        });
         let old = history.clone();
         cx.background_spawn(async move { old.tidy().ok() }).detach();
 
@@ -101,6 +113,7 @@ impl HistoryPanel {
             message: None,
             focus: cx.focus_handle(),
             _load: None,
+            _removals: removals,
         }
     }
 
@@ -190,12 +203,25 @@ impl HistoryPanel {
         cx.notify();
     }
 
+    // A hidden panel too, or its rows would show for a moment when it comes back
+    fn drop_removed(&mut self, cx: &mut Context<Self>) {
+        if self.is_shown || !self.rows.all.is_empty() {
+            self.load(true, cx);
+        }
+        cx.emit(HistoryEvent::Removed);
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
         if !self.is_shown {
             self._load = None;
             return;
         }
 
+        self.load(false, cx);
+    }
+
+    // A removal can come with a failure that is on the screen, such as a file not cleaned
+    fn load(&mut self, keeps_message: bool, cx: &mut Context<Self>) {
         let history = self.history.clone();
         let search = self.search.read(cx).value();
         let work = cx.background_spawn(async move {
@@ -206,7 +232,12 @@ impl HistoryPanel {
         self._load = Some(cx.spawn(async move |this, cx| {
             let rows = work.await;
             this.update(cx, |this, cx| match rows {
-                Ok(rows) => this.fill(rows, cx),
+                Ok(rows) => {
+                    if !keeps_message {
+                        this.message = None;
+                    }
+                    this.fill(rows, cx);
+                }
                 Err(error) => this.fail(&error, cx),
             })
             .ok();
@@ -219,7 +250,6 @@ impl HistoryPanel {
             .map(|row| TreeItem::new(row.past.command_id.to_string(), row.label.clone()))
             .collect();
         self.rows = Rc::new(Rows::of(rows));
-        self.message = None;
         self.list.update(cx, |list, cx| {
             let selected = list.selected_item().map(|item| item.id.clone());
             list.set_items(items, cx);
