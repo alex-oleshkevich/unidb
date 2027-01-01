@@ -2281,7 +2281,7 @@ fn a_timeout_does_not_end_offline(cx: &mut TestAppContext) {
     opening.press("secondary-enter", cx);
     wait_until("it was not stopped", || {
         opening.with(cx, |_, _| {});
-        opening.outcomes() == [Outcome::Failed, Outcome::Done]
+        opening.outcomes() == [Outcome::TimedOut, Outcome::Done]
     });
 
     let started = Instant::now();

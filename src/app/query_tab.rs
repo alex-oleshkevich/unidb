@@ -1256,6 +1256,7 @@ impl QueryTab {
             End::Complete { .. } | End::Stopped | End::CarriedOut => Outcome::Done,
             End::Cancelled => Outcome::Stopped,
             End::Failed(error) if was_sent && error.connection_lost => Outcome::Lost,
+            End::Failed(error) if error.timed_out => Outcome::TimedOut,
             End::Failed(_) => Outcome::Failed,
         };
         pane.may_have_written = outcome == Outcome::Lost && self.access == Access::Write;
