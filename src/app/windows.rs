@@ -80,6 +80,10 @@ pub fn claim(window_id: WindowId, cx: &App) -> Option<Arc<Claim>> {
     Some(open.claim.clone())
 }
 
+pub fn is_last(cx: &App) -> bool {
+    cx.global::<Windows>().0.len() <= 1
+}
+
 pub fn forget(cx: &mut App, window_id: WindowId) {
     let windows = &mut cx.global_mut::<Windows>().0;
     let place = windows
@@ -164,6 +168,11 @@ pub fn say_open(name: &str, cx: &mut App) {
 
 // Asks every window in turn; the last one to close ends the program
 pub fn quit(cx: &mut App) {
+    // Before a window is gone: each but the last would leave the settings open, and ask nothing
+    if settings_window::hold(None, cx) {
+        return;
+    }
+
     let windows: Vec<(AnyWindowHandle, WeakEntity<Shell>)> = cx
         .global::<Windows>()
         .0
