@@ -374,7 +374,7 @@ impl Exporter {
             Err(error) => return self.fail(&error.to_string(), cx),
         };
         let claim = Claim::new(cx);
-        let work = work(Place::Clipboard, job, progress, cx);
+        let work = work(Place::Clipboard, job, progress, || {}, cx);
         self.failure = None;
         self._copy = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
