@@ -16,7 +16,7 @@ use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     Action, AnyWindowHandle, App, AppContext as _, ClipboardItem, ElementId, InputEvent as _,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, TestAppContext, Window, point, px, size,
+    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, Window, point, px, size,
 };
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
@@ -4678,4 +4678,146 @@ fn an_export_begun_during_a_removal_is_asked_about(cx: &mut TestAppContext) {
     });
     opening.press("enter", cx);
     assert!(!opening.sees("Stop export", cx));
+}
+
+// The marked cells reach the clipboard although a key that copies nothing came after them.
+fn waits_for_the_cells(opening: &Opening, cx: &mut TestAppContext) {
+    let started = Instant::now();
+    loop {
+        opening.with(cx, |_, _| {});
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        if copied.as_deref() == Some("1\n2\n") {
+            break;
+        }
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the copy was lost: {copied:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// Cut with nothing selected leaves a copy that is being prepared.
+// GIVEN two marked cells that are being copied, and an empty search field
+// WHEN Ctrl+X is pressed there
+// THEN the two cells still reach the clipboard
+#[gpui_kit::test]
+fn an_empty_cut_leaves_a_copy(cx: &mut TestAppContext) {
+    let opening = open_table(ORDERS, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+    opening.press("shift-down", cx);
+
+    // No answer reaches the window before this closure ends
+    opening.with(cx, |window, cx| {
+        window.press("secondary-c", cx);
+        window.press("secondary-p", cx);
+        window.press("secondary-x", cx);
+    });
+
+    waits_for_the_cells(&opening, cx);
+}
+
+// Copy in a password field leaves a copy that is being prepared.
+// GIVEN two marked cells that are being copied, and a password typed into a new connection
+// WHEN it is all selected and Ctrl+C and Ctrl+X are pressed
+// THEN the two cells still reach the clipboard
+#[gpui_kit::test]
+fn a_copy_of_a_password_leaves_a_copy(cx: &mut TestAppContext) {
+    let opening = open_queries(SQLITE_FILE, &[], cx);
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute_batch(ORDERS)
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("orders", cx);
+    opening.press("enter", cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+    opening.press("shift-down", cx);
+
+    opening.with(cx, |window, cx| {
+        window.press("secondary-c", cx);
+        window.click("new-connection", cx);
+        let field = window.find_by_label("Password").bounds().center();
+        click_at(window, field, MouseButton::Left, cx);
+        window.input("secret", cx);
+        window.press("secondary-a", cx);
+        window.press("secondary-c", cx);
+        window.press("secondary-x", cx);
+    });
+
+    waits_for_the_cells(&opening, cx);
+}
+
+// Shift+F10 opens the menu of a cell that was scrolled off the screen beside that cell.
+// GIVEN a table of 200 rows with its first cell selected, scrolled far down
+// WHEN Shift+F10 is pressed
+// THEN the first row is on the screen again
+// AND the menu opens right below its cell
+#[gpui_kit::test]
+fn the_keyed_menu_opens_at_its_cell(cx: &mut TestAppContext) {
+    let script = "create table orders (id integer primary key, note text);
+                  with recursive n(i) as (select 1 union all select i + 1 from n where i < 200)
+                  insert into orders select i, 'note ' || i from n";
+    let opening = open_table(script, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("note 1").is_empty()
+    });
+    opening.with(cx, |window, cx| {
+        let position = window.find_by_label("note 5").bounds().center();
+        let scroll = ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-3000.))),
+            ..ScrollEvent::default()
+        };
+        window.dispatch_event(scroll.to_platform_input(), cx);
+    });
+    opening.wait_for("scroll", cx, |window| {
+        window.find_all_by_label("note 1").is_empty()
+    });
+
+    opening.press("shift-f10", cx);
+
+    opening.wait_for("menu", cx, |window| {
+        window.try_find_by_label("Open value").is_some()
+    });
+    opening.with(cx, |window, _| {
+        let cell = window.find_by_label("note 1").bounds();
+        let item = window.find_by_label("Open value").bounds();
+        let below = item.top() - cell.bottom();
+        assert!(below >= px(0.) && below < px(30.), "{cell:?} {item:?}");
+    });
+}
+
+// Copy from the menu of a text is a newer copy, and the older one does not replace it.
+// GIVEN two marked cells that are being copied
+// WHEN a text is then selected in the scratchpad and copied from its menu
+// THEN the clipboard keeps that text
+#[gpui_kit::test]
+fn a_copy_from_a_menu_stays(cx: &mut TestAppContext) {
+    let opening = open_table(ORDERS, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+    opening.press("shift-down", cx);
+
+    opening.with(cx, |window, cx| {
+        window.press("secondary-c", cx);
+        window.press("secondary-shift-s", cx);
+        window.input("newer", cx);
+        window.press("secondary-a", cx);
+        window.press("shift-f10", cx);
+        let item = window.find_by_label("Copy").bounds().center();
+        click_at(window, item, MouseButton::Left, cx);
+    });
+
+    for _ in 0..30 {
+        opening.with(cx, |_, _| {});
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("newer"));
+        thread::sleep(Duration::from_millis(10));
+    }
 }

@@ -140,7 +140,6 @@ pub struct Exporter {
     done: Option<SharedString>,
     failure: Option<SharedString>,
     _place: Option<Task<()>>,
-    _copy: Option<Task<()>>,
     _done: Option<Task<()>>,
 }
 
@@ -182,7 +181,6 @@ impl Exporter {
             done: None,
             failure: None,
             _place: None,
-            _copy: None,
             _done: None,
         }
     }
@@ -265,6 +263,8 @@ impl Exporter {
         mut order: Vec<usize>,
         wanted: Wanted,
     ) -> Result<Job> {
+        // Told before the system asks for a path
+        options.check()?;
         if options.format == Format::Sql {
             options.overrides_identity = self.has_identity;
             order.retain(|place| !self.computed.contains(&columns[*place].name));
@@ -409,7 +409,7 @@ impl Exporter {
         let claim = Claim::new(cx);
         let work = work(Place::Clipboard, job, progress, || {}, cx);
         self.failure = None;
-        self._copy = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| match result {
                 Ok(text) => {
@@ -418,7 +418,8 @@ impl Exporter {
                 Err(error) => this.fail(&format!("{error:#}"), cx),
             })
             .ok();
-        }));
+        })
+        .detach();
         cx.notify();
     }
 

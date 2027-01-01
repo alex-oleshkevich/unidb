@@ -20,6 +20,7 @@ use gpui_kit::{
 };
 use rever_ui::{Palette, icon_button, title_bar};
 
+use super::clipboard::watch_kit_copies;
 use super::controls::{SMALL_TEXT, segments, small, text_input};
 use super::grid::short;
 use super::keys::{self, COMMANDS, ChosenKeys, Command};
@@ -1254,7 +1255,7 @@ impl Render for SettingsWindow {
             })
             .collect();
 
-        v_flex()
+        watch_kit_copies(v_flex())
             .size_full()
             .track_focus(&self.focus)
             .key_context("Settings")

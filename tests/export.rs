@@ -778,6 +778,63 @@ async fn mysql_sql_of_a_result_keeps_a_zero() {
     assert_eq!(sql, "insert into notes (id) values (10);\n");
 }
 
+// Spaces at the ends of a value and the kind of a line break stay in a Markdown export.
+// GIVEN names and values with spaces and a tab at their ends, and with LF, CRLF and CR inside
+// WHEN they are exported to Markdown
+// THEN the spaces and tabs at the ends are written as character references
+// AND the three line breaks are written each in its own way
+#[tokio::test(flavor = "multi_thread")]
+async fn markdown_keeps_edge_spaces_and_line_breaks() {
+    let rows = vec![
+        vec![text("  a b "), text("\ta\t")],
+        vec![text("a\nb\r\nc\rd"), text("  ")],
+    ];
+
+    let markdown = written(export(
+        Options::new(Format::Markdown),
+        &[" one ", "two"],
+        rows,
+    ))
+    .await;
+
+    assert_eq!(
+        markdown,
+        "| &#32;one&#32; | two |\n\
+         | --- | --- |\n\
+         | &#32;&#32;a b&#32; | &#9;a&#9; |\n\
+         | a<br>b&#13;<br>c&#13;d | &#32;&#32; |\n"
+    );
+}
+
+// A NULL can never read as the value that is written the same.
+// GIVEN a NULL text with a comma, a quote or a line break
+// WHEN rows are exported to CSV with it
+// THEN the export is refused with an error that names the NULL text
+// AND the same text does no harm in a format that does not write it
+#[tokio::test(flavor = "multi_thread")]
+async fn csv_refuses_a_null_text_it_would_have_to_quote() {
+    for null_text in ["n,a", "say \"none\"", "no\nne", "no\rne"] {
+        let of = |format| {
+            let options = Options {
+                null_text: null_text.to_string(),
+                ..Options::new(format)
+            };
+            export(options, &["note"], vec![vec![Cell::Null]])
+        };
+        let runtime = Handle::current();
+        let csv = of(Format::Csv);
+
+        let refused =
+            tokio::task::spawn_blocking(move || csv.to_text(&Progress::default(), &runtime))
+                .await
+                .unwrap();
+
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("NULL text"), "{null_text:?}: {error}");
+        assert_eq!(written(of(Format::Json)).await, "[\n{\"note\":null}\n]\n");
+    }
+}
+
 // The type and the bytes of every note, as the database keeps them
 fn stored(conn: &rusqlite::Connection) -> Vec<(String, String)> {
     conn.prepare("select typeof(body), hex(cast(body as blob)) from notes order by rowid")

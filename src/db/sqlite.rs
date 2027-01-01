@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ValueRef;
@@ -34,6 +36,9 @@ impl Canceller {
         self.0.interrupt();
     }
 }
+
+// Instructions of SQLite between two looks at whether the statement is still wanted
+const STEPS: i32 = 10_000;
 
 impl Sqlite {
     pub fn open(path: &Path, access: Access) -> Result<Self, DbError> {
@@ -70,46 +75,60 @@ impl Sqlite {
 
     pub fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
         block_in_place(|| {
-            let runtime = Handle::current();
-            let mut statement = self.conn.prepare(sql).map_err(db_error)?;
-            let writes = !statement.readonly();
-            let mut width = None;
+            // An interrupt is lost before the first step, and a dropped watcher sends no second one
+            // Not for a cancel: one that came during a commit would name a saved write cancelled
+            let abandoned = Arc::clone(&sink.abandoned);
+            let is_abandoned = move || abandoned.load(Ordering::SeqCst);
+            let handler = self.conn.progress_handler(STEPS, Some(is_abandoned));
+            handler.map_err(db_error)?;
+            let answer = self.read(sql, sink);
+            let handler = self.conn.progress_handler(0, None::<fn() -> bool>);
+            handler.map_err(db_error)?;
 
-            let mut rows = statement.raw_query();
-            while let Some(row) = rows.next().map_err(db_error)? {
-                // The first step compiles the statement again when the schema has changed,
-                // so its columns are known only now
-                let width = *width.get_or_insert_with(|| {
-                    let columns = columns(row.as_ref());
-                    let width = columns.len();
-                    runtime.block_on(sink.columns(columns));
-                    width
-                });
-                let cells = (0..width)
-                    .map(|index| row.get_ref(index).map(|value| cell(value, sink)))
-                    .collect::<Result<_, _>>()
-                    .map_err(db_error)?;
-                if !runtime.block_on(sink.row(cells)) && !writes {
-                    break;
-                }
-            }
-            drop(rows);
+            answer
+        })
+    }
 
-            let width = width.unwrap_or_else(|| {
-                let columns = columns(&statement);
+    fn read(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
+        let runtime = Handle::current();
+        let mut statement = self.conn.prepare(sql).map_err(db_error)?;
+        let writes = !statement.readonly();
+        let mut width = None;
+
+        let mut rows = statement.raw_query();
+        while let Some(row) = rows.next().map_err(db_error)? {
+            // The first step compiles the statement again when the schema has changed,
+            // so its columns are known only now
+            let width = *width.get_or_insert_with(|| {
+                let columns = columns(row.as_ref());
                 let width = columns.len();
-                if width > 0 {
-                    runtime.block_on(sink.columns(columns));
-                }
+                runtime.block_on(sink.columns(columns));
                 width
             });
-            drop(statement);
+            let cells = (0..width)
+                .map(|index| row.get_ref(index).map(|value| cell(value, sink)))
+                .collect::<Result<_, _>>()
+                .map_err(db_error)?;
+            if !runtime.block_on(sink.row(cells)) && !writes {
+                break;
+            }
+        }
+        drop(rows);
 
-            Ok(Answer {
-                affected: (width == 0 && writes).then(|| self.conn.changes()),
-                may_have_written: writes,
-                is_cut: false,
-            })
+        let width = width.unwrap_or_else(|| {
+            let columns = columns(&statement);
+            let width = columns.len();
+            if width > 0 {
+                runtime.block_on(sink.columns(columns));
+            }
+            width
+        });
+        drop(statement);
+
+        Ok(Answer {
+            affected: (width == 0 && writes).then(|| self.conn.changes()),
+            may_have_written: writes,
+            is_cut: false,
         })
     }
 }

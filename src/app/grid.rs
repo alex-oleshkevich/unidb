@@ -131,8 +131,20 @@ fn extend(
         .clamp(1, grid.order.len().max(1));
 
     mark_to(table, row, column, cx);
+    reveal(table, row, column, cx);
+}
+
+fn reveal(
+    table: &mut TableState<Grid>,
+    row: usize,
+    column: usize,
+    cx: &mut Context<TableState<Grid>>,
+) {
     table.scroll_to_row(row, cx);
-    table.scroll_to_col(column, cx);
+    // A pinned column is always there, and the kit would scroll to the first one beside it
+    if !table.delegate().is_pinned(column) {
+        table.scroll_to_col(column, cx);
+    }
 }
 
 fn mark_to(
@@ -155,12 +167,13 @@ fn mark_all(table: &mut TableState<Grid>, cx: &mut Context<TableState<Grid>>) {
     mark_to(table, 0, 1, cx);
 }
 
-// The same event as a right click on the selected cell
+// The same event as a right click on the selected cell, once the cell is painted
 fn ask_menu(table: &mut TableState<Grid>, cx: &mut Context<TableState<Grid>>) {
-    let grid = table.delegate_mut();
+    let grid = table.delegate();
     if let Some((row, column)) = grid.selected.filter(|(row, _)| *row < grid.rows.len()) {
-        grid.is_menu_keyed = true;
-        cx.emit(TableEvent::RightClickedCell(row, column));
+        grid.menu_asked.set(true);
+        reveal(table, row, column, cx);
+        cx.notify();
     }
 }
 
@@ -185,6 +198,8 @@ pub struct Grid {
     pub is_done: bool,
     // The menu about to open was asked for with a key
     pub is_menu_keyed: bool,
+    // A key asked for the menu of a cell that is still to be painted
+    menu_asked: Rc<Shared<bool>>,
     // Where the selected cell was painted last
     pub selected_corner: Rc<Shared<Point<Pixels>>>,
     // The place of the first row in the whole table
@@ -234,6 +249,7 @@ impl Grid {
         self.anchor = None;
         self.pressed = None;
         self.inspected = None;
+        self.menu_asked.set(false);
         self.is_done = false;
     }
 
@@ -338,6 +354,7 @@ impl Grid {
         self.anchor = self.anchor.or(self.selected).filter(|_| extends);
         self.selected = Some((row, column));
         self.inspected = None;
+        self.menu_asked.set(false);
     }
 
     pub fn is_pinned(&self, shown_column: usize) -> bool {
@@ -779,9 +796,20 @@ impl TableDelegate for Grid {
                 .child((self.first_row + row + 1).to_string());
         }
         let text = text.when(self.selected == Some((row, column)), |text| {
-            let corner = self.selected_corner.clone();
+            let (corner, asked) = (self.selected_corner.clone(), self.menu_asked.clone());
+            let table = cx.entity();
             let place = canvas(
-                move |bounds, _, _| corner.set(bounds.bottom_left()),
+                move |bounds, window, cx| {
+                    corner.set(bounds.bottom_left());
+                    if asked.take() {
+                        window.defer(cx, move |_, cx| {
+                            table.update(cx, |table, cx| {
+                                table.delegate_mut().is_menu_keyed = true;
+                                cx.emit(TableEvent::RightClickedCell(row, column));
+                            });
+                        });
+                    }
+                },
                 |_, _, _, _| {},
             );
             text.relative()
