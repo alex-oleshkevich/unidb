@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ValueRef;
@@ -74,9 +76,10 @@ impl Sqlite {
     pub fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
         block_in_place(|| {
             // An interrupt is lost before the first step, and a dropped watcher sends no second one
-            let cancelled = sink.cancel_sent.subscribe();
-            let is_cancelled = move || *cancelled.borrow();
-            let handler = self.conn.progress_handler(STEPS, Some(is_cancelled));
+            // Not for a cancel: one that came during a commit would name a saved write cancelled
+            let abandoned = Arc::clone(&sink.abandoned);
+            let is_abandoned = move || abandoned.load(Ordering::SeqCst);
+            let handler = self.conn.progress_handler(STEPS, Some(is_abandoned));
             handler.map_err(db_error)?;
             let answer = self.read(sql, sink);
             let handler = self.conn.progress_handler(0, None::<fn() -> bool>);

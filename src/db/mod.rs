@@ -9,7 +9,8 @@ mod target;
 mod tls;
 
 use std::path::PathBuf;
-use std::sync::{LazyLock, Once};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Once};
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
@@ -485,12 +486,14 @@ struct Watch {
     // Never a sender: the watcher ends when the statement's own one is gone
     over: watch::Receiver<bool>,
     cancel_sent: watch::Sender<bool>,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
         let is_over = *self.over.borrow() || self.over.has_changed().is_err();
         if !is_over {
+            self.abandoned.store(true, Ordering::SeqCst);
             self.canceller.interrupt();
         }
         self.cancel_sent.send_replace(true);
@@ -528,6 +531,7 @@ async fn perform(
     let guard = Watch {
         canceller,
         over: sink.over.subscribe(),
+        abandoned: Arc::clone(&sink.abandoned),
         cancel_sent,
     };
     sink.watcher = Some(tokio::spawn(async move {

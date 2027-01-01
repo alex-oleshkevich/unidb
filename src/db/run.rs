@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -328,6 +328,8 @@ pub(super) struct Sink {
     // By the user, the timeout or the end of the session; the server may not know yet
     pub stop_asked: watch::Sender<bool>,
     pub cancel_sent: watch::Sender<bool>,
+    // The watcher is gone before the statement is over, so nothing else is going to stop it
+    pub abandoned: Arc<AtomicBool>,
     pub leaving: Leaving,
     // The rest of a read at the row limit, which the watcher cancels
     pub rest_dropped: watch::Sender<bool>,
@@ -376,6 +378,7 @@ pub(super) fn channel(
         cell_bytes,
         stop_asked: watch::Sender::new(false),
         cancel_sent: watch::Sender::new(false),
+        abandoned: Arc::default(),
         leaving,
         rest_dropped: watch::Sender::new(false),
         over: watch::Sender::new(false),
