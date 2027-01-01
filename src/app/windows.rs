@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{
@@ -17,7 +18,7 @@ struct Open {
     window: AnyWindowHandle,
     shell: WeakEntity<Shell>,
     settings: Entity<Settings>,
-    _claim: Claim,
+    claim: Arc<Claim>,
 }
 
 #[derive(Default)]
@@ -44,7 +45,7 @@ pub fn open(opened: Opened, claim: Claim, cx: &mut App) {
             window: window.window_handle(),
             shell: shell.downgrade(),
             settings,
-            _claim: claim,
+            claim: Arc::new(claim),
         });
         shell
     })
@@ -68,6 +69,14 @@ fn activate(root: &Option<PathBuf>, cx: &mut App) -> bool {
             .update(cx, |_, window, _| window.activate_window())
             .is_ok()
     })
+}
+
+// Nobody else opens the project while this is held
+pub fn claim(window_id: WindowId, cx: &App) -> Option<Arc<Claim>> {
+    let mut windows = cx.global::<Windows>().0.iter();
+    let open = windows.find(|open| open.window.window_id() == window_id)?;
+
+    Some(open.claim.clone())
 }
 
 pub fn forget(cx: &mut App, window_id: WindowId) {

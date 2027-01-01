@@ -383,3 +383,20 @@ async fn a_write_stopped_at_the_limit_is_rolled_back() {
     .await;
     assert_eq!(seen.texts(), [["2", "7"]]);
 }
+
+// A project from someone else can name a pipe for its database.
+// GIVEN a pipe nobody writes to in the place of shop.db
+// WHEN a connection opens it
+// THEN it is refused as no file
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pipe_is_no_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shop.db");
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.unwrap().success());
+
+    let opened = Session::open(Target::Sqlite(path), None, Access::ReadOnly).await;
+
+    let error = opened.err().unwrap();
+    assert!(error.message.contains("is not a file"), "{}", error.message);
+}

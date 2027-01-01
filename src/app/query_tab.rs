@@ -42,6 +42,7 @@ use super::history_panel::HistoryPanel;
 use super::offline::Offline;
 use super::reader::Heard;
 use super::result::{Closed, Offer, ResultPane, RunState, Statement, grouped};
+use super::saves::Saves;
 use super::shell::{Entry, Shell};
 use super::suggest::{SharedCatalog, SqlCompletion, accept};
 use super::tree::engine_badge;
@@ -110,6 +111,11 @@ pub struct QueryTab {
     scratchpad: Option<NewestFile>,
     // Writes on their way: the file can still change under a tab that matches it
     in_flight: usize,
+    // The text of a save asked for while another was on its way
+    next_save: Option<SharedString>,
+    // The user has closed the tab, and it goes after its saves
+    closes: bool,
+    saves: Saves,
     // Of the scratchpad: writes started, and the newest one in the file
     writes: u64,
     landed: u64,
@@ -254,6 +260,9 @@ impl QueryTab {
             scratchpad: None,
             writes: 0,
             in_flight: 0,
+            next_save: None,
+            closes: false,
+            saves: entry.saves.clone(),
             landed: 0,
             needs_approval: entry.is_changed(),
             notice: None,
@@ -377,56 +386,103 @@ impl QueryTab {
 
     // False for a tab that has no file yet
     pub fn save(&mut self, closes: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.write(None, closes, window, cx)
+        if matches!(self.source, Source::Untitled) {
+            return false;
+        }
+
+        self.closes |= closes;
+        match &self.source {
+            Source::Scratchpad(_) => self.save_scratchpad(window, cx),
+            _ => self.write(None, self.editor.read(cx).value(), window, cx),
+        }
+        true
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.in_flight > 0
+    }
+
+    pub fn is_scratchpad(&self) -> bool {
+        matches!(self.source, Source::Scratchpad(_))
+    }
+
+    pub fn waits_to_close(&self) -> bool {
+        self.closes
+    }
+
+    pub fn close_after_saves(&mut self, closes: bool) {
+        self.closes = closes;
     }
 
     // Replaces only what the tab has read, or what the user agreed to lose
     fn write(
         &mut self,
         agreed: Option<OnDisk>,
-        closes: bool,
+        text: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let path = match &self.source {
-            Source::Untitled => return false,
-            Source::File(path) => path.clone(),
-            Source::Scratchpad(_) => {
-                self.save_scratchpad(closes, window, cx);
-                return true;
-            }
+    ) {
+        let Source::File(path) = &self.source else {
+            return;
         };
 
-        let text = self.editor.read(cx).value();
+        // Two at once could land in any order, and the later one does not know what it replaces
+        if self.in_flight > 0 {
+            self.next_save = Some(text);
+            return;
+        }
+
+        let path = path.clone();
         let before = self.saved.clone();
         let written = text.clone();
         let work = cx
             .background_spawn(async move { save_query(&path, &written, &before, agreed.as_ref()) });
         self.in_flight += 1;
+        let title = self.title.clone();
+        let save = self.saves.start(title.clone());
+        let shell = self.shell.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            this.update_in(cx, |this, window, cx| {
+            let failure = match &result {
+                Ok(None) => None,
+                Ok(Some(_)) => Some(format!("{title} changed on disk")),
+                Err(error) => Some(format!("{error:#}")),
+            };
+            if let Some(failure) = &failure {
+                save.fail(failure.clone());
+            }
+            let shown = this.update_in(cx, |this, window, cx| {
                 this.in_flight -= 1;
+                let next = this.next_save.take();
                 match result {
-                    Ok(Some(disk)) => this.ask_overwrite(disk, closes, window, cx),
+                    Ok(Some(disk)) => {
+                        let closes = std::mem::take(&mut this.closes);
+                        this.ask_overwrite(disk, closes, window, cx);
+                    }
                     Ok(None) => {
                         this.is_dirty = this.editor.read(cx).value() != text;
                         this.saved = text;
                         this.notice = None;
                         this.list(cx);
-                        if closes && !this.is_dirty() {
-                            this.close(window, cx);
+                        match next.filter(|next| *next != this.saved) {
+                            Some(next) => this.write(None, next, window, cx),
+                            None if std::mem::take(&mut this.closes) => this.close(window, cx),
+                            None => {}
                         }
                     }
-                    Err(error) => this.notify_error(format!("{error:#}"), cx),
+                    Err(error) => {
+                        this.closes = false;
+                        this.notify_error(format!("{error:#}"), cx);
+                    }
                 }
                 cx.notify();
-            })
-            .ok();
+            });
+            // The user did not wait for it, and the tab is gone
+            if let (Err(_), Some(failure)) = (shown, failure) {
+                shell.update(cx, |shell, cx| shell.show(failure, cx)).ok();
+            }
         })
         .detach();
-
-        true
     }
 
     // The file could be gone, and is back in its folder now
@@ -449,7 +505,7 @@ impl QueryTab {
         // The window reads this tab while it closes it
         window.defer(cx, move |window, cx| {
             shell
-                .update(cx, |shell, cx| shell.remove_saved(tab_id, window, cx))
+                .update(cx, |shell, cx| shell.close_tab(tab_id, window, cx))
                 .ok();
         });
     }
@@ -487,7 +543,14 @@ impl QueryTab {
             let answer = answer.await;
             this.update_in(cx, |this, window, cx| match (answer, disk) {
                 (Ok(0), disk) => {
-                    this.write(Some(disk), closes, window, cx);
+                    this.closes = closes;
+                    this.write(Some(disk), this.editor.read(cx).value(), window, cx);
+                    if closes {
+                        let tab = cx.entity();
+                        this.shell
+                            .update(cx, |shell, cx| shell.wait_to_close(&tab, window, cx))
+                            .ok();
+                    }
                 }
                 (Ok(answer), OnDisk::Text(_)) if answer != cancel => this.reload(window, cx),
                 _ => {}
@@ -525,14 +588,15 @@ impl QueryTab {
         .detach();
     }
 
-    fn save_scratchpad(&mut self, closes: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_scratchpad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(work) = self.write_scratchpad(cx) else {
+            self.closes = false;
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
             let is_written = work.await;
             this.update_in(cx, |this, window, cx| {
-                if closes && is_written && !this.needs_write() {
+                if std::mem::take(&mut this.closes) && is_written && !this.needs_write() {
                     this.close(window, cx);
                 }
             })
