@@ -59,6 +59,8 @@ const READ_ONLY_REFUSED: &str = "1792";
 // The client's own limit: left to the driver it is the server's limit for what the server takes,
 // 16 MB on MariaDB, and a longer row ends the connection
 const MAX_ROW_BYTES: usize = MAX_RESULT_LONG_BYTES;
+// A server lists no more of them by default: 64 on MariaDB, 1024 on MySQL
+const LISTED_WARNINGS: usize = 64;
 // All that a read-only connection sends. A list of what to refuse does not hold: MariaDB has
 // many statements that turn the mode off or slip past it, as SET STATEMENT, CALL and XA do
 const READING: [&str; 14] = [
@@ -291,7 +293,7 @@ impl MySql {
     async fn warnings(&mut self) -> Vec<String> {
         let total = usize::from(self.conn.get_warnings());
         let mut messages = Messages::default();
-        if let Err(error) = self.read_warnings(Some(total), &mut messages).await {
+        if let Err(error) = self.read_warnings(total, &mut messages).await {
             // A server's message can be as long as it likes, so it is not copied whole
             let said = match &error {
                 Error::Server(server) => Cow::Borrowed(server.message.as_str()),
@@ -304,11 +306,7 @@ impl MySql {
     }
 
     // One row at a time, so that no more than one long message is held besides the kept ones
-    async fn read_warnings(
-        &mut self,
-        total: Option<usize>,
-        messages: &mut Messages,
-    ) -> Result<(), Error> {
+    async fn read_warnings(&mut self, total: usize, messages: &mut Messages) -> Result<(), Error> {
         let mut result = self
             .conn
             .query_iter(format!("SHOW WARNINGS LIMIT {MAX_MESSAGES}"))
@@ -326,14 +324,7 @@ impl MySql {
             messages.push(&[&part(0), " ", &part(1), ": ", &part(2)]);
             read += 1;
         }
-        drop(result);
-
-        // The list may hold less than were given: 64 by default on MariaDB
-        let total = match total {
-            None if read > 0 => self.conn.query_first("SHOW COUNT(*) WARNINGS").await?,
-            total => total,
-        };
-        messages.leave_out(total.unwrap_or(read).saturating_sub(read));
+        messages.leave_out(total.saturating_sub(read));
 
         Ok(())
     }
@@ -382,10 +373,15 @@ impl MySql {
         // Running the prepared statement does not repeat all of them
         if is_exact {
             let mut messages = Messages::default();
-            self.read_warnings(None, &mut messages)
+            self.read_warnings(0, &mut messages)
                 .await
                 .map_err(|error| db_error(error, ""))?;
             prepared.warnings = messages.take();
+            // To ask how many there were would change FOUND_ROWS() for the statement
+            if prepared.warnings.len() >= LISTED_WARNINGS {
+                let line = "More warnings may have been left out";
+                prepared.warnings.push(line.into());
+            }
         }
 
         Ok(())

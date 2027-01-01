@@ -629,6 +629,24 @@ async fn says_that_a_float_is_rounded() {
     assert!(seen.columns[2].is_rounded());
 }
 
+// Reading a FLOAT whole does not change what the statement sees of the one before.
+// GIVEN a read-only connection, and a select that counts all the rows behind its limit and warns
+// WHEN the count is asked for alone and with a FLOAT beside it
+// THEN both give the same number
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_float_keeps_found_rows() {
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    let counts = "select sql_calc_found_rows 1 + '2x' from information_schema.engines limit 1";
+    all(&session, counts).await;
+    let alone = all(&session, "select found_rows()").await;
+    all(&session, counts).await;
+    let beside = all(&session, "select found_rows(), cast(1 as float)").await;
+
+    assert_ne!(alone.texts(), [["1"]]);
+    assert_eq!(beside.texts()[0][0], alone.texts()[0][0]);
+}
+
 // Reading a FLOAT whole changes no warning.
 // GIVEN a read-only connection
 // WHEN a select warns when it is read, when it runs or both, alone and with a FLOAT beside it,
@@ -640,15 +658,12 @@ async fn says_that_a_float_is_rounded() {
 #[ignore = "needs a server"]
 async fn a_float_keeps_the_warnings() {
     let session = open(&server(ADDRESS), Access::ReadOnly).await;
-    // More than are kept
-    let many = format!("select 1{}", ", 1 as ' a'".repeat(250));
     for sql in [
         "select 1 && 1, cast('x' as signed)",
         "select round(1.5e0, '1x')",
         "select 1 as ' a'",
         "select 1 + '2x' as ' a', round(1.5e0, '1x')",
         "select /*+ SET_VAR(sort_buffer_size=1) */ 1 as ' a'",
-        &many,
     ] {
         let float = format!("{sql}, cast(0.1 as float)");
         let mut told = Vec::new();
@@ -677,4 +692,13 @@ async fn a_float_keeps_the_warnings() {
         let after = all(&session, "select cast(0.1 as float)").await;
         assert!(after.messages.is_empty(), "{sql}: {after:?}");
     }
+
+    // More than are kept
+    let many = format!("select 1{}", ", 1 as ' a'".repeat(250));
+    let alone = all(&session, &many).await.messages;
+    let beside = all(&session, &format!("{many}, cast(0.1 as float)"))
+        .await
+        .messages;
+    assert_eq!(beside.len(), alone.len());
+    assert!(beside.last().unwrap().contains("left out"), "{beside:?}");
 }
