@@ -2052,7 +2052,7 @@ fn a_hidden_column_leaves_the_marked_cells(cx: &mut TestAppContext) {
 
 // Alt+Down moves a column in Order columns.
 // GIVEN a table with the columns id and note, and Order columns with id selected
-// WHEN Alt+Down and Enter are pressed, and all cells are copied
+// WHEN Alt+Down, Alt+Up, Alt+Down and Enter are pressed, and all cells are copied
 // THEN note comes before id
 #[gpui_kit::test]
 fn alt_down_moves_a_column(cx: &mut TestAppContext) {
@@ -2063,6 +2063,8 @@ fn alt_down_moves_a_column(cx: &mut TestAppContext) {
     opening.with(cx, |window, cx| {
         window.dispatch_action(Box::new(app::OrderColumns), cx)
     });
+    opening.press("alt-down", cx);
+    opening.press("alt-up", cx);
     opening.press("alt-down", cx);
     opening.press("enter", cx);
     opening.press("secondary-a", cx);

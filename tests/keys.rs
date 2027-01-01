@@ -122,7 +122,9 @@ fn a_saved_key_that_is_taken_gives_way(cx: &mut TestAppContext) {
         .into();
         let none = ChosenKeys::new();
         let command = |name: &str| COMMANDS.iter().find(|it| it.name == name).unwrap();
-        let reason = |name: &str| keys::ignored(command(name), &chosen, cx).unwrap_or_default();
+        let resolved = keys::resolve(&chosen, cx);
+        let reason =
+            |name: &str| keys::ignored(command(name), &chosen, &resolved, cx).unwrap_or_default();
 
         for name in ["run", "stop", "value"] {
             assert_eq!(
@@ -134,7 +136,13 @@ fn a_saved_key_that_is_taken_gives_way(cx: &mut TestAppContext) {
         assert!(reason("run").ends_with("The text editor has this key"));
         assert!(reason("stop").ends_with("Move column up has this key"));
         assert!(reason("value").ends_with("History has this key"));
-        assert_eq!(keys::ignored(command("history"), &chosen, cx), None);
+        assert_eq!(
+            keys::ignored(command("history"), &chosen, &resolved, cx),
+            None
+        );
+        let chord = ChosenKeys::from([("run".to_string(), "ctrl-k ctrl-s".to_string())]);
+        let resolved = keys::resolve(&chord, cx);
+        assert!(keys::ignored(command("run"), &chord, &resolved, cx).is_some());
     });
 }
 
@@ -186,8 +194,9 @@ fn every_unused_saved_key_says_why(cx: &mut TestAppContext) {
                     }
 
                     let chosen = file(&[first, second, third]);
+                    let resolved = keys::resolve(&chosen, cx);
                     for place in [first, second, third] {
-                        let reason = keys::ignored(&COMMANDS[place], &chosen, cx);
+                        let reason = keys::ignored(&COMMANDS[place], &chosen, &resolved, cx);
                         assert_eq!(has(place, &chosen), reason.is_none(), "{chosen:?}");
                     }
                     if problem(command, &f9, &two, cx).is_none() {

@@ -211,8 +211,8 @@ fn is_same(key: &Keystroke, other: &Keystroke) -> bool {
     key.modifiers == other.modifiers && key.key == other.key
 }
 
-// Every command's keys. A saved one that is not used is held by another command in this answer
-fn resolve(chosen: &ChosenKeys, cx: &App) -> Vec<Vec<Keystroke>> {
+// Every command's keys, in the order of `COMMANDS`. A saved one that is not used is held by another command in this answer
+pub fn resolve(chosen: &ChosenKeys, cx: &App) -> Vec<Vec<Keystroke>> {
     let defaults: Vec<_> = COMMANDS.iter().map(|it| it.own_keys(cx)).collect();
     let wanted: Vec<Option<Keystroke>> = COMMANDS
         .iter()
@@ -343,33 +343,43 @@ pub fn problem(
     chosen: &ChosenKeys,
     cx: &App,
 ) -> Option<String> {
-    // Who has it now, and who would still have it once it is saved
-    let holder = |chosen: &ChosenKeys| {
-        COMMANDS
-            .iter()
-            .zip(resolve(chosen, cx))
-            .filter(|(other, _)| other.name != command.name && other.meets(command))
-            .find(|(_, keys)| keys.iter().any(|taken| is_same(taken, key)))
-            .map(|(other, _)| taken_by(other.label))
-    };
-
     refused_by_bindings(command, key, cx)
-        .or_else(|| holder(chosen))
+        // Who has it now, and who would still have it once it is saved
+        .or_else(|| holder(command, key, &resolve(chosen, cx)))
         .or_else(|| {
             let mut with = chosen.clone();
             with.insert(command.name.to_string(), written(key, cx));
-            holder(&with)
+            holder(command, key, &resolve(&with, cx))
         })
 }
 
-// Why the command does not have the key that is saved for it
-pub fn ignored(command: &Command, chosen: &ChosenKeys, cx: &App) -> Option<String> {
-    let key = command.saved(chosen, cx)?;
-    if command.keys(chosen, cx).iter().any(|it| is_same(it, &key)) {
+// Another command that has the key, among the keys of all of them
+fn holder(command: &Command, key: &Keystroke, keys: &[Vec<Keystroke>]) -> Option<String> {
+    COMMANDS
+        .iter()
+        .zip(keys)
+        .filter(|(other, _)| other.name != command.name && other.meets(command))
+        .find(|(_, keys)| keys.iter().any(|taken| is_same(taken, key)))
+        .map(|(other, _)| taken_by(other.label))
+}
+
+// Why the command does not have the key that is saved for it; `keys` is what `resolve` gave
+pub fn ignored(
+    command: &Command,
+    chosen: &ChosenKeys,
+    keys: &[Vec<Keystroke>],
+    cx: &App,
+) -> Option<String> {
+    chosen.get(command.name)?;
+    let Some(key) = command.saved(chosen, cx) else {
+        return Some("The saved key is not a key".to_string());
+    };
+    let place = COMMANDS.iter().position(|it| it.name == command.name)?;
+    if keys.get(place)?.iter().any(|it| is_same(it, &key)) {
         return None;
     }
 
-    let reason = problem(command, &key, chosen, cx)?;
+    let reason = refused_by_bindings(command, &key, cx).or_else(|| holder(command, &key, keys))?;
 
     Some(format!("{} is not used: {reason}", Kbd::format(&key)))
 }
