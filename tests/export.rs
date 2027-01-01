@@ -600,7 +600,8 @@ async fn sql_puts_the_rows_back_in_postgres() {
     .await;
 }
 
-// As above, on a MySQL server
+// As above, on a MySQL server.
+// GIVEN also FLOAT columns with and without fixed decimals, and a DOUBLE of a hundred digits
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn sql_puts_the_rows_back_in_mysql() {
@@ -615,15 +616,8 @@ async fn sql_puts_the_rows_back_in_mysql() {
 update source set id = 0 where id = 2"#,
     )
     .await;
-}
 
-// A FLOAT and a DOUBLE of MySQL come back from the exported SQL as the numbers they were.
-// GIVEN FLOAT columns with and without fixed decimals, and a DOUBLE of a hundred digits
-// WHEN the table is exported as SQL and the SQL runs on an empty copy of it
-// THEN the server finds every number of the one table in the other
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a server"]
-async fn sql_puts_a_float_back_in_mysql() {
+    // The server finds every FLOAT and DOUBLE of the one table in the other
     let address = server("UNIDB_TEST_MYSQL");
     let create = "create table source (id int primary key, f float, fixed float(10, 2), d double, long_d double(255, 0))";
     round_trip(
