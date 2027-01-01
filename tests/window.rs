@@ -1458,7 +1458,7 @@ fn a_silent_save_dialog_is_given_up(cx: &mut TestAppContext) {
 // WHEN the user presses "Download a copy" again
 // AND the first dialog answers "late.db"
 // THEN nothing is copied and the second dialog still waits
-// AND after the user edits "SSH user", the second dialog answers "out.db" and nothing is copied
+// AND after the user edits "File", the second dialog answers "out.db" and nothing is copied
 // AND the form keeps what was typed
 #[gpui_kit::test]
 fn a_silent_copy_dialog_holds_nothing_back(cx: &mut TestAppContext) {
@@ -1480,7 +1480,7 @@ fn a_silent_copy_dialog_holds_nothing_back(cx: &mut TestAppContext) {
     assert_eq!(opening.check(cx), "");
     assert!(cx.did_prompt_for_new_path());
 
-    opening.type_into("SSH user", "ann", cx);
+    opening.type_into("File", "/srv/other.db", cx);
     let out = opening.root.path().join("out.db");
     cx.simulate_new_path_selection(|_| Some(out.clone()));
     opening.with(cx, |_, _| {});
