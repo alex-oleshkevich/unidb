@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ use super::controls::{form_row, normal, segments, small, text_input};
 use super::preferences::Preferences;
 use super::query_tab::{CLOCK, open};
 use super::result::count;
+use super::saves::{Save, Saves};
 use crate::catalog::{Fill, TableColumn};
 use crate::db::{Access, Column, Engine, Row};
 use crate::export::{Export, Format, Options, Progress, Source};
@@ -92,7 +93,8 @@ impl Drop for StopOnDrop {
 }
 
 enum Place {
-    File(PathBuf),
+    // A window that closes waits until the file is written or gone
+    File(PathBuf, Save),
     Clipboard,
 }
 
@@ -107,6 +109,8 @@ struct Job {
 }
 
 struct Running {
+    // None for the clipboard
+    file: Option<SharedString>,
     since: Instant,
     progress: Arc<Progress>,
     _task: Task<()>,
@@ -128,6 +132,7 @@ pub struct Exporter {
     is_open: bool,
     save_focus: FocusHandle,
     trap: FocusHandle,
+    saves: Saves,
     running: Option<Running>,
     done: Option<SharedString>,
     failure: Option<SharedString>,
@@ -144,6 +149,7 @@ impl Exporter {
         engine: Engine,
         name: String,
         scopes: &'static [Scope],
+        saves: Saves,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -168,6 +174,7 @@ impl Exporter {
             is_open: false,
             save_focus: cx.focus_handle(),
             trap: cx.focus_handle(),
+            saves,
             running: None,
             done: None,
             failure: None,
@@ -196,6 +203,11 @@ impl Exporter {
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.running = None;
         cx.notify();
+    }
+
+    // The name of the file that is being written
+    pub fn writes(&self) -> Option<SharedString> {
+        self.running.as_ref()?.file.clone()
     }
 
     pub fn fail(&mut self, message: &str, cx: &mut Context<Self>) {
@@ -282,7 +294,10 @@ impl Exporter {
             this.update(cx, |this, cx| {
                 this._place = None;
                 match answer {
-                    Ok(Ok(Some(path))) => this.run(Place::File(path), job, cx),
+                    Ok(Ok(Some(path))) => {
+                        let save = this.saves.start(file_name(&path));
+                        this.run(Place::File(path, save), job, cx);
+                    }
                     Ok(Err(error)) => this.fail(&format!("{error:#}"), cx),
                     Ok(Ok(None)) | Err(_) => cx.notify(),
                 }
@@ -293,9 +308,9 @@ impl Exporter {
 
     fn run(&mut self, place: Place, job: Job, cx: &mut Context<Self>) {
         let progress = Arc::new(Progress::default());
-        let verb = match place {
-            Place::File(_) => "saved",
-            Place::Clipboard => "copied",
+        let (verb, file) = match &place {
+            Place::File(path, _) => ("saved", Some(file_name(path))),
+            Place::Clipboard => ("copied", None),
         };
         let claim = matches!(place, Place::Clipboard).then(|| Claim::new(cx));
         // Told at once: the rest can be stopped or fail
@@ -339,6 +354,7 @@ impl Exporter {
         self.done = None;
         self.failure = None;
         self.running = Some(Running {
+            file,
             since: Instant::now(),
             progress,
             _task: task,
@@ -583,7 +599,7 @@ fn work<O: FnOnce()>(
 
         let handle = runtime.tokio.clone();
         let work = runtime.tokio.spawn_blocking(move || match place {
-            Place::File(path) => export.to_file(&path, &progress, &handle).map(|()| None),
+            Place::File(path, _save) => export.to_file(&path, &progress, &handle).map(|()| None),
             Place::Clipboard => export.to_text(&progress, &handle).map(Some),
         });
         match work.await {
@@ -606,6 +622,11 @@ pub fn save_folder(cx: &App) -> Task<Option<PathBuf>> {
         let downloads = dirs.download_dir().filter(|folder| folder.is_dir());
         Some(downloads.unwrap_or(dirs.home_dir()).to_path_buf())
     })
+}
+
+fn file_name(path: &Path) -> SharedString {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    line(&name.to_string_lossy()).into()
 }
 
 // The server chooses the name of a table

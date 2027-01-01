@@ -4040,7 +4040,7 @@ fn a_write_that_was_let_go_has_no_known_end(cx: &mut TestAppContext) {
 // longer than a test takes. It does end, so a failed test does not wait for it forever
 const ENDLESS_ORDERS: &str = "create view orders as with recursive n(id) as
      (select 1 union all select id + 1 from n where id < 300000000)
-     select id from n where id <= 5000";
+     select id, 'row' as note from n where id <= 5000";
 
 // The view is not in the shown part of the tree, so `open_table` would not see it come
 fn open_endless(cx: &mut TestAppContext) -> Opening {
@@ -4063,8 +4063,9 @@ fn open_endless(cx: &mut TestAppContext) -> Opening {
 // The rows of the view go to a file in the returned folder
 fn start_export(opening: &Opening, cx: &mut TestAppContext) -> TempDir {
     let out = tempfile::tempdir().unwrap();
+    // The button does nothing until the rows are read
     opening.wait_for("rows", cx, |window| {
-        window.try_find("export-button").is_some()
+        !window.find_all_by_label("row").is_empty()
     });
     opening.with(cx, |window, cx| window.click("export-button", cx));
     opening.with(cx, |window, cx| window.click("export-save", cx));
@@ -4092,17 +4093,15 @@ fn wait_for_no_window(cx: &mut TestAppContext) {
 }
 
 // Quitting during an export asks once, also about the text that is not saved.
-// GIVEN an export of an endless view into rows.csv, and a new query with text in it
+// GIVEN an export of an endless view into rows.csv
 // WHEN the user quits and picks Cancel
 // THEN the export still runs
-// AND quitting again and picking Close closes the window without a second question
+// AND quitting again, with a new query that has text in it, and picking Close closes the window
+// without a second question
 // AND the folder of rows.csv is empty
 #[gpui_kit::test]
 fn quitting_during_an_export_asks_once(cx: &mut TestAppContext) {
     let opening = open_endless(cx);
-    opening.with(cx, |window, cx| window.press("secondary-t", cx));
-    opening.with(cx, |window, cx| window.input("select 1", cx));
-    opening.go_to("orders", cx);
     let out = start_export(&opening, cx);
     let quit = |cx: &mut TestAppContext| {
         opening.with(cx, |window, cx| window.dispatch_action(Box::new(Quit), cx));
@@ -4115,6 +4114,8 @@ fn quitting_during_an_export_asks_once(cx: &mut TestAppContext) {
     assert!(!opening.is_asked(cx));
     wait_for_export(&opening, cx);
 
+    opening.with(cx, |window, cx| window.press("secondary-t", cx));
+    opening.with(cx, |window, cx| window.input("select 1", cx));
     quit(cx);
     opening.press("enter", cx);
 
