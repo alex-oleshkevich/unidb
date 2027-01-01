@@ -2826,6 +2826,10 @@ impl Shell {
                     .ok();
             }
             Err(error) => {
+                // Those listed may be deleted already
+                found_in
+                    .update(cx, |finder, cx| finder.show_history(std::iter::empty(), cx))
+                    .ok();
                 this.update(cx, |this, cx| this.show(format!("{error:#}"), cx))
                     .ok();
             }

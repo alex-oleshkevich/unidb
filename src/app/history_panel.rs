@@ -206,22 +206,23 @@ impl HistoryPanel {
     // A hidden panel too, or its rows would show for a moment when it comes back
     fn drop_removed(&mut self, cx: &mut Context<Self>) {
         if self.is_shown || !self.rows.all.is_empty() {
-            self.load(true, cx);
+            self.load(cx);
+        } else {
+            // A first read still under way may bring what is deleted since
+            self._load = None;
         }
         cx.emit(HistoryEvent::Removed);
     }
 
+    // Hiding lets a read end: it may be the one that takes deleted rows away
     fn reload(&mut self, cx: &mut Context<Self>) {
-        if !self.is_shown {
-            self._load = None;
-            return;
+        self.message = None;
+        if self.is_shown {
+            self.load(cx);
         }
-
-        self.load(false, cx);
     }
 
-    // A removal can come with a failure that is on the screen, such as a file not cleaned
-    fn load(&mut self, keeps_message: bool, cx: &mut Context<Self>) {
+    fn load(&mut self, cx: &mut Context<Self>) {
         let history = self.history.clone();
         let search = self.search.read(cx).value();
         let work = cx.background_spawn(async move {
@@ -232,13 +233,12 @@ impl HistoryPanel {
         self._load = Some(cx.spawn(async move |this, cx| {
             let rows = work.await;
             this.update(cx, |this, cx| match rows {
-                Ok(rows) => {
-                    if !keeps_message {
-                        this.message = None;
-                    }
-                    this.fill(rows, cx);
+                Ok(rows) => this.fill(rows, cx),
+                // What is on the screen may be deleted already
+                Err(error) => {
+                    this.fill(Vec::new(), cx);
+                    this.fail(&error, cx);
                 }
-                Err(error) => this.fail(&error, cx),
             })
             .ok();
         }));
@@ -355,6 +355,8 @@ impl Render for HistoryPanel {
             )
             .children(self.message.clone().map(|message| {
                 div()
+                    .id("history-message")
+                    .test_support()
                     .flex_none()
                     .px(px(10.))
                     .pb(px(6.))
@@ -369,7 +371,7 @@ impl Render for HistoryPanel {
                     .relative()
                     // Stays when it is empty: it can hold the focus
                     .child(self.rows(cx))
-                    .when(is_empty, |place| {
+                    .when(is_empty && self.message.is_none(), |place| {
                         place.child(
                             div()
                                 .absolute()
