@@ -148,7 +148,7 @@ impl Canceller {
         let Some(line) = unless_over(over, connected).await else {
             return Cancel::NotSent;
         };
-        let Ok(tls) = tls_to(&self.tls, &self.tls_name) else {
+        let Ok(tls) = tls_to::<UntilClosed>(&self.tls, &self.tls_name) else {
             return Cancel::NotSent;
         };
 
@@ -216,7 +216,7 @@ impl Postgres {
             .map_err(|error| DbError::lost(format!("error connecting to server: {error}")))?;
         let notices = Arc::new(Mutex::new(Messages::default()));
         let (client, connection) = config
-            .connect_raw(line, tls_to(&tls, &tls_name)?)
+            .connect_raw(line, tls_to::<Line>(&tls, &tls_name)?)
             .await
             .map_err(|error| db_error(&error, ""))?;
         let connection = listen(connection, notices.clone());
