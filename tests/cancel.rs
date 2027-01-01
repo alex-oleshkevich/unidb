@@ -203,8 +203,7 @@ async fn one_cancel_adds_no_pause() {
 // A cancel that may still come ends the session, for nothing else keeps it from the next statement.
 // GIVEN a way to the server that loses every cancel, and a temporary table
 // WHEN an insert of two seconds is stopped
-// THEN it ends with the answer of the server, and a message says that the connection was closed
-// AND the session takes nothing more
+// THEN it ends with the answer of the server, and the session is closed
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn a_cancel_without_an_answer_ends_the_session() {
@@ -222,8 +221,6 @@ async fn a_cancel_without_an_answer_ends_the_session() {
         let seen = finish(&mut run).await;
 
         assert_eq!(seen.end, Some(End::Complete { affected: Some(1) }));
-        let message = seen.messages.last().unwrap();
-        assert!(message.contains("connection was closed"), "{message}");
         assert!(session.is_closed());
         assert_eq!(way.cancels(), 1);
     }))

@@ -2,7 +2,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 
@@ -13,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UnixStream, lookup_host};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
-use tokio::time::timeout;
+use tokio::time::sleep;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::{ErrorPosition, Severity, SqlState};
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect, TlsStream};
@@ -139,7 +138,7 @@ type RustlsConnect = <MakeRustlsConnect as MakeTlsConnect<Line>>::TlsConnect;
 // The TLS of a cancel. The request goes out as soon as this is through
 struct ThenSent {
     tls: RustlsConnect,
-    is_sent: Arc<AtomicBool>,
+    is_sent: watch::Sender<bool>,
 }
 
 impl TlsConnect<Line> for ThenSent {
@@ -150,7 +149,7 @@ impl TlsConnect<Line> for ThenSent {
     fn connect(self, line: Line) -> Self::Future {
         Box::pin(async move {
             let stream = self.tls.connect(line).await?;
-            self.is_sent.store(true, Ordering::Relaxed);
+            self.is_sent.send_replace(true);
             Ok(stream)
         })
     }
@@ -181,38 +180,36 @@ impl Canceller {
         let Ok(tls) = tls_to(&self.tls, &self.tls_name) else {
             return Cancel::NotSent;
         };
-        let is_sent = Arc::new(AtomicBool::new(false));
+        let is_sent = watch::Sender::new(false);
+        let mut sent = is_sent.subscribe();
         let tls = ThenSent {
             tls,
             is_sent: is_sent.clone(),
         };
-        let mut request = pin!(async {
+        let request = async {
             let mut line = self.place.connect().await.ok()?;
             line.is_for_cancel = true;
             if !self.is_encrypted {
-                is_sent.store(true, Ordering::Relaxed);
+                is_sent.send_replace(true);
             }
             self.token.cancel_query_raw(line, tls).await.ok()
-        });
+        };
+        let no_answer = async {
+            tokio::select! {
+                biased;
+                _ = sent.wait_for(|is_sent| *is_sent) => {}
+                _ = over.wait_for(|is_over| *is_over) => return Cancel::NotSent,
+                () = sleep(CANCEL_TIMEOUT) => return Cancel::NotSent,
+            }
+            // It can not be taken back
+            sleep(CANCEL_TIMEOUT).await;
+            Cancel::Unanswered
+        };
 
-        let answer = tokio::select! {
+        tokio::select! {
             biased;
-            _ = over.wait_for(|is_over| *is_over) => None,
-            answer = timeout(CANCEL_TIMEOUT, &mut request) => answer.ok(),
-        };
-        let answer = match answer {
-            Some(answer) => answer,
-            None if !is_sent.load(Ordering::Relaxed) => None,
-            // What is sent can not be taken back, and has its own time to be answered
-            None => match timeout(CANCEL_TIMEOUT, request).await {
-                Ok(answer) => answer,
-                Err(_) => return Cancel::Unanswered,
-            },
-        };
-
-        match answer {
-            Some(()) => Cancel::Landed,
-            None => Cancel::NotSent,
+            answer = request => answer.map_or(Cancel::NotSent, |()| Cancel::Landed),
+            cancel = no_answer => cancel,
         }
     }
 }

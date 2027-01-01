@@ -54,6 +54,8 @@ pub struct ResultPane {
     pub only_reads: bool,
     // Its connection ended after it was sent and before its end was heard
     pub may_have_written: bool,
+    // It has ended, and its session with it, because a cancel can still come to the server
+    pub is_session_closed: bool,
     // How long its run lets it wait at the row limit
     pub hold: Duration,
     // Gives its room for long values back when the result is dropped
@@ -101,6 +103,7 @@ impl ResultPane {
             offer: None,
             only_reads,
             may_have_written: false,
+            is_session_closed: false,
             hold: Duration::ZERO,
         }
     }

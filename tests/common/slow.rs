@@ -31,6 +31,7 @@ struct Traffic {
     // What must never be on its way together with a cancel
     watched: &'static [&'static str],
     cancels: AtomicUsize,
+    sleeps: AtomicUsize,
     unanswered_cancels: AtomicUsize,
     unanswered_watched: AtomicBool,
     overlaps: Mutex<Vec<String>>,
@@ -61,6 +62,7 @@ impl SlowWay {
             loses,
             watched,
             cancels: AtomicUsize::new(0),
+            sleeps: AtomicUsize::new(0),
             unanswered_cancels: AtomicUsize::new(0),
             unanswered_watched: AtomicBool::new(false),
             overlaps: Mutex::default(),
@@ -100,6 +102,11 @@ impl SlowWay {
         self.traffic.cancels.load(Ordering::SeqCst)
     }
 
+    // The statements that sleep, once they run and not only are prepared
+    pub fn sleeps(&self) -> usize {
+        self.traffic.sleeps.load(Ordering::SeqCst)
+    }
+
     pub fn overlaps(&self) -> Vec<String> {
         self.traffic.overlaps.lock().unwrap().clone()
     }
@@ -126,6 +133,9 @@ impl Traffic {
                     self.overlap("a cancel was sent after", &text);
                 }
                 return self.loses != Loses::Cancels;
+            }
+            if bytes.starts_with(b"Q") && text.contains("sleep") {
+                self.sleeps.fetch_add(1, Ordering::SeqCst);
             }
             if self.watched.iter().any(|watched| text.contains(watched)) {
                 self.unanswered_watched.store(true, Ordering::SeqCst);

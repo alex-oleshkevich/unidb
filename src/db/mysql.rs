@@ -119,11 +119,16 @@ impl Canceller {
     }
 }
 
-// One name or one balancer can stand for several servers, and each has its own thread 812
+// One name or one balancer can stand for several servers, and each has its own thread 812.
+// Empty behind a proxy, such as ProxySQL and MaxScale: it has thread numbers of its own, takes
+// KILL QUERY with them, and may ask another server each time
 async fn server_id(conn: &mut Conn) -> Result<String, Error> {
-    let id = conn
-        .query_first("SELECT HEX(CONCAT_WS('/', @@hostname, @@port, @@server_id, @@datadir))")
-        .await;
+    let sql = format!(
+        "SELECT IF(CONNECTION_ID() = {}, \
+         HEX(CONCAT_WS('/', @@hostname, @@port, @@server_id, @@datadir)), '')",
+        conn.id()
+    );
+    let id = conn.query_first(sql).await;
 
     match id {
         // What only speaks the protocol may not know all of them

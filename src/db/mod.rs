@@ -562,12 +562,8 @@ async fn perform(
         Ok(_) => End::Stopped,
     };
     if !is_usable {
-        // Before the end is told, so that whoever hears it opens another session
+        // Before the end is told, so that whoever hears it can tell and opens another session
         queue.close();
-        let message = "The server did not answer the request to stop the statement, so the \
-                       connection was closed. An open transaction was rolled back, and temporary \
-                       tables are gone";
-        sink.messages(vec![message.to_string()]).await;
     }
     sink.finish(end).await;
 
