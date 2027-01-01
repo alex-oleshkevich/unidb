@@ -711,16 +711,16 @@ async fn mysql_sql_of_a_result_keeps_a_zero() {
         assert_eq!(
             sql,
             format!(
-                "insert into `notes` (`id`) values (1);\n\
+                "insert into notes (id) values (1);\n\
                  set @unidb_sql_mode = coalesce(@unidb_sql_mode, @@sql_mode), \
                  sql_mode = concat_ws(',', nullif(@@sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO');\n\
-                 insert into `notes` (`id`) values ({shown});\n\
-                 insert into `notes` (`id`) values (2);\n\
+                 insert into notes (id) values ({shown});\n\
+                 insert into notes (id) values (2);\n\
                  set sql_mode = @unidb_sql_mode, @unidb_sql_mode = null;\n"
             )
         );
     }
 
     let sql = mysql(vec![vec![number("10")]]).await;
-    assert_eq!(sql, "insert into `notes` (`id`) values (10);\n");
+    assert_eq!(sql, "insert into notes (id) values (10);\n");
 }
