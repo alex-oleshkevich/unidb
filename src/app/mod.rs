@@ -13,7 +13,7 @@ mod grid;
 mod history_panel;
 pub mod keys;
 mod offline;
-mod preferences;
+pub mod preferences;
 mod project_menu;
 mod prompt;
 mod query_tab;

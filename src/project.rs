@@ -1,4 +1,4 @@
-use std::fs::{self, Permissions};
+use std::fs::{self, File, Permissions};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,8 @@ const QUERIES: &str = "queries";
 const SETTINGS: &str = "settings";
 const MAX_SEARCHED_FILE: u64 = 64 * 1024;
 const MAX_SEARCHED: usize = 4 * 1024 * 1024;
+// A folder from someone else can hold any number of files
+const MAX_QUERIES: usize = 10_000;
 const MAX_MEGABYTES: u64 = 1;
 pub const MAX_QUERY_MEGABYTES: u64 = 16;
 // Of a file that holds text which is nowhere else: the scratchpad and the tabs
@@ -375,8 +377,14 @@ impl Project {
             file.write_all(text.as_bytes())?;
             file.as_file().sync_all()?;
             // Another program can take the name at any moment, so the system decides who is first
-            file.persist_noclobber(&path)?;
-            Ok(())
+            match file.persist_noclobber(&path) {
+                Ok(_) => Ok(()),
+                Err(refused) if refused.error.kind() == ErrorKind::AlreadyExists => {
+                    Err(refused.error)
+                }
+                // Some file systems, exFAT for one, can not do both in one step
+                Err(_) => write_new(&path, text),
+            }
         };
         match save() {
             Ok(()) => Ok(path),
@@ -397,6 +405,9 @@ impl Project {
             let path = entry.context("cannot list the queries")?.path();
             if path.extension().is_some_and(|extension| extension == "sql") {
                 paths.push(path);
+            }
+            if paths.len() == MAX_QUERIES {
+                break;
             }
         }
         paths.sort();
@@ -493,6 +504,18 @@ impl Project {
 }
 
 // What is read up to a limit is written up to it, or the file could not be opened again
+fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = File::create_new(path)?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        fs::remove_file(path).ok();
+    }
+
+    written
+}
+
 fn check_capped(path: &Path, text: &str, max_megabytes: u64) -> Result<()> {
     files::check_size(text.len(), max_megabytes)
         .with_context(|| format!("cannot save {}", path.display()))

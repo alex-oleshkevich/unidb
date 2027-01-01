@@ -20,6 +20,7 @@ use gpui_kit::{
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
+use unidb::app::preferences::{self, Preferences};
 use unidb::app::{self, CloseWindow, Opened, OpenedProject, ShowValue, updates};
 use unidb::db::{Access, Password};
 use unidb::history::{History, Outcome};
@@ -216,6 +217,15 @@ impl Opening {
             act(window, cx)
         })
         .unwrap()
+    }
+
+    // Before the background has run
+    fn with_no_pause(&self, cx: &mut TestAppContext, act: impl FnOnce(&mut Window, &mut App)) {
+        cx.update_window(self.window, |_, window, cx| {
+            window.render_frame(cx);
+            act(window, cx);
+        })
+        .unwrap();
     }
 
     fn sees(&self, label: &str, cx: &mut TestAppContext) -> bool {
@@ -969,6 +979,147 @@ fn two_quick_saves_keep_their_order(cx: &mut TestAppContext) {
 
     assert!(!opening.is_asked(cx));
     assert_eq!(fs::read_to_string(&path).unwrap(), "select 123");
+}
+
+// A tab closed during a save loses nothing the user has asked to save.
+// GIVEN a changed query, saved, changed with "3" and saved again before the first save has ended
+// WHEN the user closes the tab in the same moment
+// THEN nothing is asked, the file has the newer text, and the tab is gone
+// AND text typed after the last save is asked about, and is not in the file
+#[gpui_kit::test]
+fn a_closing_tab_waits_for_its_saves(cx: &mut TestAppContext) {
+    let (opening, path) = open_changed_query(cx);
+    opening.with(cx, |window, cx| {
+        window.press("secondary-s", cx);
+        window.input("3", cx);
+        window.press("secondary-s", cx);
+        window.press("secondary-w", cx);
+    });
+
+    assert!(!opening.is_asked(cx));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "select 123");
+    opening.with(cx, |window, cx| window.input("left", cx));
+    assert_eq!(opening.text(cx).as_deref(), Some("left"));
+
+    opening.go_to("a.sql", cx);
+    opening.press("end", cx);
+    opening.with(cx, |window, cx| {
+        window.input("4", cx);
+        window.press("secondary-s", cx);
+        window.input("5", cx);
+        window.press("secondary-w", cx);
+    });
+    assert!(opening.is_asked(cx));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "select 1234");
+}
+
+// A save that never ends leaves the choice to the user.
+// GIVEN a save of the settings that does not end
+// WHEN the user closes the window, waits, and picks Cancel, and then does it again and picks Close
+// THEN the window is asked about both times, stays after the first answer and goes after the second
+#[gpui_kit::test]
+fn a_stuck_save_does_not_lock_the_window(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let _stuck = cx.update(|cx| cx.global::<Preferences>().saves.start("settings"));
+    let close = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, cx| {
+            window.dispatch_action(Box::new(CloseWindow), cx);
+        });
+        assert!(!opening.is_asked(cx));
+        cx.executor().advance_clock(Duration::from_secs(4));
+        assert!(opening.is_asked(cx));
+    };
+
+    close(cx);
+    opening.press("escape", cx);
+    assert!(!opening.is_asked(cx));
+
+    close(cx);
+    opening.press("enter", cx);
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+}
+
+// A setting still in its field is saved before the window goes, and a refusal is seen.
+// GIVEN a folder typed into the settings, the caret still in it, and a local.json nobody can write
+// WHEN the project window closes
+// THEN it stays
+// AND the same with a local.json that can be written closes it, with the folder in the file
+#[gpui_kit::test]
+fn a_typed_setting_is_saved_before_the_window_closes(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    let type_and_close = |folder: &str, cx: &mut TestAppContext| {
+        settings.with(cx, |window, cx| {
+            let field = window.find_by_label("Save exports to").bounds().center();
+            click_at(window, field, MouseButton::Left, cx);
+            window.press("secondary-a", cx);
+            window.input(folder, cx);
+        });
+        opening.with(cx, |window, cx| {
+            window.dispatch_action(Box::new(CloseWindow), cx);
+        });
+        cx.run_until_parked();
+    };
+    let file = opening.data.path().join("local.json");
+    let kept = opening.data.path().join("kept.json");
+    fs::rename(&file, &kept).unwrap();
+    fs::create_dir(&file).unwrap();
+
+    type_and_close("/work/one", cx);
+    assert_eq!(cx.windows().len(), 2);
+
+    fs::remove_dir(&file).unwrap();
+    fs::rename(&kept, &file).unwrap();
+    type_and_close("/work/two", cx);
+    assert!(cx.windows().is_empty());
+    let user = Local::at(opening.data.path()).read().unwrap().settings;
+    let folder = user.get(Setting::ExportFolder);
+    assert_eq!(folder, Some(Value::Text("/work/two".into())));
+}
+
+// The end of the program makes the saves that are still waiting.
+// GIVEN the theme changed in the settings a moment ago
+// WHEN the program ends before the background has run
+// THEN local.json has the theme
+#[gpui_kit::test]
+fn the_end_of_the_program_saves_the_settings(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click("Appearance", cx);
+    let local = Local::at(opening.data.path());
+
+    settings.with(cx, |window, cx| {
+        window.click(("theme", 2usize), cx);
+        assert_eq!(local.read().unwrap().settings.get(Setting::Theme), None);
+        preferences::queue(cx).finish();
+    });
+
+    let theme = local.read().unwrap().settings.get(Setting::Theme);
+    assert_eq!(theme, Some(Value::Text("dark".into())));
+}
+
+// A query that could not be saved says so though its dialog is closed.
+// GIVEN a new query, and a file a.sql in the project
+// WHEN the user saves it as "a" and closes the dialog before the save has ended
+// THEN the window shows a message, and the file is as it was
+#[gpui_kit::test]
+fn a_refused_name_is_told_without_its_dialog(cx: &mut TestAppContext) {
+    let opening = open_queries(SQLITE_FILE, &[("a.sql", "select 1")], cx);
+    let has_message = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| window.try_find("close-message").is_some())
+    };
+    opening.with(cx, |window, cx| window.input("select 2", cx));
+    opening.press("secondary-s", cx);
+    opening.with(cx, |window, cx| window.input("a", cx));
+    assert!(!has_message(cx));
+
+    opening.press("enter", cx);
+    opening.with_no_pause(cx, |window, cx| window.press("escape", cx));
+
+    assert!(has_message(cx));
+    let path = opening.root.path().join("queries").join("a.sql");
+    assert_eq!(fs::read_to_string(path).unwrap(), "select 1");
 }
 
 // A closing window takes the scratchpad to the disk first.
