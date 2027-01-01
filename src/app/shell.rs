@@ -716,7 +716,7 @@ impl Shell {
                     }
                     Err(error) => Schema::Failed(error),
                 };
-                entry.offline = None;
+                let was_offline = entry.offline.take().is_some();
                 if let Schema::Failed(error) = &entry.schema
                     && error.connection_lost
                     && !error.is_login_refused()
@@ -727,6 +727,7 @@ impl Shell {
                         entry.reader.give_up();
                     }
                 }
+                let is_newly_offline = !was_offline && entry.offline.is_some();
                 let is_outdated = entry.offline.is_some() && entry.is_reached;
                 let is_loaded = matches!(entry.schema, Schema::Loaded { .. });
                 // A broken one would be looked at again and again
@@ -744,7 +745,12 @@ impl Shell {
                     if let OpenTab::Query(tab) = tab
                         && tab.read(cx).connection.connection_id == entry.connection.connection_id
                     {
-                        tab.update(cx, |tab, cx| tab.catalog_loaded(cx));
+                        tab.update(cx, |tab, cx| {
+                            if is_newly_offline {
+                                tab.marked_offline();
+                            }
+                            tab.catalog_loaded(cx);
+                        });
                     }
                 }
                 for (place, tab) in this.tabs.iter().enumerate() {

@@ -67,6 +67,9 @@ pub struct Asked {
     pub scope: Scope,
 }
 
+// The server has given every row of a table
+pub struct Answered;
+
 pub enum Wanted {
     Rows(Vec<Arc<Row>>),
     // Every row of the filter, read again through a connection of its own
@@ -134,6 +137,7 @@ pub struct Exporter {
 }
 
 impl EventEmitter<Asked> for Exporter {}
+impl EventEmitter<Answered> for Exporter {}
 
 impl Exporter {
     pub fn new(
@@ -294,6 +298,7 @@ impl Exporter {
             Place::Clipboard => "copied",
         };
         let claim = matches!(place, Place::Clipboard).then(|| Claim::new(cx));
+        let is_read = matches!(job.wanted, Wanted::Table { .. });
         let work = work(place, job, progress.clone(), cx);
         let task = cx.spawn({
             let progress = progress.clone();
@@ -303,6 +308,9 @@ impl Exporter {
                     this.running = None;
                     match result {
                         Ok(text) => {
+                            if is_read {
+                                cx.emit(Answered);
+                            }
                             let is_there = match claim.zip(text) {
                                 Some((claim, text)) => claim.fulfil(text, cx),
                                 None => true,
