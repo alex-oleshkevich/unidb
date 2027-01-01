@@ -1429,6 +1429,41 @@ fn a_silent_save_dialog_is_given_up(cx: &mut TestAppContext) {
     assert!(!opening.sees("Cancel export", cx));
 }
 
+// A "Download a copy" whose save dialog does not answer holds nothing back.
+// GIVEN a new connection to a file on the host "gate", its copy asked for a dialog that is silent
+// WHEN the user presses "Download a copy" again
+// AND the first dialog answers "late.db"
+// THEN nothing is copied and the second dialog still waits
+// AND after the user edits "SSH user", the second dialog answers "out.db" and nothing is copied
+// AND the form keeps what was typed
+#[gpui_kit::test]
+fn a_silent_copy_dialog_holds_nothing_back(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    opening.paste("sqlite:///srv/shop.db", cx);
+    opening.with(cx, |window, cx| window.click(("place", 1_usize), cx));
+    opening.type_into("SSH host", "gate", cx);
+    let download = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, cx| window.click("copy-file", cx));
+        opening.with(cx, |_, _| {});
+    };
+
+    download(cx);
+    download(cx);
+    let late = opening.root.path().join("late.db");
+    cx.simulate_new_path_selection(|_| Some(late.clone()));
+    opening.with(cx, |_, _| {});
+    assert_eq!(opening.check(cx), "");
+    assert!(cx.did_prompt_for_new_path());
+
+    opening.type_into("SSH user", "ann", cx);
+    let out = opening.root.path().join("out.db");
+    cx.simulate_new_path_selection(|_| Some(out.clone()));
+    opening.with(cx, |_, _| {});
+    assert_eq!(opening.check(cx), "");
+    assert_eq!(opening.value("SSH host", cx), "gate");
+}
+
 // How values look on the screen is not what is copied and exported, and the file goes where the user
 // said.
 // GIVEN a NULL shown as "(none)", grouped digits, local time and a folder for exports
