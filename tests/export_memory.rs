@@ -1,5 +1,4 @@
 // The peak of the memory is read from /proc
-#![cfg(target_os = "linux")]
 
 use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader};
@@ -18,6 +17,9 @@ const MAX_MEGABYTES: usize = 300;
 // AND the program never took 300 MB
 #[tokio::test(flavor = "multi_thread")]
 async fn a_million_rows_stay_out_of_memory() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("shop.db");
     fs::write(&database, "").unwrap();

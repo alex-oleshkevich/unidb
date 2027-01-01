@@ -373,10 +373,12 @@ async fn a_wrong_password_fails_the_sign_in() {
 // GIVEN a tunnel that signed in with a password
 // WHEN every process of this user is looked at
 // THEN ssh is among them, and none shows the password
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn no_process_shows_the_password() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     let lab = Lab::new();
     let link = lab.link(&lab.bastion, SignIn::Password, Some("test"), None);
     let _tunnel = lab.open(&link).await.unwrap();
@@ -483,10 +485,12 @@ async fn cancels_through_the_tunnel() {
 // GIVEN a MySQL session through a tunnel
 // WHEN another process connects to every port this one listens on
 // THEN it gets the end of the stream, and not the greeting of the server
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn the_bridge_turns_strangers_away() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     let lab = Lab::new();
     let link = lab.link(&lab.bastion, SignIn::Agent, None, None);
     let tunnel = lab.open(&link).await.unwrap();
@@ -506,7 +510,6 @@ async fn the_bridge_turns_strangers_away() {
     assert_eq!(all(&session, "select 1").await.texts(), [["1"]]);
 }
 
-#[cfg(target_os = "linux")]
 fn listening() -> Vec<u16> {
     let own: Vec<String> = fs::read_dir("/proc/self/fd")
         .unwrap()
