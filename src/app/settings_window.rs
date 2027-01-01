@@ -12,15 +12,16 @@ use gpui_kit::component::{ActiveTheme as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
-    FontWeight, Global, Hsla, InteractiveElement as _, IntoElement, KeystrokeEvent, MouseDownEvent,
-    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, WeakEntity, Window, WindowBounds, div, px, size,
+    FontWeight, Global, Hsla, InteractiveElement as _, IntoElement, Keystroke, KeystrokeEvent,
+    MouseDownEvent, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window,
+    WindowBounds, div, px, size,
 };
 use rever_ui::{Palette, icon_button, title_bar};
 
 use super::controls::{SMALL_TEXT, segments, small, text_input};
 use super::grid::short;
-use super::keys::{self, COMMANDS, Command};
+use super::keys::{self, COMMANDS, ChosenKeys, Command};
 use super::preferences::{self, Preferences};
 use super::saves::Saves;
 use super::window_controls::window_controls;
@@ -510,11 +511,17 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn key_row(&self, command: &'static Command, cx: &mut Context<Self>) -> AnyElement {
+    fn key_row(
+        &self,
+        command: &'static Command,
+        keys: &[Keystroke],
+        ignored: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = *cx.global::<Palette>();
         let chosen = &cx.global::<Preferences>().keys;
         let is_own = chosen.contains_key(command.name);
-        let shown: Vec<Kbd> = command.keys(chosen, cx).into_iter().map(Kbd::new).collect();
+        let shown: Vec<Kbd> = keys.iter().cloned().map(Kbd::new).collect();
         let is_recording = self
             .recording
             .as_ref()
@@ -523,7 +530,8 @@ impl SettingsWindow {
             .refused
             .as_ref()
             .filter(|(name, _)| *name == command.name)
-            .map(|(_, problem)| problem.clone());
+            .map(|(_, problem)| problem.clone())
+            .or(ignored);
 
         let button = small(rever_ui::text_button(
             command.name,
@@ -593,12 +601,11 @@ impl SettingsWindow {
 
     // Another command may have taken the key in the meantime
     fn reset_key(&mut self, command: &'static Command, cx: &mut Context<Self>) {
-        let mut chosen = cx.global::<Preferences>().keys.clone();
-        chosen.remove(command.name);
+        let chosen = &cx.global::<Preferences>().keys;
         let problem = command
-            .keys(&chosen, cx)
+            .keys(&ChosenKeys::new(), cx)
             .iter()
-            .find_map(|key| keys::problem(command, key, &chosen, cx));
+            .find_map(|key| keys::problem(command, key, chosen, cx));
         match problem {
             Some(problem) => self.refused = Some((command.name, problem)),
             None => preferences::set_key(command, None, cx),
@@ -1020,11 +1027,22 @@ impl Render for SettingsWindow {
             .map(|spec| self.row(spec, &settings, cx))
             .collect();
         if self.scope == Scope::User && (is_searching || self.page == Page::Keys) {
+            // Resolved once for all the rows
+            let chosen = &cx.global::<Preferences>().keys;
+            let resolved = keys::resolve(chosen, cx);
+            let found: Vec<_> = COMMANDS
+                .iter()
+                .zip(&resolved)
+                .filter(|(command, _)| !is_searching || matches(command.label, &words))
+                .map(|(command, keys)| {
+                    let ignored = keys::ignored(command, chosen, &resolved, cx);
+                    (command, keys, ignored)
+                })
+                .collect();
             rows.extend(
-                COMMANDS
-                    .iter()
-                    .filter(|command| !is_searching || matches(command.label, &words))
-                    .map(|command| self.key_row(command, cx)),
+                found
+                    .into_iter()
+                    .map(|(command, keys, ignored)| self.key_row(command, keys, ignored, cx)),
             );
         }
         if self.page == Page::Passwords && !is_searching {

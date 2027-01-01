@@ -2050,6 +2050,40 @@ fn a_hidden_column_leaves_the_marked_cells(cx: &mut TestAppContext) {
     assert_eq!(copied, "1\n2\n");
 }
 
+// Alt+Down and Alt+Up move a column in Order columns.
+// GIVEN a table with the columns id, note and more, and Order columns with id selected
+// WHEN Alt+Down, Alt+Down, Alt+Up and Enter are pressed, and all cells are copied
+// THEN id is between note and more
+#[gpui_kit::test]
+fn alt_down_and_up_move_a_column(cx: &mut TestAppContext) {
+    let script = "create table orders (id integer primary key, note text, more text);
+                  insert into orders values (1, 'first', 'a')";
+    let opening = open_table(script, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(app::OrderColumns), cx)
+    });
+    opening.press("alt-down", cx);
+    opening.press("alt-down", cx);
+    opening.press("alt-up", cx);
+    opening.press("enter", cx);
+    opening.press("secondary-a", cx);
+    opening.press("secondary-c", cx);
+
+    let started = Instant::now();
+    let copied = loop {
+        opening.with(cx, |_, _| {});
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            break text;
+        }
+        assert!(started.elapsed() < PATIENCE, "nothing was copied");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(copied, "first\t1\ta\n");
+}
+
 // A pinned column does not bring others between the ends of the marked cells.
 // GIVEN the columns id, note and more, and one row marked over note and more
 // WHEN more is pinned, which puts id between the two, and the cells are copied
