@@ -208,7 +208,7 @@ impl Export {
         match source {
             Source::Rows(rows) => rows.iter().try_for_each(|row| write(row))?,
             Source::Table { session, sql } => {
-                runtime.block_on(read(&session, sql, &columns, progress, &mut write))?;
+                runtime.block_on(read(session, sql, &columns, progress, &mut write))?;
             }
         }
 
@@ -217,7 +217,7 @@ impl Export {
 }
 
 async fn read(
-    session: &Session,
+    session: Session,
     sql: String,
     columns: &[Column],
     progress: &Progress,
@@ -230,9 +230,13 @@ async fn read(
             event = run.next() => event,
             _ = stop.wait_for(|stop| *stop) => {
                 run.cancel();
-                // Closing the connection first would leave the query running on the server
-                let end = async { while run.next().await.is_some() {} };
-                let _ = tokio::time::timeout(CANCEL_TIMEOUT, end).await;
+                // Closing the connection first would leave the query running on the server, and
+                // the file of a stopped export must not wait for that server
+                tokio::spawn(async move {
+                    let end = async { while run.next().await.is_some() {} };
+                    let _ = tokio::time::timeout(CANCEL_TIMEOUT, end).await;
+                    drop(session);
+                });
                 bail!("stopped");
             }
         };
