@@ -250,7 +250,7 @@ async fn read(
             Some(Event::LimitReached | Event::Messages(_)) => {}
             Some(Event::Finished(End::Complete { .. })) => return Ok(()),
             Some(Event::Finished(End::Failed(error))) => return Err(error.into()),
-            Some(Event::Finished(End::Stopped | End::Cancelled)) | None => {
+            Some(Event::Finished(End::Stopped | End::Cancelled | End::CarriedOut)) | None => {
                 bail!("The server ended the query before its last row");
             }
         }

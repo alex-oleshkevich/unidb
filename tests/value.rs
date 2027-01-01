@@ -639,7 +639,7 @@ async fn reads_a_cut_value_on_mysql() {
         "UNIDB_TEST_MYSQL",
         &[
             "drop table if exists value_keyed, value_invisible",
-            "create table value_invisible (id int invisible primary key, body longtext, parent int invisible, foreign key (parent) references value_invisible (id))",
+            "create table value_invisible (id int invisible auto_increment primary key, body longtext, parent int invisible, foreign key (parent) references value_invisible (id))",
             "insert into value_invisible (id, body) values (1, repeat('x', 100000)), (2, repeat('y', 9000000))",
             "create table value_keyed (name varchar(100), id binary(2), body longtext, data longblob, primary key (name, id))",
             "insert into value_keyed values

@@ -78,5 +78,6 @@ done
 UNIDB_TEST_MYSQL="mysql://root:test@$(docker port unidb-test-mariadb 3306)/shop"
 UNIDB_TEST_MYSQL_NAME=mariadb
 echo "MariaDB:"
-SSL_CERT_FILE=$store scripts/cargo.sh test --no-fail-fast "${mariadb[@]}" "$@" -- --ignored --skip postgres || status=$?
+# The silent tunnel waits out a timeout and reaches no MySQL
+SSL_CERT_FILE=$store scripts/cargo.sh test --no-fail-fast "${mariadb[@]}" "$@" -- --ignored --skip postgres --skip a_silent_tunnel || status=$?
 exit "$status"

@@ -10,10 +10,10 @@ use tokio::time::timeout;
 
 use super::MAX_MESSAGE_CHARS;
 use super::bridge::Bridge;
-use super::run::{Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
+use super::run::{Answer, Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
 use super::{
     Access, CANCEL_TIMEOUT, DbError, Engine, KEEPALIVE_AFTER, PING_TIMEOUT, Password, Server, Tls,
-    only_reads, tls,
+    first_word, only_reads, tls,
 };
 use crate::split::{Scan, Token};
 
@@ -36,13 +36,13 @@ pub struct Canceller {
 const ENDS_SESSION: [u16; 3] = [1053, 1927, 3169];
 // MariaDB gives the same number to a missing trigger
 const MYSQL_IDLE_TOO_LONG: &str = "4031";
-// What a statement stopped by KILL QUERY answers
-const QUERY_INTERRUPTED: u16 = 1317;
 // What the server answers to a write in a read-only transaction
 const READ_ONLY_REFUSED: &str = "1792";
-// A block of MariaDB can set the mode itself, and prepared text would carry one past the check
-const OPENS_BLOCK_OR_PREPARED: [&str; 10] = [
-    "begin", "case", "declare", "execute", "for", "if", "loop", "prepare", "repeat", "while",
+// All that a read-only connection sends. A list of what to refuse does not hold: MariaDB has
+// many statements that turn the mode off or slip past it, as SET STATEMENT, CALL and XA do
+const READING: [&str; 14] = [
+    "analyze", "checksum", "desc", "describe", "do", "explain", "help", "select", "set", "show",
+    "table", "use", "values", "with",
 ];
 
 // Never print these options: the driver puts the bytes of the key in their debug form
@@ -147,7 +147,7 @@ impl MySql {
         matches!(timeout(PING_TIMEOUT, self.conn.ping()).await, Ok(Ok(())))
     }
 
-    pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
+    pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
         let is_mariadb = self.conn.server_version().0 >= 10;
         let mut result = self.statement(sql, sink).await;
         // A statement killed at the limit warns only about being killed
@@ -173,7 +173,7 @@ impl MySql {
         result
     }
 
-    async fn statement(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
+    async fn statement(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
         if self.access == Access::ReadOnly {
             self.guard(sql).await?;
         }
@@ -185,6 +185,14 @@ impl MySql {
             .query_iter(sql)
             .await
             .map_err(|error| db_error(error, sql))?;
+        let has_rows = !result.columns_ref().is_empty();
+        let answer = Answer {
+            affected: (!has_rows).then(|| result.affected_rows()),
+            may_have_written: self.access == Access::Write,
+            // Without a table to read, KILL QUERY only cuts sleep() short, and no error tells it
+            is_cut: *sink.stop_asked.borrow()
+                && (self.access == Access::ReadOnly || may_hide_stop(sql, has_rows)),
+        };
         let columns: Vec<Column> = result
             .columns_ref()
             .iter()
@@ -199,12 +207,11 @@ impl MySql {
             .map(|column| kind(column.column_type(), column.character_set()))
             .collect();
         if columns.is_empty() {
-            let affected = result.affected_rows();
             result
                 .drop_result()
                 .await
                 .map_err(|error| db_error(error, sql))?;
-            return Ok(Some(affected));
+            return Ok(answer);
         }
         sink.columns(columns).await;
 
@@ -225,27 +232,20 @@ impl MySql {
                         && !is_cancelled
                         && let Some(canceller) = canceller.take()
                     {
+                        sink.is_dropped = true;
                         canceller.cancel().await;
                     }
                 }
                 Ok(None) => break,
-                Err(Error::Server(error))
-                    if droppable && sink.stopped() && error.code == QUERY_INTERRUPTED =>
-                {
-                    return Ok(None);
-                }
                 Err(error) => return Err(db_error(error, sql)),
             }
         }
-        match result.drop_result().await {
-            Err(Error::Server(error))
-                if droppable && sink.stopped() && error.code == QUERY_INTERRUPTED =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(db_error(error, sql)),
-            Ok(()) => Ok(None),
-        }
+        result
+            .drop_result()
+            .await
+            .map_err(|error| db_error(error, sql))?;
+
+        Ok(answer)
     }
 
     // Read once the rows of a run's last statement are through; the statement is not sent again
@@ -289,18 +289,17 @@ impl MySql {
     }
 
     async fn guard(&mut self, sql: &str) -> Result<(), DbError> {
-        if lifts_read_only(sql) {
+        if !is_reading(sql) {
             return Err(DbError {
                 code: Some(READ_ONLY_REFUSED.into()),
                 ..DbError::new(
-                    "Not run: a read-only connection takes no SET STATEMENT, block of statements \
-                     or prepared statement, because each can turn the mode off",
+                    "Not run: a read-only connection takes only statements that read, as select, \
+                     show, explain and set do, and no /*! ... */ comment in their first words",
                 )
             });
         }
 
-        // The driver always allows several statements in one text; a prepare on the server does not,
-        // and it refuses START TRANSACTION, which would override the session's mode
+        // The driver always allows several statements in one text; a prepare on the server does not
         let statement = self
             .conn
             .prep(sql)
@@ -311,7 +310,11 @@ impl MySql {
             .await
             .map_err(|error| db_error(error, sql))?;
 
-        for step in ["ROLLBACK", "SET SESSION TRANSACTION READ ONLY"] {
+        // With completion_type=1 a plain ROLLBACK opens the next transaction, one that can write
+        for step in [
+            "ROLLBACK AND NO CHAIN NO RELEASE",
+            "SET SESSION TRANSACTION READ ONLY",
+        ] {
             self.conn
                 .query_drop(step)
                 .await
@@ -322,30 +325,45 @@ impl MySql {
     }
 }
 
-// The server can not refuse these: the statement itself changes the mode it would be checked by.
-// What does not start as a plain statement is refused too, as "/*M! ... */" is run by the server
-fn lifts_read_only(sql: &str) -> bool {
+// A write is not among them: MySQL saves what it had, and says so
+fn may_hide_stop(sql: &str, has_rows: bool) -> bool {
+    match first_word(sql).as_str() {
+        "do" | "set" | "explain" | "desc" | "describe" => true,
+        "with" => has_rows,
+        _ => only_reads(sql),
+    }
+}
+
+// The first words decide. A comment the server runs, "/*! ... */", is no word and is refused
+fn is_reading(sql: &str) -> bool {
     let mut scan = Scan::new(sql, Engine::MySql);
     let mut first = scan.next();
     while first == Some(Token::Symbol('(')) {
         first = scan.next();
     }
+    let Some(Token::Word(first)) = first else {
+        // Nothing but comments: the server says that the query is empty
+        return first.is_none();
+    };
+    let first = first.to_ascii_lowercase();
+    if !READING.contains(&first.as_str()) {
+        return false;
+    }
 
-    match first {
-        None => false,
-        Some(Token::Word(word)) if word.eq_ignore_ascii_case("set") => match scan.next() {
-            Some(Token::Word(next)) => next.eq_ignore_ascii_case("statement"),
-            Some(Token::Name | Token::Symbol('@')) => false,
-            _ => true,
+    match first.as_str() {
+        // SET STATEMENT runs another statement with the mode lifted
+        "set" => match scan.next() {
+            Some(Token::Word(next)) => !next.eq_ignore_ascii_case("statement"),
+            next => matches!(next, Some(Token::Name | Token::Symbol('@'))),
         },
-        Some(Token::Word(word)) => {
-            OPENS_BLOCK_OR_PREPARED
+        // ANALYZE TABLE writes statistics, on MariaDB also under the read-only mode
+        "analyze" => match scan.next() {
+            Some(Token::Word(next)) => !["table", "tables", "local", "no_write_to_binlog"]
                 .iter()
-                .any(|opener| word.eq_ignore_ascii_case(opener))
-                // A label before a block
-                || scan.next() == Some(Token::Symbol(':'))
-        }
-        Some(_) => true,
+                .any(|maintenance| next.eq_ignore_ascii_case(maintenance)),
+            next => next == Some(Token::Symbol('(')),
+        },
+        _ => true,
     }
 }
 
