@@ -81,6 +81,8 @@ pub enum TargetError {
     Invalid(String),
     #[error("{0}:// is not supported")]
     Scheme(String),
+    #[error("an address starts with postgres:// or mysql://, and a path to such a file with ./")]
+    NoScheme,
     #[error("the address has no user name")]
     NoUser,
     #[error("{0} is not a TLS mode")]
@@ -92,6 +94,9 @@ pub enum TargetError {
 impl Target {
     pub fn parse(address: &str) -> Result<(Self, Option<Password>), TargetError> {
         if !address.contains("://") {
+            if may_hold_password(address) {
+                return Err(TargetError::NoScheme);
+            }
             return Ok((Self::Sqlite(PathBuf::from(address)), None));
         }
 
@@ -163,6 +168,20 @@ impl Target {
             Self::Sqlite(_) => None,
         }
     }
+}
+
+// ann:secret@host without its scheme, or host=db password=secret. As the name of a file it would
+// stand in the title of the window
+fn may_hold_password(address: &str) -> bool {
+    let has_login = address
+        .rsplit_once('@')
+        .is_some_and(|(login, _)| login.contains(':'));
+    let has_field = address
+        .to_lowercase()
+        .replace(' ', "")
+        .contains("password=");
+
+    !address.starts_with(['/', '.', '~']) && (has_login || has_field)
 }
 
 // Tells what the address asks for from what it leaves to the default

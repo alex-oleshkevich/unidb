@@ -148,6 +148,23 @@ fn reads_a_file_path() {
     assert!(password.is_none());
 }
 
+// A server address without its scheme is not the name of a file: the name stands in the window title.
+// GIVEN "ann:hunter2@db/shop" and "host=db Password = hunter2"
+// WHEN they are parsed
+// THEN they are refused, and the text does not hold "hunter2"
+// AND "./ann:hunter2@db" is a file, and so is "ann@home.db"
+#[test]
+fn asks_for_the_scheme_of_a_server() {
+    for address in ["ann:hunter2@db/shop", "host=db Password = hunter2"] {
+        let error = Target::parse(address).unwrap_err();
+        assert_eq!(error, TargetError::NoScheme);
+        assert!(!error.to_string().contains("hunter2"));
+    }
+    for path in ["./ann:hunter2@db", "ann@home.db"] {
+        assert_eq!(Target::parse(path).unwrap().0, Target::Sqlite(path.into()));
+    }
+}
+
 // A password never shows up in debug output.
 // GIVEN an address with the password "hunter2"
 // WHEN the parsed result is printed for debugging

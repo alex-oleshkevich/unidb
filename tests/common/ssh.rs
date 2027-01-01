@@ -105,7 +105,8 @@ impl Lab {
             .spawn()
             .unwrap();
         let started = Instant::now();
-        while !agent.exists() {
+        // Its file is there a moment before it listens
+        while std::os::unix::net::UnixStream::connect(&agent).is_err() {
             assert!(started.elapsed() < Duration::from_secs(5), "no agent");
             std::thread::sleep(Duration::from_millis(5));
         }
