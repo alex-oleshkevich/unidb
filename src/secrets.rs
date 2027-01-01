@@ -7,8 +7,8 @@ use keyring::{Entry, Error};
 use secrecy::ExposeSecret as _;
 
 use crate::db::Password;
-use crate::local::Approval;
-use crate::project::{Connection, ssh_part};
+use crate::local::{Approval, State};
+use crate::project::{Connection, Project, ssh_part};
 use crate::ssh::{Asks, Destination, Link, SignIn, Ssh, SshTool};
 
 const SERVICE: &str = "unidb";
@@ -143,6 +143,70 @@ pub fn ssh_account(ssh: &Ssh, destination: &Destination) -> String {
     };
 
     format!("{} {secret}", ssh_part(destination))
+}
+
+// For a connection that has left its project file: its entries go only when no other known
+// connection uses them. When in doubt they stay, and Settings can still forget them
+pub fn release(
+    removed: &Connection,
+    approval: Option<&Approval>,
+    state: &State,
+    keyring: &dyn Keyring,
+    tool: &SshTool,
+    runtime: &tokio::runtime::Handle,
+) {
+    let end_of =
+        |connection: &Connection, approval| destination(connection, approval, tool, runtime);
+    let (Ok(to), Some(others)) = (end_of(removed, approval), known_connections(state)) else {
+        return;
+    };
+
+    // Only one with the same target can have the same account, so `ssh` is asked about those
+    let account = removed.keyring_account(to.as_ref());
+    let is_used = others.iter().any(|(other, approval)| {
+        other.keyring_account(None) == removed.keyring_account(None)
+            && end_of(other, *approval)
+                .map_or(true, |to| other.keyring_account(to.as_ref()) == account)
+    });
+    if !is_used {
+        keyring.delete(&account).ok();
+    }
+
+    let (Some(ssh), Some(to)) = (&removed.ssh, &to) else {
+        return;
+    };
+    // Through the agent nothing is stored or read
+    if *ssh.sign_in() == SignIn::Agent {
+        return;
+    }
+    let is_used = others.iter().any(|(other, approval)| {
+        other
+            .ssh
+            .as_ref()
+            .is_some_and(|it| it.sign_in() == ssh.sign_in())
+            && end_of(other, *approval).map_or(true, |end| end.as_ref() == Some(to))
+    });
+    if !is_used {
+        keyring.delete(&ssh_account(ssh, to)).ok();
+    }
+}
+
+// Of every project opened on this computer, or nothing when one of them can not be read. A folder
+// that is not there, on a drive that is away, is not an empty project
+fn known_connections(state: &State) -> Option<Vec<(Connection, Option<&Approval>)>> {
+    let mut found = Vec::new();
+    for known in &state.projects {
+        if !known.root.is_dir() {
+            return None;
+        }
+        let project = Project::open(&known.root).ok()?;
+        found.extend(project.connections().iter().map(|connection| {
+            let approval = state.approval(&known.project_id, &connection.connection_id);
+            (connection.clone(), approval)
+        }));
+    }
+
+    Some(found)
 }
 
 pub struct SystemKeyring;

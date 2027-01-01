@@ -1707,6 +1707,7 @@ impl Shell {
         let runtime = cx.global::<Runtime>().clone();
         let connection = entry.connection.clone();
         let approval = entry.approval.clone();
+        let local = home.local.clone();
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Remove {}?", connection.name),
@@ -1726,15 +1727,16 @@ impl Shell {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .remove_connection(&connection.connection_id)?;
-                    let to = secrets::destination(
-                        &connection,
-                        approval.as_ref(),
-                        &runtime.ssh,
-                        &runtime.tokio,
-                    );
-                    if let Ok(to) = to {
-                        let account = connection.keyring_account(to.as_ref());
-                        runtime.keyring.delete(&account).ok();
+                    // Without the list of projects nobody can say who else uses the password
+                    if let Ok(state) = local.read() {
+                        secrets::release(
+                            &connection,
+                            approval.as_ref(),
+                            &state,
+                            &*runtime.keyring,
+                            &runtime.ssh,
+                            &runtime.tokio,
+                        );
                     }
                     anyhow::Ok(())
                 })
