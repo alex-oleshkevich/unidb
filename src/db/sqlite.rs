@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::Path;
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -43,6 +44,12 @@ impl Sqlite {
         };
 
         block_in_place(|| {
+            // A pipe would hold the thread for ever, and no cancel reaches it
+            if fs::metadata(path).is_ok_and(|found| !found.is_file()) {
+                let path = path.display();
+                return Err(DbError::new(format!("{path} is not a file")));
+            }
+
             let mut conn =
                 Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)
                     .map_err(db_error)?;
