@@ -2641,7 +2641,9 @@ fn a_later_answer_of_a_script_ends_offline(cx: &mut TestAppContext) {
     let (opening, served) = open_served("ended_mid_script", cx);
     opening.press("secondary-shift-s", cx);
     opening.with(cx, |window, cx| {
-        window.input("select 1; select pg_sleep(8); select pg_sleep(60)", cx);
+        // The last one answers nothing before its end
+        let last = "do 'begin perform pg_sleep(60); end'";
+        window.input(&format!("select 1; select pg_sleep(8); {last}"), cx);
     });
     opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
     wait_until("the first statement did not answer", || {
