@@ -464,7 +464,6 @@ fn shown(index: usize, row: &Row, marks: Option<Marks>, has_focus: bool, cx: &Ap
     };
 
     ListItem::new(index)
-        .accessibility_label(row.label.clone())
         .h(px(ROW_HEIGHT))
         .py_0()
         .px(px(9.))
