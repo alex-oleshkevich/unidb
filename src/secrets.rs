@@ -6,9 +6,9 @@ use std::time::Duration;
 use keyring::{Entry, Error};
 use secrecy::ExposeSecret as _;
 
-use crate::db::Password;
+use crate::db::{Password, Target, Tls};
 use crate::local::{Approval, State};
-use crate::project::{Connection, Project, ssh_part};
+use crate::project::{Connection, FILE, Project, ssh_part};
 use crate::ssh::{Asks, Destination, Link, SignIn, Ssh, SshTool};
 
 const SERVICE: &str = "unidb";
@@ -163,10 +163,14 @@ pub fn release(
 
     // Only one with the same target can have the same account, so `ssh` is asked about those
     let account = removed.keyring_account(to.as_ref());
+    let (target, is_unread) = without_hashes(removed);
     let is_used = others.iter().any(|(other, approval)| {
-        other.keyring_account(None) == removed.keyring_account(None)
-            && end_of(other, *approval)
-                .map_or(true, |to| other.keyring_account(to.as_ref()) == account)
+        let (other_target, is_other_unread) = without_hashes(other);
+        other_target == target
+            && (is_unread
+                || is_other_unread
+                || end_of(other, *approval)
+                    .map_or(true, |to| other.keyring_account(to.as_ref()) == account))
     });
     if !is_used {
         keyring.delete(&account).ok();
@@ -191,12 +195,33 @@ pub fn release(
     }
 }
 
+// The account names a hash of each certificate, and a file that can not be read now has none. The
+// target without them, and whether one is missing
+fn without_hashes(connection: &Connection) -> (String, bool) {
+    let mut connection = connection.clone();
+    let mut is_unread = false;
+    if let Target::Postgres(server) | Target::MySql(server) = &mut connection.target {
+        let ca = match &mut server.tls {
+            Tls::Verified { ca } => ca.as_mut(),
+            Tls::Off | Tls::Unverified => None,
+        };
+        let cert = server.client_cert.as_mut().map(|it| &mut it.cert);
+        for file in ca.into_iter().chain(cert) {
+            is_unread |= file.sha256.take().is_none();
+        }
+    }
+
+    (connection.keyring_account(None), is_unread)
+}
+
 // Of every project opened on this computer, or nothing when one of them can not be read. A folder
-// that is not there, on a drive that is away, is not an empty project
+// that is not there, on a drive that is away, is not an empty project, and neither is one whose
+// connections the user has agreed to and whose file is gone, as on another branch
 fn known_connections(state: &State) -> Option<Vec<(Connection, Option<&Approval>)>> {
     let mut found = Vec::new();
     for known in &state.projects {
-        if !known.root.is_dir() {
+        let is_gone = !known.root.join(FILE).exists() && state.has_approvals(&known.project_id);
+        if !known.root.is_dir() || is_gone {
             return None;
         }
         let project = Project::open(&known.root).ok()?;

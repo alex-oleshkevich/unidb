@@ -116,20 +116,16 @@ impl Computer {
         accounts
     }
 
-    fn remove(&self, root: &Path, connection_id: &str) {
+    // As the window does it, which holds the connection as it was read at the start
+    fn remove(&self, root: &Path, removed: &Connection) {
         let mut project = Project::open(root).unwrap();
-        let removed = project
-            .connections()
-            .iter()
-            .find(|it| it.connection_id == connection_id)
-            .unwrap()
-            .clone();
+        let connection_id = &removed.connection_id;
         let local = Local::at(self.data.path());
         let state = local.read().unwrap();
         let project_id = local.opened(root).unwrap().project_id;
         project.remove_connection(connection_id).unwrap();
         release(
-            &removed,
+            removed,
             state.approval(&project_id, connection_id),
             &state,
             &self.keyring,
@@ -170,15 +166,17 @@ fn an_ssh_secret_goes_with_its_last_connection() {
                 connection("logs", "logs", "ssh_host = \"bastion\"")
             ))
             .to_path_buf();
-        let shop = computer.store(&Project::open(&here).unwrap().connections()[0]);
-        let blog = computer.store(&Project::open(&there).unwrap().connections()[0]);
+        let first = |root: &Path| Project::open(root).unwrap().connections()[0].clone();
+        let (first_here, first_there) = (first(&here), first(&there));
+        let shop = computer.store(&first_here);
+        let blog = computer.store(&first_there);
         assert_eq!(shop[1], blog[1]);
 
-        computer.remove(&here, "shop");
+        computer.remove(&here, &first_here);
         assert!(!computer.has(&shop[0]), "{sign_in}");
         assert!(computer.has(&shop[1]), "{sign_in}");
 
-        computer.remove(&there, "blog");
+        computer.remove(&there, &first_there);
         assert_eq!(computer.keyring.accounts().unwrap(), Vec::<String>::new());
     }
 }
@@ -186,6 +184,7 @@ fn an_ssh_secret_goes_with_its_last_connection() {
 // When in doubt the passwords stay.
 // GIVEN a connection through "bastion", and beside it a project that can not be read, a project
 // whose folder is away, or a connection with the same target that nobody has agreed to
+// AND the same beside a project whose file is gone from its folder
 // WHEN the connection is removed
 // THEN both of its entries are still there
 #[test]
@@ -202,22 +201,51 @@ fn a_doubt_keeps_the_passwords() {
         fs::write(root.join("unidb.toml"), file).unwrap();
     };
 
+    let no_file = |root: &Path| fs::remove_file(root.join("unidb.toml")).unwrap();
+
     for (doubt, make) in [
         ("broken", &broken as &dyn Fn(&Path)),
         ("away", &away),
         ("changed", &changed),
+        ("no file", &no_file),
     ] {
         let mut computer = Computer::new();
         let here = computer
             .project(&connection("shop", "shop", through))
             .to_path_buf();
-        make(computer.project(""));
-        let accounts = computer.store(&Project::open(&here).unwrap().connections()[0]);
+        make(computer.project(&connection("blog", "blog", "")));
+        let shop = Project::open(&here).unwrap().connections()[0].clone();
+        let accounts = computer.store(&shop);
 
-        computer.remove(&here, "shop");
+        computer.remove(&here, &shop);
 
         for account in &accounts {
             assert!(computer.has(account), "{doubt}: {account}");
         }
     }
+}
+
+// A certificate that can not be read now does not make the same target look like another.
+// GIVEN "shop" and "copy" with one target, checked by one CA file
+// WHEN the file goes away after "shop" was read, and "shop" is removed
+// THEN the password is still there
+#[test]
+fn an_unread_certificate_keeps_the_password() {
+    let keys = tempfile::tempdir().unwrap();
+    let ca = keys.path().join("ca.pem");
+    fs::write(&ca, "made up").unwrap();
+    let verified = |connection_id: &str| {
+        connection(connection_id, "shop", "")
+            .replace("tls = \"off\"", &format!("tls = \"verified\"\nca = {ca:?}"))
+    };
+    let mut computer = Computer::new();
+    let here = computer.project(&verified("shop")).to_path_buf();
+    computer.project(&verified("copy"));
+    let shop = Project::open(&here).unwrap().connections()[0].clone();
+    let accounts = computer.store(&shop);
+
+    fs::remove_file(&ca).unwrap();
+    computer.remove(&here, &shop);
+
+    assert!(computer.has(&accounts[0]));
 }

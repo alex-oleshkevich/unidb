@@ -1721,12 +1721,18 @@ impl Shell {
             }
 
             let connection_id = connection.connection_id.clone();
+            let removed_id = connection_id.clone();
             let removed = cx
                 .background_spawn(async move {
                     project
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .remove_connection(&connection.connection_id)?;
+                        .remove_connection(&removed_id)
+                })
+                .await;
+            // Other projects, `ssh` and the keyring can be slow, and the row does not wait for them
+            if removed.is_ok() {
+                cx.background_spawn(async move {
                     // Without the list of projects nobody can say who else uses the password
                     if let Ok(state) = local.read() {
                         secrets::release(
@@ -1738,9 +1744,9 @@ impl Shell {
                             &runtime.tokio,
                         );
                     }
-                    anyhow::Ok(())
                 })
-                .await;
+                .detach();
+            }
             this.update_in(cx, |this, window, cx| {
                 match removed {
                     Ok(()) => {
