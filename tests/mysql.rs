@@ -58,6 +58,9 @@ async fn read_only_refuses_every_way_to_write() {
         "insert into guarded values (1)",
         "drop function if exists erase",
         "create function erase() returns int deterministic begin delete from guarded; return 1; end",
+        "create role if not exists guarded_role",
+        "create user if not exists 'guarded_user'@'%'",
+        "grant guarded_role to 'guarded_user'@'%'",
     ] {
         assert!(all(&writer, sql).await.is_complete(), "{sql}");
     }
@@ -93,7 +96,8 @@ async fn read_only_refuses_every_way_to_write() {
         "analyze /*M! table */ guarded",
         "with one as (select 1) delete from guarded",
         "select erase()",
-        "set default role none",
+        // MySQL 8.4 dies of this one, and the last count here would find no server
+        "set default role guarded_role to 'guarded_user'@'%'",
         "set password = 'other'",
         "set persist max_connections = 152",
         "set @a = 1, persist max_connections = 153",
@@ -112,6 +116,11 @@ async fn read_only_refuses_every_way_to_write() {
         ],
         ["set autocommit = 0", "delete from guarded"],
         // The mode of the server has to hold here, for a select is sent
+        // In this mode the backslash ends nothing, and "persist" is no part of a string
+        [
+            "set sql_mode = 'NO_BACKSLASH_ESCAPES'",
+            r"set @a = '\', persist max_connections = 171 -- '",
+        ],
         [
             "set completion_type = 1, transaction_read_only = 0",
             "select erase()",
@@ -343,6 +352,23 @@ async fn a_query_keeps_long_values() {
         panic!("{:?}", seen.end);
     };
     assert_eq!((text.len(), head.len(), *len), (200_000, 200_000, 200_000));
+}
+
+// A row longer than the server takes in one packet arrives, and the session stays.
+// GIVEN three texts of 10 MB each, and a MariaDB that takes 16 MB
+// WHEN they are selected in one row
+// THEN the row arrives, and the same session runs the next statement
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn reads_a_row_longer_than_a_packet_of_the_server() {
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    let text = "repeat('x', 10485760)";
+
+    let seen = all(&session, &format!("select {text}, {text}, {text}")).await;
+
+    assert!(seen.is_complete(), "{:?}", seen.end);
+    assert_eq!(seen.rows.len(), 1);
+    assert_eq!(all(&session, "select 1").await.texts(), [["1"]]);
 }
 
 // The statement timeout stops the server's work, and what was written is gone.

@@ -41,7 +41,6 @@ const READ_ONLY_REFUSED: &str = "1792";
 // The client's own limit: left to the driver it is the server's limit for what the server takes,
 // 16 MB on MariaDB, and a longer row ends the connection
 const MAX_ROW_BYTES: usize = MAX_RESULT_LONG_BYTES;
-const PERSISTS: [&str; 2] = ["persist", "persist_only"];
 // All that a read-only connection sends. A list of what to refuse does not hold: MariaDB has
 // many statements that turn the mode off or slip past it, as SET STATEMENT, CALL and XA do
 const READING: [&str; 14] = [
@@ -371,25 +370,22 @@ fn is_reading(sql: &str) -> bool {
 
 // SET STATEMENT runs another statement with the mode lifted, SET PASSWORD and SET DEFAULT ROLE
 // change an account (MySQL 8.4 crashes on the second in this mode), and PERSIST writes the
-// server's own file. A comment the server runs would hide such a word
+// server's own file. A comment the server runs hides words, and what is a string depends on the
+// sql_mode, so the comment and PERSIST are looked for in the whole text
 fn sets_the_session(sql: &str, mut scan: Scan) -> bool {
-    let is_one_of = |word: &str, words: &[&str]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
-    if sql.contains("/*!") || sql.contains("/*M!") {
+    let text = sql.to_ascii_lowercase();
+    if ["/*!", "/*m!", "persist"]
+        .iter()
+        .any(|hidden| text.contains(hidden))
+    {
         return false;
     }
 
     match scan.next() {
-        Some(Token::Word(next))
-            if is_one_of(next, &["statement", "default", "password"])
-                || is_one_of(next, &PERSISTS) =>
-        {
-            false
-        }
-        Some(Token::Word(_) | Token::Name | Token::Symbol('@')) => {
-            !std::iter::from_fn(|| scan.next())
-                .any(|token| matches!(token, Token::Word(word) if is_one_of(word, &PERSISTS)))
-        }
-        _ => false,
+        Some(Token::Word(next)) => !["statement", "default", "password"]
+            .iter()
+            .any(|word| next.eq_ignore_ascii_case(word)),
+        next => matches!(next, Some(Token::Name | Token::Symbol('@'))),
     }
 }
 
