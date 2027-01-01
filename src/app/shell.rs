@@ -1777,13 +1777,19 @@ impl Shell {
         let connection = entry.connection.clone();
         let approval = entry.approval.clone();
         let local = home.local.clone();
-        let is_exporting = self.tabs.iter().any(|tab| {
-            matches!(tab, OpenTab::Table(_))
-                && tab.connection(cx).connection_id == connection.connection_id
-                && tab.exporter(cx).read(cx).writes().is_some()
-        });
+        // The exports the question names: one that begins later asks for itself
+        let exporting: Vec<Entity<Exporter>> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                matches!(tab, OpenTab::Table(_))
+                    && tab.connection(cx).connection_id == connection.connection_id
+            })
+            .map(|tab| tab.exporter(cx))
+            .filter(|exporter| exporter.read(cx).writes().is_some())
+            .collect();
         let mut detail = "The database itself stays as it is.".to_string();
-        if is_exporting {
+        if !exporting.is_empty() {
             detail.push_str(" The running export stops.");
         }
         let answer = window.prompt(
@@ -1797,10 +1803,8 @@ impl Shell {
             if answer.await != Ok(0) {
                 return;
             }
-            if is_exporting {
-                let connection_id = connection.connection_id.clone();
-                this.update(cx, |this, cx| this.agree_to_stop(&connection_id, cx))
-                    .ok();
+            for exporter in exporting {
+                exporter.update(cx, |exporter, _| exporter.set_agreed(true));
             }
 
             let save = saves.start(connection.name.clone());
@@ -2522,11 +2526,16 @@ impl Shell {
 
     // True when an export writes a file: the window stays unless the user agrees
     fn ask_export(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let files: Vec<SharedString> = self
+        // The answer is about these: an export that begins while the question is up asks again
+        let (asked, files): (Vec<Entity<Exporter>>, Vec<SharedString>) = self
             .tabs
             .iter()
-            .filter_map(|tab| tab.exporter(cx).read(cx).writes())
-            .collect();
+            .filter_map(|tab| {
+                let exporter = tab.exporter(cx);
+                let file = exporter.read(cx).writes()?;
+                Some((exporter, file))
+            })
+            .unzip();
         if files.is_empty() {
             return false;
         }
@@ -2558,8 +2567,8 @@ impl Shell {
                     this.ask_waiting(window, cx);
                     return;
                 }
-                for tab in &this.tabs {
-                    tab.exporter(cx).update(cx, Exporter::stop);
+                for exporter in asked {
+                    exporter.update(cx, Exporter::stop);
                 }
                 let agreed = Agreed {
                     changed,
