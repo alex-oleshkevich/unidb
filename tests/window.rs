@@ -22,7 +22,7 @@ use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use unidb::app::preferences::{self, Preferences};
-use unidb::app::{self, CloseWindow, Opened, OpenedProject, ShowValue, updates};
+use unidb::app::{self, CloseWindow, Opened, OpenedProject, Quit, ShowValue, updates};
 use unidb::db::{Access, Password};
 use unidb::history::{History, Outcome};
 use unidb::layout::SavedTab;
@@ -4034,4 +4034,98 @@ fn a_write_that_was_let_go_has_no_known_end(cx: &mut TestAppContext) {
         opening.with(cx, |_, _| {});
         opening.outcomes() == [Outcome::Unknown, Outcome::Unknown]
     });
+}
+
+// A page of it loads, and an export of all of it writes these rows and then never ends
+const ENDLESS_ORDERS: &str =
+    "create view orders as with recursive n(id) as (select 1 union all select id + 1 from n)
+     select id from n where id <= 5000 or id < 0";
+
+// The rows of the view go to a file in the returned folder
+fn start_export(opening: &Opening, cx: &mut TestAppContext) -> TempDir {
+    let out = tempfile::tempdir().unwrap();
+    opening.wait_for("rows", cx, |window| {
+        window.try_find("export-button").is_some()
+    });
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    opening.with(cx, |window, cx| window.click("export-save", cx));
+    opening.with(cx, |_, _| {});
+    let path = out.path().join("rows.csv");
+    cx.simulate_new_path_selection(|_| Some(path));
+    wait_for_export(opening, cx);
+
+    out
+}
+
+fn wait_for_export(opening: &Opening, cx: &mut TestAppContext) {
+    wait_until("no running export", || {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        opening.sees("Stop export", cx)
+    });
+}
+
+// The window goes once the stopped export has let go of its file
+fn wait_for_no_window(cx: &mut TestAppContext) {
+    wait_until("the window stays", || {
+        cx.run_until_parked();
+        cx.windows().is_empty()
+    });
+}
+
+// Quitting during an export asks once, also about the text that is not saved.
+// GIVEN an export of an endless view into rows.csv, and a new query with text in it
+// WHEN the user quits and picks Cancel
+// THEN the export still runs
+// AND quitting again and picking Close closes the window without a second question
+// AND the folder of rows.csv is empty
+#[gpui_kit::test]
+fn quitting_during_an_export_asks_once(cx: &mut TestAppContext) {
+    let opening = open_table(ENDLESS_ORDERS, cx);
+    opening.with(cx, |window, cx| window.press("secondary-t", cx));
+    opening.with(cx, |window, cx| window.input("select 1", cx));
+    opening.go_to("orders", cx);
+    let out = start_export(&opening, cx);
+    let quit = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, cx| window.dispatch_action(Box::new(Quit), cx));
+        cx.run_until_parked();
+    };
+
+    quit(cx);
+    assert!(opening.is_asked(cx));
+    opening.press("escape", cx);
+    assert!(!opening.is_asked(cx));
+    wait_for_export(&opening, cx);
+
+    quit(cx);
+    opening.press("enter", cx);
+
+    wait_for_no_window(cx);
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+}
+
+// Closing the tab of a running export asks first.
+// GIVEN an export of an endless view into rows.csv
+// WHEN the user closes the tab and picks Cancel
+// THEN the export still runs
+// AND closing the tab again and picking Close removes the tab
+// AND the window then closes without a question, and the folder of rows.csv is empty
+#[gpui_kit::test]
+fn closing_the_tab_of_an_export_asks(cx: &mut TestAppContext) {
+    let opening = open_table(ENDLESS_ORDERS, cx);
+    let out = start_export(&opening, cx);
+
+    opening.with(cx, |window, cx| window.press("secondary-w", cx));
+    assert!(opening.is_asked(cx));
+    opening.press("escape", cx);
+    wait_for_export(&opening, cx);
+
+    opening.with(cx, |window, cx| window.press("secondary-w", cx));
+    opening.press("enter", cx);
+    assert!(!opening.sees("Stop export", cx));
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+
+    wait_for_no_window(cx);
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
 }
