@@ -59,7 +59,9 @@ change that hash.
 ## Pull requests and releases
 
 - Work on a `t3/<name>` branch off `master`. CI (`.github/workflows/ci.yml`) checks Linux on
-  every pull request; macOS is built and tested on a release tag only.
+  every pull request and on every push to `master`; a release tag also builds and tests macOS
+  (aarch64) and publishes the archives. A new push to a pull request cancels its older run; every
+  push to `master` keeps its own run.
 - A release is the `version` in `Cargo.toml` and `Cargo.lock`, tagged
   `v<version>` on `master`: the same workflow builds both archives and publishes the GitHub
   release. A `-` in the tag marks a prerelease.
