@@ -627,21 +627,36 @@ fn enclosed(text: &str) -> String {
 }
 
 fn write_markdown(out: &mut impl Write, text: &str) -> io::Result<()> {
-    let mut rest = text;
+    // A table drops the blanks at the edges of a cell
+    let is_blank = |letter: char| letter.is_ascii_whitespace() && !matches!(letter, '\r' | '\n');
+    let inner = text.trim_start_matches(is_blank);
+    let start = text.len() - inner.len();
+    let end = start + inner.trim_end_matches(is_blank).len();
+
+    write_blanks(out, &text[..start])?;
+    let mut rest = &text[start..end];
     while let Some(place) = rest.find([
         '\r', '\n', '\\', '|', '*', '_', '`', '~', '[', ']', '<', '&',
     ]) {
         out.write_all(&rest.as_bytes()[..place])?;
         let (special, after) = rest[place..].split_at(1);
         match special {
-            "\r" if after.starts_with('\n') => {}
-            "\r" | "\n" => out.write_all(b"<br>")?,
+            // Beside the break it stays apart from a lone LF
+            "\r" => out.write_all(b"&#13;")?,
+            "\n" => out.write_all(b"<br>")?,
             special => write!(out, "\\{special}")?,
         }
         rest = after;
     }
+    out.write_all(rest.as_bytes())?;
 
-    out.write_all(rest.as_bytes())
+    write_blanks(out, &text[end..])
+}
+
+fn write_blanks(out: &mut impl Write, blanks: &str) -> io::Result<()> {
+    blanks
+        .bytes()
+        .try_for_each(|blank| write!(out, "&#{blank};"))
 }
 
 // Two columns of a query can have one name
