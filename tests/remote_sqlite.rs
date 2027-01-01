@@ -1009,3 +1009,32 @@ async fn a_stopped_write_tells_what_was_saved() {
         assert_eq!(seen.texts(), [[saved.as_str(), "7"]], "{rows}: {end:?}");
     }
 }
+
+// A text that is not UTF-8 is told from a blob on a server too.
+// GIVEN a file with such a text, one whose broken byte stands past what is kept, and a blob
+// WHEN they are read from the server
+// THEN the cells are those of the same file on this computer
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn tells_a_broken_text_from_a_blob() {
+    let lab = Lab::new();
+    let tunnel = reach(&lab, &lab.inner).await;
+    let (_dir, made) = made(
+        "create table t (body);
+         insert into t values
+           (cast(x'636166e9' as text)), (x'636166e9'),
+           (cast(printf('%.9000000c', 'x') || x'ff' as text))",
+    );
+    let path = format!("{}/broken.db", folder(&lab, &lab.inner));
+    put(&lab, &lab.inner, &path, &fs::read(&made).unwrap());
+    let sql = "select body from t order by rowid";
+
+    let there = open(&tunnel, &path, Access::ReadOnly).await.unwrap();
+    let here = Session::open(Target::Sqlite(made), None, Access::ReadOnly)
+        .await
+        .unwrap();
+
+    let there = all(&there, sql).await;
+    assert_eq!(there.rows.len(), 3, "{:?}", there.end);
+    assert!(there.rows == all(&here, sql).await.rows);
+}

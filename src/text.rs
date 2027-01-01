@@ -28,7 +28,7 @@ pub fn shown(cell: &Cell) -> String {
         Cell::Null => "NULL".to_string(),
         Cell::Number(text) | Cell::Text(text) => line(text),
         Cell::CutText { head, .. } => format!("{}…", line(head)),
-        Cell::Bytes { head, len } => {
+        Cell::Bytes { head, len, .. } => {
             let hex = hex::encode(&head[..head.len().min(SHOWN_BYTES)]);
             let more = if *len > SHOWN_BYTES { "…" } else { "" };
             format!("0x{hex}{more}")

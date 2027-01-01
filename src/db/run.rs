@@ -75,8 +75,16 @@ pub enum Cell {
     // As the server writes it. In SQLite 1 and '1' are two values of one column
     Number(String),
     Text(String),
-    CutText { head: String, len: usize },
-    Bytes { head: Vec<u8>, len: usize },
+    CutText {
+        head: String,
+        len: usize,
+    },
+    // is_text marks a text of SQLite that is not UTF-8
+    Bytes {
+        head: Vec<u8>,
+        len: usize,
+        is_text: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +126,15 @@ impl Cell {
         Self::Bytes {
             head: value[..value.len().min(cap)].to_vec(),
             len: value.len(),
+            is_text: false,
+        }
+    }
+
+    pub(super) fn broken_text(value: &[u8], cap: usize) -> Self {
+        Self::Bytes {
+            head: value[..value.len().min(cap)].to_vec(),
+            len: value.len(),
+            is_text: true,
         }
     }
 }
