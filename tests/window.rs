@@ -2559,7 +2559,7 @@ tls = \"off\"
 
 // The dialog shows the value of the chosen cell though the value panel is closed.
 // GIVEN the setting "Dialog" for long values, and a table whose first cell is JSON
-// WHEN the value is opened, and Escape is pressed
+// WHEN the value is opened, a click goes into its text, "Original" is chosen and Escape is pressed
 // THEN the dialog shows it formatted, and is gone
 #[gpui_kit::test]
 fn a_value_opens_in_a_dialog(cx: &mut TestAppContext) {
@@ -2584,9 +2584,17 @@ fn a_value_opens_in_a_dialog(cx: &mut TestAppContext) {
             window.dispatch_action(Box::new(ShowValue), cx);
         });
     }
+    // The text is read again into a new field, and the one with the caret is gone
+    opening.with(cx, |window, cx| {
+        let button = window.find("format-value").bounds();
+        let text = point(button.center().x - px(300.), button.center().y - px(250.));
+        click_at(window, text, MouseButton::Left, cx);
+    });
+    opening.with(cx, |window, cx| window.click("format-value", cx));
+    assert!(opening.sees("Format", cx));
     opening.press("escape", cx);
 
-    assert!(!opening.sees("Original", cx));
+    assert!(!opening.sees("Format", cx));
 }
 
 // The last of several quick choices is the one that stays, though the window is closed at once.
