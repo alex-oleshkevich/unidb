@@ -4339,3 +4339,25 @@ fn closing_the_tab_of_an_export_asks(cx: &mut TestAppContext) {
     wait_for_no_window(cx);
     assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
 }
+
+// Closing many tabs at once keeps the tab of a running export.
+// GIVEN an export of an endless view into rows.csv, and a new query tab beside it
+// WHEN the user picks "Close others" on the query tab
+// THEN the export still runs in its tab
+#[gpui_kit::test]
+fn closing_other_tabs_keeps_an_export(cx: &mut TestAppContext) {
+    let opening = open_endless(cx);
+    let _out = start_export(&opening, cx);
+    opening.with(cx, |window, cx| window.press("secondary-t", cx));
+
+    opening.with(cx, |window, cx| {
+        let tab = window.find_by_label("Query 1").bounds().center();
+        click_at(window, tab, MouseButton::Right, cx);
+    });
+    for key in ["down", "down", "enter"] {
+        opening.press(key, cx);
+    }
+
+    opening.go_to("orders", cx);
+    wait_for_export(&opening, cx);
+}

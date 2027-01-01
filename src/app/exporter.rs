@@ -112,6 +112,8 @@ struct Job {
 struct Running {
     // None for the clipboard
     file: Option<SharedString>,
+    // The user has said that closing may stop it
+    is_agreed: bool,
     since: Instant,
     progress: Arc<Progress>,
     _task: Task<()>,
@@ -210,6 +212,18 @@ impl Exporter {
     pub fn writes(&self) -> Option<SharedString> {
         let file = self.running.as_ref()?.file.as_ref()?;
         Some(visible(file).into())
+    }
+
+    // The file a close would lose without the user knowing
+    pub fn unagreed(&self) -> Option<SharedString> {
+        let is_agreed = self.running.as_ref()?.is_agreed;
+        self.writes().filter(|_| !is_agreed)
+    }
+
+    pub fn set_agreed(&mut self, is_agreed: bool) {
+        if let Some(running) = &mut self.running {
+            running.is_agreed = is_agreed;
+        }
     }
 
     pub fn fail(&mut self, message: &str, cx: &mut Context<Self>) {
@@ -357,6 +371,7 @@ impl Exporter {
         self.failure = None;
         self.running = Some(Running {
             file,
+            is_agreed: false,
             since: Instant::now(),
             progress,
             _task: task,
