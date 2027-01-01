@@ -1,6 +1,6 @@
 mod common;
 
-use common::{all, finish, to_limit};
+use common::{all, finish, only_kept_rows_take_room, to_limit};
 use tempfile::TempDir;
 use unidb::catalog::Catalog;
 use unidb::completion::table_fix;
@@ -319,44 +319,19 @@ async fn statements_share_the_room_for_long_values() {
 }
 
 // A row that a result does not keep takes none of the room for long values.
-// GIVEN room for 500,000 bytes of long values
-// WHEN a statement with a limit of one row selects three texts of 200,000 characters each
-// AND a second one stops at its limit of one row and is stopped there
-// AND a write of three such rows returns them past its limit of one row
-// THEN after each, once its result is dropped, two such texts are whole in one row
+// GIVEN room for 500,000 bytes of long values and rows of one text of 200,000 characters
+// WHEN a statement ends at its limit of one row, is stopped there, or loads one more row first
+// AND a write returns such rows past its limit
+// THEN once its result is dropped, two such texts are whole, and before that only what it kept counts
 #[tokio::test(flavor = "multi_thread")]
 async fn rows_past_the_limit_take_no_room_for_long_values() {
     let (_dir, session) = shop(Access::Write).await;
-    let long = LongValues::new(500_000);
-    let limits = Limits::of(1);
     let rows = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 3)
                 select printf('%.200000c', 'x') from n";
-    let write = format!("insert into orders (note) {rows} returning note");
     let two = "select printf('%.200000c', 'x'), printf('%.200000c', 'y')";
+    let write = format!("insert into orders (note) {rows} returning note");
 
-    for (sql, is_held) in [(rows, false), (rows, true), (&write, false)] {
-        let part = long.part();
-        let limits = if is_held { limits } else { limits.closed() };
-        let mut run = session.run_within(sql, limits, &part);
-        if is_held {
-            assert_eq!(to_limit(&mut run).await, 1, "{sql}");
-            run.cancel();
-        }
-        finish(&mut run).await;
-
-        // The row it keeps still counts
-        let beside = finish(&mut session.run_within(two, limits.closed(), &long.part())).await;
-        assert!(
-            matches!(&beside.rows[0][..], [Cell::Text(_), Cell::CutText { .. }]),
-            "{sql} {is_held}"
-        );
-        drop((run, part));
-        let after = finish(&mut session.run_within(two, limits.closed(), &long.part())).await;
-        assert!(
-            matches!(&after.rows[0][..], [Cell::Text(_), Cell::Text(_)]),
-            "{sql} {is_held}"
-        );
-    }
+    only_kept_rows_take_room(&session, rows, two, Some(&write)).await;
 }
 
 // Long values of one result can not take all the memory.

@@ -2,7 +2,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{all, finish, open, server, to_limit};
+use common::{all, finish, only_kept_rows_take_room, open, server, to_limit};
 use unidb::catalog::Catalog;
 use unidb::completion::table_fix;
 use unidb::db::{Access, Cell, End, Engine, Limits, Password, Session, Target};
@@ -440,6 +440,23 @@ async fn a_query_keeps_long_values() {
         panic!("{:?}", seen.end);
     };
     assert_eq!((text.len(), head.len(), *len), (200_000, 200_000, 200_000));
+}
+
+// A row that a result does not keep takes none of the room for long values.
+// GIVEN room for 500,000 bytes of long values and rows of one text of 200,000 characters
+// WHEN a statement ends at its limit of one row, is stopped there, or loads one more row first
+// AND a write returns such rows past its limit
+// THEN once its result is dropped, two such texts are whole, and before that only what it kept counts
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn rows_past_the_limit_take_no_room_for_long_values() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    all(&session, "create temporary table kept_room (note text)").await;
+    let rows = "select repeat('x', 200000) from generate_series(1, 3)";
+    let two = "select repeat('x', 200000), repeat('y', 200000)";
+    let write = format!("insert into kept_room {rows} returning note");
+
+    only_kept_rows_take_room(&session, rows, two, Some(&write)).await;
 }
 
 // The statement timeout stops the server's work, and what was written is gone.
