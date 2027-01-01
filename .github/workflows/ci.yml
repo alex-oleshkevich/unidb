@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ github.ref == 'refs/heads/master' && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -50,9 +50,11 @@ jobs:
       - run: just lint --locked
       - name: Test, with PostgreSQL, MySQL and MariaDB
         if: ${{ !cancelled() && runner.os == 'Linux' }}
+        timeout-minutes: 30
         run: just test-servers --locked
       - name: Test
         if: ${{ !cancelled() && runner.os == 'macOS' }}
+        timeout-minutes: 30
         run: just test --locked --no-fail-fast
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && github.event_name == 'pull_request' && runner.os == 'Linux' }}
