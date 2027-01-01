@@ -193,6 +193,31 @@ fn an_unreadable_scratchpad_stays_closed() {
     assert!(read.problem.unwrap().contains("not UTF-8"));
 }
 
+// A scratchpad the program could write is opened again with its tab.
+// GIVEN a layout with the scratchpad, and 17 MB in its file, which is over the cap of a query
+// WHEN the layout is read
+// THEN the tab is there with the whole text
+#[test]
+fn a_large_scratchpad_comes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout {
+        tabs: vec![SavedTab::Query(SavedQuery {
+            place: Place::Scratchpad,
+            ..SavedQuery::default()
+        })],
+        ..Layout::default()
+    };
+    let file = LayoutFile::new(dir.path().join("shop.json"));
+    file.write(1, &layout).unwrap();
+    let scratchpad = dir.path().join("scratchpad.sql");
+    let size = 17 * 1024 * 1024;
+    fs::write(&scratchpad, "x".repeat(size)).unwrap();
+
+    let read = file.read(&scratchpad).unwrap();
+
+    assert!(matches!(&read.tabs[..], [SavedTab::Query(query)] if query.text.len() == size));
+}
+
 // A query file that can not be read is told, and its tab keeps the text.
 // GIVEN a clean tab whose file became Latin-1
 // WHEN the layout is read

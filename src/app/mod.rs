@@ -13,13 +13,14 @@ mod grid;
 mod history_panel;
 pub mod keys;
 mod offline;
-mod preferences;
+pub mod preferences;
 mod project_menu;
 mod prompt;
 mod query_tab;
 mod reader;
 mod remote_files;
 mod result;
+mod saves;
 mod settings_window;
 mod shell;
 mod ssh_question;
@@ -50,6 +51,7 @@ use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project, 
 use crate::secrets::{self, Keyring, Login, SecretError, SystemKeyring};
 use crate::settings::{Layer, Setting, Settings};
 use crate::ssh::{Destination, SignIn, Ssh, SshTool};
+use crate::text::read_zone;
 pub use draft::{Draft, Place};
 use windows::Windows;
 pub use windows::open;
@@ -353,6 +355,8 @@ pub fn run(mut opened: Opened) -> Result<()> {
     };
     // A database opened by its address has no project to read them with
     let user = Local::system().and_then(|local| local.read().map(|state| (local, state)));
+    read_zone();
+    let (unsaved, wait_unsaved) = mpsc::channel();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -363,6 +367,7 @@ pub fn run(mut opened: Opened) -> Result<()> {
                 ssh: SshTool::system(),
             };
             init(runtime, cx);
+            let _ = unsaved.send(preferences::queue(cx));
             match user {
                 Ok((local, state)) => {
                     preferences::start(local, &state, cx);
@@ -389,13 +394,23 @@ pub fn run(mut opened: Opened) -> Result<()> {
     // GPUI waits only 200 ms for the last commands, and a busy disk takes longer
     let quit_at = Instant::now();
     let (written, wait_written) = mpsc::channel();
+    let (set, wait_set) = mpsc::channel();
     thread::spawn(move || {
         history::finish();
         let _ = written.send(());
     });
+    thread::spawn(move || {
+        if let Ok(queue) = wait_unsaved.recv() {
+            queue.finish();
+        }
+        let _ = set.send(());
+    });
     shut_down(runtime);
-    let left = QUIT_TIMEOUT.saturating_sub(quit_at.elapsed());
-    let _ = wait_written.recv_timeout(left);
+    let left = || QUIT_TIMEOUT.saturating_sub(quit_at.elapsed());
+    let _ = wait_written.recv_timeout(left());
+    if wait_set.recv_timeout(left()).is_err() {
+        eprintln!("unidb: the last change of the settings may not be saved");
+    }
 
     Ok(())
 }

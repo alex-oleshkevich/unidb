@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::TextSelection;
 use gpui_kit::base::actions::Confirm;
@@ -42,6 +43,7 @@ use super::preferences::Preferences;
 use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popover};
 use super::query_tab::{QueryTab, Source, file_title};
 use super::reader::{Heard, SharedReader};
+use super::saves::{Save, Saves, Waiter};
 use super::settings_window::{self, OpenProject};
 use super::ssh_question::SshQuestion;
 use super::suggest::SharedCatalog;
@@ -64,16 +66,21 @@ use crate::db::{Access, DbError, Engine, Password, Target};
 use crate::files;
 use crate::layout::{Layout, LayoutFile, LeftPanel, SavedPanel, SavedTab};
 use crate::local::{Approval, KnownProject, Local, State};
-use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, Project};
+use crate::project::{
+    Connection, ConnectionKind, MAX_KEPT_MEGABYTES, MAX_QUERY_MEGABYTES, Project,
+};
 use crate::secrets::{self, Login, SecretError};
 use crate::settings::{Setting, Settings};
 use crate::ssh::{Asks, Question};
+use crate::text::read_zone;
 use crate::value::Related;
 
 const MESSAGE_CHARS: usize = 500;
 const PATH_CHARS: usize = 28;
 const ROW_HEIGHT: f32 = 26.;
 const SAVE_LAYOUT: Duration = Duration::from_secs(1);
+// A file on a server that does not answer never ends its save
+const CLOSE_PATIENCE: Duration = Duration::from_secs(3);
 // How long a session that worked before may take to answer
 const SILENCE: Duration = Duration::from_secs(5);
 const MAX_PROJECTS: usize = 50;
@@ -107,6 +114,7 @@ pub struct Entry {
     // A tab got an answer while the tree was still asking
     is_reached: bool,
     pub history: Entity<HistoryPanel>,
+    pub saves: Saves,
     approval: Option<Approval>,
     // Tells the tree when the tunnel breaks, also while nobody uses it
     _tunnel_watch: Option<Task<()>>,
@@ -119,6 +127,7 @@ impl Entry {
         access: Access,
         settings: Entity<Settings>,
         history: Entity<HistoryPanel>,
+        saves: Saves,
         login: Login,
     ) -> Self {
         Self {
@@ -132,6 +141,7 @@ impl Entry {
             offline: None,
             is_reached: false,
             history,
+            saves,
             approval,
             _tunnel_watch: None,
         }
@@ -151,6 +161,16 @@ struct Home {
     project: Arc<Mutex<Project>>,
     known: KnownProject,
     local: Local,
+    // Changes of a connection reach each file in the order the user made them
+    project_turn: Arc<tokio::sync::Mutex<()>>,
+    local_turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+// How the saves a closing window waits for have ended
+struct Landed {
+    failure: Option<SharedString>,
+    has_scratchpad: bool,
+    has_layout: bool,
 }
 
 enum Overlay {
@@ -211,8 +231,9 @@ pub struct Shell {
     asks: Asks,
     // The login was refused while something else had the window
     waits_to_ask: bool,
-    // The window closes once its scratchpad is written
+    // The window closes once its files are written
     is_closing: bool,
+    saves: Saves,
     message: Option<SharedString>,
     open: HashSet<SharedString>,
     rows: Rc<TreeRows>,
@@ -360,6 +381,8 @@ impl Shell {
                     project: Arc::new(Mutex::new(opened.project)),
                     known: opened.known,
                     local: opened.local,
+                    project_turn: Arc::default(),
+                    local_turn: Arc::default(),
                 }),
                 opened.state,
             ),
@@ -370,6 +393,7 @@ impl Shell {
             .detach();
         let (asks, questions) = mpsc::unbounded_channel();
         Self::answer_questions(questions, window, cx);
+        let saves = Saves::default();
         let entries = opened
             .connections
             .into_iter()
@@ -394,6 +418,7 @@ impl Shell {
                     access,
                     settings.clone(),
                     history.clone(),
+                    saves.clone(),
                     login,
                 )
             })
@@ -414,6 +439,7 @@ impl Shell {
             asks,
             waits_to_ask: false,
             is_closing: false,
+            saves,
             message: cx.global::<Preferences>().error.clone(),
             open: HashSet::new(),
             rows: Rc::default(),
@@ -873,22 +899,31 @@ impl Shell {
         let local = home.local.clone();
         let project_id = home.known.project_id.clone();
         let connection_id = entry.connection.connection_id.clone();
-        let work = cx.background_spawn(async move {
-            local.update(|state| state.approve(&project_id, &connection_id, approval))
-        });
+        let turn = home.local_turn.clone();
+        let save = self.saves.start(entry.connection.name.clone());
         cx.spawn(async move |this, cx| {
+            let _turn = turn.lock().await;
+            let work = cx.background_spawn(async move {
+                local.update(|state| state.approve(&project_id, &connection_id, approval))
+            });
             if let Err(error) = work.await {
-                this.update(cx, |this, cx| this.show(format!("{error:#}"), cx))
+                this.update(cx, |this, cx| this.fail_save(&save, &error, cx))
                     .ok();
             }
         })
         .detach();
     }
 
-    fn show(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+    pub fn show(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         let message: String = message.into().chars().take(MESSAGE_CHARS).collect();
         self.message = Some(message.into());
         cx.notify();
+    }
+
+    fn fail_save(&mut self, save: &Save, error: &anyhow::Error, cx: &mut Context<Self>) {
+        let message = format!("{error:#}");
+        save.fail(message.clone());
+        self.show(message, cx);
     }
 
     // A menu left open under a dialog would take the focus back while a password is typed
@@ -1101,6 +1136,9 @@ impl Shell {
         let connection = entry.connection.clone();
         let approval = entry.approval.clone();
         let runtime = cx.global::<Runtime>().clone();
+        let save = self
+            .saves
+            .start(format!("the password of {}", connection.name));
         let work = cx.background_spawn(async move {
             let destination =
                 secrets::destination(&connection, approval.as_ref(), &runtime.ssh, &runtime.tokio)?;
@@ -1118,10 +1156,9 @@ impl Shell {
         });
         cx.spawn(async move |this, cx| {
             if let Err(error) = work.await {
-                this.update(cx, |this, cx| {
-                    this.show(format!("The password is not stored: {error}"), cx);
-                })
-                .ok();
+                let message = format!("The password is not stored: {error}");
+                save.fail(message.clone());
+                this.update(cx, |this, cx| this.show(message, cx)).ok();
             }
         })
         .detach();
@@ -1526,6 +1563,7 @@ impl Shell {
             let approval = entry.approval.clone();
             let access = entry.access;
             let login = entry.login.clone();
+            let save = this.saves.start(connection.name.clone());
             let target_root = root.clone();
             let runtime = cx.global::<Runtime>().clone();
             let work = cx.background_spawn(async move {
@@ -1556,7 +1594,7 @@ impl Shell {
                         }
                         this.open_project(root, cx);
                     }
-                    Err(error) => this.show(format!("{error:#}"), cx),
+                    Err(error) => this.fail_save(&save, &error, cx),
                 })
                 .ok();
             })
@@ -1636,16 +1674,19 @@ impl Shell {
 
         let form_id = self.overlay_id();
         let project = home.project.clone();
-        let work = cx.background_spawn(async move {
-            let mut connection = connection;
-            connection.target.hash_certificates();
-            project
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .save_connection(connection.clone())?;
-            anyhow::Ok(connection)
-        });
+        let turn = home.project_turn.clone();
+        let save = self.saves.start(connection.name.clone());
         cx.spawn_in(window, async move |this, cx| {
+            let _turn = turn.lock().await;
+            let work = cx.background_spawn(async move {
+                let mut connection = connection;
+                connection.target.hash_certificates();
+                project
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .save_connection(connection.clone())?;
+                anyhow::Ok(connection)
+            });
             let saved = work.await;
             this.update_in(cx, |this, window, cx| {
                 let is_form_open = form_id.is_some() && this.overlay_id() == form_id;
@@ -1653,6 +1694,7 @@ impl Shell {
                     Ok(connection) => connection,
                     Err(error) => {
                         let message = format!("{error:#}");
+                        save.fail(message.clone());
                         match &this.overlay {
                             Some((Overlay::Form(form), _)) if is_form_open => {
                                 form.update(cx, |form, cx| form.fail(message, cx));
@@ -1671,6 +1713,7 @@ impl Shell {
                     access,
                     this.settings.clone(),
                     this.history.clone(),
+                    this.saves.clone(),
                     login,
                 );
                 let connection_id = &entry.connection.connection_id;
@@ -1704,6 +1747,8 @@ impl Shell {
         };
 
         let project = home.project.clone();
+        let turn = home.project_turn.clone();
+        let saves = self.saves.clone();
         let runtime = cx.global::<Runtime>().clone();
         let connection = entry.connection.clone();
         let approval = entry.approval.clone();
@@ -1720,6 +1765,8 @@ impl Shell {
                 return;
             }
 
+            let save = saves.start(connection.name.clone());
+            let _turn = turn.lock().await;
             let connection_id = connection.connection_id.clone();
             let removed_id = connection_id.clone();
             let removed = cx
@@ -1754,7 +1801,7 @@ impl Shell {
                             .retain(|entry| entry.connection.connection_id != connection_id);
                     }
                     Err(error) => {
-                        this.show(format!("{error:#}"), cx);
+                        this.fail_save(&save, &error, cx);
                         return;
                     }
                 }
@@ -2143,12 +2190,12 @@ impl Shell {
         let path = path.clone();
         let is_scratchpad = matches!(source, Source::Scratchpad(_));
         let work = cx.background_spawn(async move {
-            let text = if is_scratchpad {
-                std::fs::read_to_string(&path)
+            let max_megabytes = if is_scratchpad {
+                MAX_KEPT_MEGABYTES
             } else {
-                files::read_text(&path, MAX_QUERY_MEGABYTES)
+                MAX_QUERY_MEGABYTES
             };
-            match text {
+            match files::read_text(&path, max_megabytes) {
                 Err(error) if is_scratchpad && error.kind() == std::io::ErrorKind::NotFound => {
                     Ok(String::new())
                 }
@@ -2232,6 +2279,7 @@ impl Shell {
 
         let text = tab.read(cx).text(cx);
         let project = home.project.clone();
+        let file_name = format!("{}.sql", name.trim_end_matches(".sql"));
         let name = name.to_string();
         let written = text.clone();
         let work = cx.background_spawn(async move {
@@ -2241,6 +2289,7 @@ impl Shell {
         });
         let tab = tab.clone();
         let dialog = dialog.clone();
+        let save = self.saves.start(file_name);
         cx.spawn_in(window, async move |this, cx| {
             let saved = work.await;
             this.update_in(cx, |this, window, cx| match saved {
@@ -2263,7 +2312,13 @@ impl Shell {
                     }
                 }
                 Err(error) => {
-                    dialog.update(cx, |dialog, cx| dialog.fail(format!("{error:#}"), cx));
+                    let message = format!("{error:#}");
+                    save.fail(message.clone());
+                    if this.overlay_id() == Some(dialog.entity_id()) {
+                        dialog.update(cx, |dialog, cx| dialog.fail(message, cx));
+                    } else {
+                        this.show(message, cx);
+                    }
                 }
             })
             .ok();
@@ -2276,15 +2331,20 @@ impl Shell {
             return false;
         }
 
+        settings_window::save_fields(cx);
+        let waiters = [self.saves.wait(), cx.global::<Preferences>().saves.wait()];
         let tabs = self.tabs.clone();
         let scratchpad = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
         let layout = self.write_layout(cx);
-        if scratchpad.is_none() && layout.is_none() {
+        if waiters.iter().all(Waiter::has_landed) && scratchpad.is_none() && layout.is_none() {
             return self.ask_unsaved(true, window, cx);
         }
 
         self.is_closing = true;
-        cx.spawn_in(window, async move |this, cx| {
+        let mut landing = cx.spawn(async move |_, _| {
+            for waiter in &waiters {
+                waiter.landed().await;
+            }
             let has_scratchpad = match scratchpad {
                 Some(written) => written.await,
                 None => true,
@@ -2293,12 +2353,73 @@ impl Shell {
                 Some(written) => written.await,
                 None => true,
             };
+
+            Landed {
+                failure: waiters.iter().find_map(Waiter::failure),
+                has_scratchpad,
+                has_layout,
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let mut landed = tokio::select! {
+                landed = &mut landing => Some(landed),
+                () = cx.background_executor().timer(CLOSE_PATIENCE) => None,
+            };
+            if landed.is_none() {
+                let asked = this.update_in(cx, |this, window, cx| this.ask_slow(window, cx));
+                let closes = match asked {
+                    Ok(Some(answer)) => answer.await == Some(0),
+                    _ => false,
+                };
+                landed = (&mut landing).now_or_never();
+                if closes && landed.is_none() {
+                    this.update_in(cx, |this, window, cx| {
+                        // Typed while the window waited
+                        let tabs = this.tabs.clone();
+                        let scratchpad = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
+                        let layout = this.write_layout(cx);
+                        // Another window would read what is not written yet, and write before it
+                        let claim = windows::claim(window.window_handle().window_id(), cx);
+                        cx.spawn(async move |_, _| {
+                            landing.await;
+                            for written in [scratchpad, layout].into_iter().flatten() {
+                                written.await;
+                            }
+                            drop(claim);
+                        })
+                        .detach();
+                        window.remove_window();
+                    })
+                    .ok();
+                    return;
+                }
+
+                landing.detach();
+                if !closes {
+                    this.update_in(cx, |this, window, cx| {
+                        this.is_closing = false;
+                        this.ask_waiting(window, cx);
+                    })
+                    .ok();
+                    return;
+                }
+            }
+
             this.update_in(cx, |this, window, cx| {
                 this.is_closing = false;
-                let closes = if has_scratchpad && has_layout {
+                let Some(landed) = landed else {
+                    return;
+                };
+                // The user took it for saved, so the window stays and says that it is not
+                if let Some(failure) = landed.failure {
+                    window.activate_window();
+                    this.show(failure, cx);
+                    return;
+                }
+                let closes = if landed.has_scratchpad && landed.has_layout {
                     this.may_close(window, cx)
                 } else {
-                    this.ask_unsaved(has_scratchpad, window, cx)
+                    this.ask_unsaved(landed.has_scratchpad, window, cx)
                 };
                 if closes {
                     window.remove_window();
@@ -2311,26 +2432,55 @@ impl Shell {
         false
     }
 
-    fn ask_unsaved(
-        &mut self,
-        has_scratchpad: bool,
+    // None while another question is on the screen
+    fn ask_slow(
+        &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<impl Future<Output = Option<usize>> + use<>> {
+        if window.has_active_prompt() {
+            return None;
+        }
+
+        let mut names = self.saves.names();
+        names.extend(cx.global::<Preferences>().saves.names());
+        for title in self.unsaved(true, cx) {
+            if !names.contains(&title) {
+                names.push(title);
+            }
+        }
+        if names.is_empty() {
+            names.push("open tabs".into());
+        }
+        let detail: String = names.join(", ").chars().take(MESSAGE_CHARS).collect();
+        window.activate_window();
+
+        Some(ask_still_saving(&detail, window, cx))
+    }
+
+    fn unsaved(&self, has_scratchpad: bool, cx: &App) -> Vec<SharedString> {
         // The next start brings back what the layout has
         let is_kept = self.settings.read(cx).is_on(Setting::RestoreTabs)
             && self.layout_file.is_some()
             && self.is_in_file(&self.current_layout(cx));
-        let unsaved: Vec<String> = self
-            .tabs
+        self.tabs
             .iter()
             .filter(|tab| {
                 let is_scratchpad = matches!(tab.source(cx), Some(Source::Scratchpad(_)));
                 (tab.is_dirty(cx) && !is_kept)
                     || (is_scratchpad && (!has_scratchpad || tab.needs_write(cx)))
             })
-            .map(|tab| tab.title(cx).to_string())
-            .collect();
+            .map(|tab| tab.title(cx))
+            .collect()
+    }
+
+    fn ask_unsaved(
+        &mut self,
+        has_scratchpad: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let unsaved = self.unsaved(has_scratchpad, cx);
         if unsaved.is_empty() {
             return true;
         }
@@ -2487,7 +2637,10 @@ impl Shell {
     // They come from the disk, so the palette is open before them
     fn find_commands(&self, finder: &Entity<Finder>, cx: &mut Context<Self>) {
         let history = self.history.read(cx).history().clone();
-        let work = cx.background_spawn(async move { history.recent() });
+        let work = cx.background_spawn(async move {
+            read_zone();
+            history.recent()
+        });
         let finder = finder.downgrade();
         cx.spawn(async move |this, cx| match work.await {
             Ok(commands) => {
@@ -2668,13 +2821,24 @@ impl Shell {
         let Some(tab) = self.tabs.get(index).cloned() else {
             return;
         };
-        if !tab.is_dirty(cx) {
-            match tab.query().filter(|_| tab.needs_write(cx)).cloned() {
-                Some(tab) => {
-                    tab.update(cx, |tab, cx| tab.save(true, window, cx));
-                }
-                None => self.remove_tab(index, window, cx),
+        if let Some(query) = tab.query().cloned() {
+            if query.read(cx).waits_to_close() {
+                return;
             }
+            if query.read(cx).needs_write() {
+                query.update(cx, |query, cx| query.save(true, window, cx));
+                self.wait_to_close(&query, window, cx);
+                return;
+            }
+            // What the user has asked to save is saved before the question about the rest
+            if query.read(cx).is_saving() {
+                query.update(cx, |query, _| query.close_after_saves(true));
+                self.wait_to_close(&query, window, cx);
+                return;
+            }
+        }
+        if !tab.is_dirty(cx) {
+            self.remove_tab(index, window, cx);
             return;
         }
 
@@ -2698,10 +2862,13 @@ impl Shell {
                 };
                 match answer {
                     Ok(0) => {
-                        if let Some(tab) = tab.query().cloned()
-                            && !tab.update(cx, |tab, cx| tab.save(true, window, cx))
-                        {
-                            this.name_query(tab, true, window, cx);
+                        let Some(query) = tab.query().cloned() else {
+                            return;
+                        };
+                        if query.update(cx, |query, cx| query.save(true, window, cx)) {
+                            this.wait_to_close(&query, window, cx);
+                        } else {
+                            this.name_query(query, true, window, cx);
                         }
                     }
                     Ok(1) => this.remove_tab(index, window, cx),
@@ -2713,10 +2880,64 @@ impl Shell {
         .detach();
     }
 
-    pub fn remove_saved(&mut self, tab_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+    // The tab closes itself after its save; this asks when the save takes too long
+    pub fn wait_to_close(&self, query: &Entity<QueryTab>, window: &Window, cx: &mut Context<Self>) {
+        // A closed tab ends its session now, not when the time is up
+        let query = query.downgrade();
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = loop {
+                cx.background_executor().timer(CLOSE_PATIENCE).await;
+                let asked = this.update_in(cx, |this, window, cx| {
+                    let query = query.upgrade()?;
+                    let tab = query.read(cx);
+                    if !tab.waits_to_close() || !tab.is_saving() {
+                        return None;
+                    }
+                    // A new tab would write the same file, and the older text could land last
+                    if tab.is_scratchpad() {
+                        query.update(cx, |query, _| query.close_after_saves(false));
+                        this.show("The scratchpad is still being saved", cx);
+                        return None;
+                    }
+
+                    let title = tab.title.clone();
+                    Some(
+                        (!window.has_active_prompt()).then(|| ask_still_saving(&title, window, cx)),
+                    )
+                });
+                match asked {
+                    Ok(Some(Some(answer))) => break answer,
+                    // Another question is on the screen
+                    Ok(Some(None)) => {}
+                    _ => return,
+                }
+            };
+            let closes = answer.await == Some(0);
+            this.update_in(cx, |this, window, cx| {
+                this.ask_waiting(window, cx);
+                let Some(query) = query.upgrade() else {
+                    return;
+                };
+                let tab_id = query.entity_id();
+                let is_saving = query.read(cx).is_saving();
+                query.update(cx, |query, _| query.close_after_saves(false));
+                let index = this.tabs.iter().position(|tab| tab.entity_id() == tab_id);
+                match index.filter(|_| closes) {
+                    Some(index) if is_saving => this.remove_tab(index, window, cx),
+                    // It has landed or failed in the meantime
+                    Some(index) => this.close(index, window, cx),
+                    None => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn close_tab(&mut self, tab_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.tabs.iter().position(|tab| tab.entity_id() == tab_id);
         if let Some(index) = index {
-            self.remove_tab(index, window, cx);
+            self.close(index, window, cx);
         }
     }
 
@@ -2794,6 +3015,7 @@ impl Shell {
         // Each closes once its text is on the disk
         for tab in writes.iter().filter_map(OpenTab::query) {
             tab.update(cx, |tab, cx| tab.save(true, window, cx));
+            self.wait_to_close(tab, window, cx);
         }
     }
 
@@ -3055,6 +3277,7 @@ impl Shell {
             name: self.name.clone(),
             project: home.project.clone(),
             settings: self.settings.clone(),
+            saves: self.saves.clone(),
         });
         settings_window::open(project, cx);
     }
@@ -3610,4 +3833,20 @@ fn shown_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String 
     }
     let end: String = path.chars().skip(chars - PATH_CHARS + 1).collect();
     format!("…{end}")
+}
+
+fn ask_still_saving(
+    what: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl Future<Output = Option<usize>> + use<> {
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        "Still saving. Close anyway?",
+        Some(what),
+        &[PromptButton::ok("Close"), PromptButton::cancel("Cancel")],
+        cx,
+    );
+
+    answer.map(Result::ok)
 }

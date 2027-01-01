@@ -8,12 +8,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::db::{Access, Target};
+use crate::files;
 use crate::layout::LayoutFile;
 use crate::project::{Connection, replace_file};
 use crate::settings::{Layer, MAX_KEEP_DAYS, Setting, Settings, Value};
 
 const FILE: &str = "local.json";
 const LOCK: &str = "local.lock";
+const MAX_MEGABYTES: u64 = 16;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("it is open in another window")]
@@ -167,7 +169,7 @@ impl Local {
 
     pub fn read(&self) -> Result<State> {
         let path = self.dir.join(FILE);
-        match fs::read_to_string(&path) {
+        match files::read_text(&path, MAX_MEGABYTES) {
             Ok(text) => {
                 let mut state: State = serde_json::from_str(&text)
                     .with_context(|| format!("cannot read {}", path.display()))?;
@@ -189,7 +191,10 @@ impl Local {
 
         let mut state = self.read()?;
         let result = change(&mut state);
-        replace_file(&self.dir.join(FILE), &serde_json::to_string_pretty(&state)?)?;
+        let text = serde_json::to_string_pretty(&state)?;
+        files::check_size(text.len(), MAX_MEGABYTES)
+            .with_context(|| format!("cannot save {FILE}"))?;
+        replace_file(&self.dir.join(FILE), &text)?;
 
         Ok(result)
     }

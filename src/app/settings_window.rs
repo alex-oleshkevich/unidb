@@ -22,6 +22,7 @@ use super::controls::{SMALL_TEXT, segments, small, text_input};
 use super::grid::short;
 use super::keys::{self, COMMANDS, Command};
 use super::preferences::{self, Preferences};
+use super::saves::Saves;
 use super::window_controls::window_controls;
 use super::{APP_ID, CloseWindow, Runtime, theme};
 use crate::local::State;
@@ -46,6 +47,7 @@ pub struct OpenProject {
     pub name: SharedString,
     pub project: Arc<Mutex<Project>>,
     pub settings: Entity<Settings>,
+    pub saves: Saves,
 }
 
 #[derive(Default)]
@@ -139,6 +141,20 @@ pub fn open(project: Option<OpenProject>, cx: &mut App) {
     .detach();
 }
 
+// The caret can still be in a field when another window closes or the program quits
+pub fn save_fields(cx: &mut App) {
+    let Some((window, view)) = cx.default_global::<Slot>().0.clone() else {
+        return;
+    };
+
+    window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.save_fields(window, cx))
+                .ok();
+        })
+        .ok();
+}
+
 // The next window of a closed project reads its file anew, and would not see what is set here
 pub fn leave(settings: &Entity<Settings>, cx: &mut App) {
     let Some((window, view)) = cx.default_global::<Slot>().0.clone() else {
@@ -161,13 +177,10 @@ pub fn leave(settings: &Entity<Settings>, cx: &mut App) {
 
 // With the last project gone, it would keep the program running
 pub fn close(cx: &mut App) {
-    if let Some((window, view)) = cx.default_global::<Slot>().0.take() {
+    save_fields(cx);
+    if let Some((window, _)) = cx.default_global::<Slot>().0.take() {
         window
-            .update(cx, |_, window, cx| {
-                view.update(cx, |view, cx| view.save_fields(window, cx))
-                    .ok();
-                window.remove_window();
-            })
+            .update(cx, |_, window, _| window.remove_window())
             .ok();
     }
 }
@@ -399,6 +412,7 @@ impl SettingsWindow {
                 open.settings.clone(),
                 setting,
                 value,
+                &open.saves,
                 cx,
             ),
             _ => preferences::set(setting, value, cx),

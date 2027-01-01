@@ -16,8 +16,7 @@ use gpui_kit::{
     HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     Styled as _, StyledText, Task, Window, div, px, transparent_black,
 };
-use jiff::tz::TimeZone;
-use jiff::{Timestamp, ZonedDateTime};
+use jiff::Timestamp;
 use rever_ui::{Palette, empty_state, icon_button, panel_head};
 
 use super::OpenRow;
@@ -26,6 +25,7 @@ use super::controls::{SMALL_TEXT, heading, menu_item, text_input};
 use super::result::duration;
 use super::tree::production_dot;
 use crate::history::{Command, History, Outcome, Past, Text};
+use crate::text::{read_zone, zone};
 
 const ROW_HEIGHT: f32 = 44.;
 const MESSAGE_CHARS: usize = 500;
@@ -120,7 +120,10 @@ impl HistoryPanel {
     pub fn record(&self, command: Command, cx: &mut Context<Self>) {
         self.history.push(command);
         let history = self.history.clone();
-        let work = cx.background_spawn(async move { history.flush() });
+        let work = cx.background_spawn(async move {
+            read_zone();
+            history.flush()
+        });
         cx.spawn(async move |this, cx| {
             let stored = work.await;
             this.update(cx, |this, cx| match stored {
@@ -195,6 +198,7 @@ impl HistoryPanel {
         let history = self.history.clone();
         let search = self.search.read(cx).value();
         let work = cx.background_spawn(async move {
+            read_zone();
             let past = history.list(search.trim())?;
             anyhow::Ok(past.into_iter().map(Row::of).collect::<Vec<_>>())
         });
@@ -388,8 +392,10 @@ pub fn clock(at: i64) -> String {
         return String::new();
     };
 
-    let at = at.to_zoned_datetime(TimeZone::system());
-    if at.date() == ZonedDateTime::now().date() {
+    let zone = zone();
+    let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
+    let at = at.to_zoned_datetime(zone);
+    if at.date() == today {
         at.strftime("%H:%M").to_string()
     } else {
         at.strftime("%b %-d %H:%M").to_string()

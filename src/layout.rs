@@ -5,9 +5,7 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::files::{self, OnDisk};
-use crate::project::{MAX_QUERY_MEGABYTES, NewestFile};
-
-const MAX_MEGABYTES: u64 = 256;
+use crate::project::{MAX_KEPT_MEGABYTES, MAX_QUERY_MEGABYTES, NewestFile};
 
 // A file of another version can lack a field, and it holds text that is nowhere else
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -136,7 +134,7 @@ impl SavedQuery {
     fn read(&mut self, scratchpad: &Path) -> Result<(), String> {
         match &self.place {
             Place::Untitled(_) => {}
-            Place::Scratchpad => match OnDisk::read(scratchpad, MAX_QUERY_MEGABYTES) {
+            Place::Scratchpad => match OnDisk::read(scratchpad, MAX_KEPT_MEGABYTES) {
                 OnDisk::Text(text) => self.text = text.into(),
                 OnDisk::Gone => {}
                 // An empty tab would write itself over the file
@@ -175,7 +173,7 @@ impl LayoutFile {
     }
 
     pub fn read(&self, scratchpad: &Path) -> Result<Layout> {
-        let text = match files::read_text(&self.path, MAX_MEGABYTES) {
+        let text = match files::read_text(&self.path, MAX_KEPT_MEGABYTES) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Layout::default());
@@ -212,8 +210,9 @@ impl LayoutFile {
     // False when the file has a newer layout already
     pub fn write(&self, number: u64, layout: &Layout) -> Result<bool> {
         let text = serde_json::to_string(layout)?;
-        files::check_size(text.len(), MAX_MEGABYTES).context("cannot keep the tabs")?;
 
-        self.newest.write(number, &text)
+        self.newest
+            .write(number, &text)
+            .context("cannot keep the tabs")
     }
 }

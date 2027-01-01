@@ -184,7 +184,7 @@ fn an_ssh_secret_goes_with_its_last_connection() {
 // When in doubt the passwords stay.
 // GIVEN a connection through "bastion", and beside it a project that can not be read, a project
 // whose folder is away, or a connection with the same target that nobody has agreed to
-// AND the same beside a project whose file is gone from its folder
+// AND the same beside a project whose file is gone from its folder, or is larger than 1 MB
 // WHEN the connection is removed
 // THEN both of its entries are still there
 #[test]
@@ -202,12 +202,18 @@ fn a_doubt_keeps_the_passwords() {
     };
 
     let no_file = |root: &Path| fs::remove_file(root.join("unidb.toml")).unwrap();
+    let too_large = |root: &Path| {
+        let file = root.join("unidb.toml");
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(file, format!("{text}\n# {}", "x".repeat(1024 * 1024))).unwrap();
+    };
 
     for (doubt, make) in [
         ("broken", &broken as &dyn Fn(&Path)),
         ("away", &away),
         ("changed", &changed),
         ("no file", &no_file),
+        ("too large", &too_large),
     ] {
         let mut computer = Computer::new();
         let here = computer
