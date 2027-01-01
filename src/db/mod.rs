@@ -24,7 +24,7 @@ pub use target::{
 pub use tls::{CertFile, ClientCert};
 
 use crate::ssh::Tunnel;
-use run::Sink;
+use run::{Answer, Sink};
 
 pub const MAX_CELL_BYTES: usize = 64 * 1024;
 pub const MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
@@ -147,6 +147,11 @@ impl DbError {
     pub fn is_login_refused(&self) -> bool {
         matches!(self.code.as_deref(), Some("28P01" | "28000" | "1045"))
     }
+
+    // What PostgreSQL, MySQL and SQLite say of a statement that a cancel has broken off
+    fn is_interrupted(&self) -> bool {
+        matches!(self.code.as_deref(), Some("57014" | "1317" | "9"))
+    }
 }
 
 enum Db {
@@ -209,7 +214,7 @@ impl Db {
         }
     }
 
-    async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
+    async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
         match self {
             Self::Postgres(db) => db.run(sql, sink).await,
             Self::MySql(db) => db.run(sql, sink).await,
@@ -506,11 +511,15 @@ async fn perform(db: &mut Db, job: Job, way: &Way) {
     // Nothing is left to cancel, so what is still sent does not wait for it
     sink.cancel_sent.send_replace(true);
 
+    // The server tells how the statement ended, and the request to stop it only why
+    let is_broken_off = match &result {
+        Ok(answer) => answer.hides_stop && !sink.stopped() && (was_cancelled || timed_out),
+        Err(error) => error.is_interrupted(),
+    };
     let end = match result {
-        Ok(affected) if !sink.stopped() => End::Complete { affected },
         Err(error) if error.connection_lost => End::Failed(way.explain(error).await.capped()),
-        _ if was_cancelled => End::Cancelled,
-        _ if timed_out => {
+        _ if is_broken_off && was_cancelled => End::Cancelled,
+        _ if is_broken_off && timed_out => {
             let seconds = timeout.map_or(0, |timeout| timeout.as_secs());
             let message =
                 format!("stopped: it ran longer than the statement timeout of {seconds} s");
@@ -519,8 +528,12 @@ async fn perform(db: &mut Db, job: Job, way: &Way) {
                 ..DbError::new(message)
             })
         }
-        Ok(_) => End::Stopped,
+        Err(_) if is_broken_off && sink.is_dropped => End::Stopped,
         Err(error) => End::Failed(error.capped()),
+        Ok(Answer { affected, .. }) if !sink.stopped() => End::Complete { affected },
+        Ok(answer) if was_cancelled && answer.may_have_written => End::CarriedOut,
+        Ok(_) if was_cancelled => End::Cancelled,
+        Ok(_) => End::Stopped,
     };
     sink.finish(end).await;
 }
@@ -533,7 +546,11 @@ pub(crate) fn install_crypto() {
 }
 
 // A stopped read can be cancelled; a stopped write must run to its end or it would be rolled back
-fn only_reads(sql: &str) -> bool {
+pub fn only_reads(sql: &str) -> bool {
+    ["select", "table", "values", "show"].contains(&first_word(sql).as_str())
+}
+
+fn first_word(sql: &str) -> String {
     let mut rest = sql.trim_start();
     loop {
         if let Some(comment) = rest.strip_prefix("--") {
@@ -545,13 +562,10 @@ fn only_reads(sql: &str) -> bool {
         }
         rest = rest.trim_start();
     }
-    let word: String = rest
-        .trim_start_matches('(')
+
+    rest.trim_start_matches('(')
         .chars()
         .take_while(char::is_ascii_alphabetic)
-        .collect();
-
-    ["select", "table", "values", "show"]
-        .iter()
-        .any(|read| word.eq_ignore_ascii_case(read))
+        .map(|letter| letter.to_ascii_lowercase())
+        .collect()
 }

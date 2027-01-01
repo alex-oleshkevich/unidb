@@ -321,3 +321,67 @@ async fn a_timeout_stops_the_statement() {
     let left = all(&session, "select count(*) from late").await;
     assert_eq!(left.texts(), [["0"]]);
 }
+
+// MySQL ends a broken off sleep with a value and no error, and it is not taken for a result.
+// GIVEN "select sleep(60)" and "do sleep(60)"
+// WHEN each is stopped, and then each runs with a statement timeout of one second
+// THEN the first two end as cancelled, and the others say that the timeout stopped them
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_stopped_sleep_is_no_result() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    let limits = Limits {
+        timeout: Some(Duration::from_secs(1)),
+        ..Limits::of(10)
+    };
+    for sql in ["select sleep(60)", "do sleep(60)"] {
+        let mut run = session.run(sql, 10);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        run.cancel();
+        assert_eq!(finish(&mut run).await.end, Some(End::Cancelled), "{sql}");
+
+        let seen = finish(&mut session.run_page(sql, limits)).await;
+        assert!(seen.error().timed_out, "{sql}: {seen:?}");
+    }
+
+    let seen = all(&session, "select sleep(0)").await;
+    assert!(seen.is_complete(), "{seen:?}");
+}
+
+// The answer of the server tells whether a write was saved.
+// GIVEN an insert that sleeps for each of two rows, and one that only sleeps
+// WHEN each is stopped
+// THEN the first ends as cancelled with nothing saved
+// AND MySQL carries the second out, which the result says
+// AND a temporary table made before can still be read
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_stopped_write_tells_what_was_saved() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    all(&session, "create temporary table two (n int)").await;
+    all(&session, "insert into two values (1), (2)").await;
+    all(&session, "create temporary table saved (n int)").await;
+
+    for (sql, end, saved) in [
+        (
+            "insert into saved select sleep(60) from two",
+            End::Cancelled,
+            "0",
+        ),
+        (
+            "insert into saved values (sleep(60))",
+            End::Complete { affected: Some(1) },
+            "1",
+        ),
+    ] {
+        let mut run = session.run(sql, 10);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        run.cancel();
+        assert_eq!(finish(&mut run).await.end, Some(end), "{sql}");
+        let seen = all(&session, "select count(*) from saved").await;
+        assert_eq!(seen.texts(), [[saved]], "{sql}");
+    }
+
+    let seen = all(&session, "select count(*) from two").await;
+    assert_eq!(seen.texts(), [["2"]]);
+}

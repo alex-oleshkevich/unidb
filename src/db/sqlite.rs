@@ -6,7 +6,7 @@ use rusqlite::{Connection, Error, ErrorCode, InterruptHandle, OpenFlags, Stateme
 use tokio::runtime::Handle;
 use tokio::task::block_in_place;
 
-use super::run::{Cell, Column, Sink};
+use super::run::{Answer, Cell, Column, Sink};
 use super::{Access, DbError};
 
 const READING_PRAGMAS: [&str; 10] = [
@@ -61,7 +61,7 @@ impl Sqlite {
         Canceller(self.conn.get_interrupt_handle())
     }
 
-    pub fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
+    pub fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
         block_in_place(|| {
             let runtime = Handle::current();
             let mut statement = self.conn.prepare(sql).map_err(db_error)?;
@@ -98,7 +98,11 @@ impl Sqlite {
             });
             drop(statement);
 
-            Ok((width == 0 && writes).then(|| self.conn.changes()))
+            Ok(Answer {
+                affected: (width == 0 && writes).then(|| self.conn.changes()),
+                may_have_written: writes,
+                hides_stop: false,
+            })
         })
     }
 }

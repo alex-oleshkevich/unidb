@@ -104,6 +104,7 @@ impl ResultPane {
                     End::Complete { affected: None } => format!("{}, {millis}", count(rows)),
                     End::Stopped => format!("first {}, {millis}", count(rows)),
                     End::Cancelled => format!("Stopped, {}", count(rows)),
+                    End::CarriedOut => format!("Carried out, first {}", count(rows)),
                     End::Failed(_) => millis,
                 }
             }

@@ -18,7 +18,7 @@ use tokio_postgres::{
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use super::run::{Cell, Column, Kind, Messages, Sink};
+use super::run::{Answer, Cell, Column, Kind, Messages, Sink};
 use super::{
     Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, KEEPALIVE_AGAIN, KEEPALIVE_TIMES, Password,
     Server, Tls, only_reads, tls,
@@ -176,9 +176,15 @@ impl Postgres {
         self.connection.abort();
     }
 
-    pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
-        if self.access == Access::Write {
-            return self.statement(sql, sink).await;
+    pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
+        let may_have_written = self.access == Access::Write;
+        let answer = |affected| Answer {
+            affected,
+            may_have_written,
+            hides_stop: false,
+        };
+        if may_have_written {
+            return self.statement(sql, sink).await.map(answer);
         }
 
         // The leading ROLLBACK covers a late cancel that hit the closing one.
@@ -190,7 +196,7 @@ impl Postgres {
         let result = self.statement(sql, sink).await;
         let _ = self.client.batch_execute("ROLLBACK").await;
 
-        result
+        result.map(answer)
     }
 
     async fn statement(&self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
@@ -235,7 +241,10 @@ impl Postgres {
         sink: &mut Sink,
     ) -> Result<Option<u64>, DbError> {
         if sink.is_unwanted() {
-            return Err(DbError::new("cancelled"));
+            return Err(DbError {
+                code: Some(SqlState::QUERY_CANCELED.code().to_string()),
+                ..DbError::new("cancelled")
+            });
         }
 
         let droppable = self.access == Access::ReadOnly || only_reads(sql);
@@ -273,6 +282,7 @@ impl Postgres {
                     }
                     let is_cancelled = *sink.cancel_sent.borrow();
                     if !wanted && !was_stopped && droppable && !is_cancelled {
+                        sink.is_dropped = true;
                         self.canceller().cancel().await;
                     }
                 }
@@ -283,11 +293,6 @@ impl Postgres {
                 Err(error) => {
                     // Reading goes on until the server is ready again
                     while stream.next().await.is_some_and(|message| message.is_ok()) {}
-                    // Only the cancel sent above, not an error of the statement's own
-                    let is_dropped = error.code() == Some(&SqlState::QUERY_CANCELED);
-                    if droppable && sink.stopped() && is_dropped {
-                        return Ok(None);
-                    }
                     return Err(db_error(&error, sql));
                 }
             }

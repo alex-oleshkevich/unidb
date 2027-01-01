@@ -10,10 +10,10 @@ use tokio::time::timeout;
 
 use super::MAX_MESSAGE_CHARS;
 use super::bridge::Bridge;
-use super::run::{Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
+use super::run::{Answer, Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
 use super::{
     Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, PING_TIMEOUT, Password, Server, Tls,
-    only_reads, tls,
+    first_word, only_reads, tls,
 };
 
 const BINARY_CHARSET: u16 = 63;
@@ -35,8 +35,6 @@ pub struct Canceller {
 const ENDS_SESSION: [u16; 3] = [1053, 1927, 3169];
 // MariaDB gives the same number to a missing trigger
 const MYSQL_IDLE_TOO_LONG: &str = "4031";
-// What a statement stopped by KILL QUERY answers
-const QUERY_INTERRUPTED: u16 = 1317;
 
 // Never print these options: the driver puts the bytes of the key in their debug form
 fn ssl_opts(server: &Server) -> Result<Option<SslOpts>, DbError> {
@@ -140,7 +138,7 @@ impl MySql {
         matches!(timeout(PING_TIMEOUT, self.conn.ping()).await, Ok(Ok(())))
     }
 
-    pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
+    pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
         let is_mariadb = self.conn.server_version().0 >= 10;
         let mut result = self.statement(sql, sink).await;
         // A statement killed at the limit warns only about being killed
@@ -163,7 +161,12 @@ impl MySql {
                 !is_mariadb && error.code.as_deref() == Some(MYSQL_IDLE_TOO_LONG);
         }
 
-        result
+        result.map(|affected| Answer {
+            affected,
+            may_have_written: self.access == Access::Write,
+            // KILL QUERY only cuts sleep() or benchmark() short when the statement reads no table
+            hides_stop: only_reads(sql) || first_word(sql) == "do",
+        })
     }
 
     async fn statement(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
@@ -218,27 +221,20 @@ impl MySql {
                         && !is_cancelled
                         && let Some(canceller) = canceller.take()
                     {
+                        sink.is_dropped = true;
                         canceller.cancel().await;
                     }
                 }
                 Ok(None) => break,
-                Err(Error::Server(error))
-                    if droppable && sink.stopped() && error.code == QUERY_INTERRUPTED =>
-                {
-                    return Ok(None);
-                }
                 Err(error) => return Err(db_error(error, sql)),
             }
         }
-        match result.drop_result().await {
-            Err(Error::Server(error))
-                if droppable && sink.stopped() && error.code == QUERY_INTERRUPTED =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(db_error(error, sql)),
-            Ok(()) => Ok(None),
-        }
+        result
+            .drop_result()
+            .await
+            .map_err(|error| db_error(error, sql))?;
+
+        Ok(None)
     }
 
     // Read once the rows of a run's last statement are through; the statement is not sent again

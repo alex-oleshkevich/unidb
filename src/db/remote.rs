@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio::task::block_in_place;
 use tokio::time::timeout;
 
-use super::run::{Cell, Column, Row, Sink};
+use super::run::{Answer, Cell, Column, Row, Sink};
 use super::sqlite::authorize;
 use super::{Access, DbError, MAX_RESULT_LONG_BYTES, MAX_VALUE_BYTES, only_reads};
 use crate::ssh::{Tunnel, plain};
@@ -506,7 +506,7 @@ impl Remote {
         matches!(answer, Ok(Ok(Reply::Pong)))
     }
 
-    pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
+    pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
         let canceller = self.canceller();
         self.next_run += 1;
         let (cell, room) = sink.room();
@@ -520,6 +520,11 @@ impl Remote {
         let mut width = None;
         let mut writes = false;
         let mut is_wanted = true;
+        let answer = |affected, writes| Answer {
+            affected,
+            may_have_written: writes,
+            hides_stop: false,
+        };
         loop {
             match self.helper.tag().await? {
                 b'R' => {
@@ -551,9 +556,11 @@ impl Remote {
                         let columns = block_in_place(|| Mirror::new(&tables).columns(sql, names));
                         sink.columns(columns).await;
                     }
-                    Reply::End { affected } => return Ok(affected),
+                    Reply::End { affected } => return Ok(answer(affected, writes)),
                     // It was told to stop
-                    Reply::Failed { .. } if !is_wanted && !writes => return Ok(None),
+                    Reply::Failed { .. } if !is_wanted && !writes => {
+                        return Ok(answer(None, false));
+                    }
                     Reply::Failed {
                         message,
                         code,

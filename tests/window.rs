@@ -3411,3 +3411,61 @@ fn a_question_of_ssh_keeps_the_focus(cx: &mut TestAppContext) {
     opening.with(cx, |window, cx| window.input("select 2", cx));
     assert_eq!(opening.text(cx).as_deref(), Some("select 2"));
 }
+
+const LONG_INSERT: &str = "insert into ran with recursive n(i) as \
+                           (select 1 union all select i + 1 from n limit 60000) \
+                           select i from n returning id";
+
+fn open_at_limit(cx: &mut TestAppContext) -> Opening {
+    let opening = open_writable(cx);
+    let file = opening.root.path().join("till.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("create table ran (id integer)")
+        .unwrap();
+    opening.with(cx, |window, cx| window.input(LONG_INSERT, cx));
+    opening.press("secondary-enter", cx);
+    opening.wait_for("the limit", cx, |window| {
+        !window.find_all_by_label("Load 1,000 more").is_empty()
+    });
+
+    opening
+}
+
+// The history does not say that a write was done before anybody knows.
+// GIVEN an insert that waits at the row limit, and is not in the history yet
+// WHEN the user presses Stop, and the file takes it back
+// THEN the history has it as stopped, and the table is empty
+#[gpui_kit::test]
+fn the_history_waits_for_the_end_of_a_write(cx: &mut TestAppContext) {
+    let opening = open_at_limit(cx);
+    assert!(opening.outcomes().is_empty());
+
+    opening.press("secondary-.", cx);
+
+    wait_until("no history", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes() == [Outcome::Stopped]
+    });
+    let file = rusqlite::Connection::open(opening.root.path().join("till.db")).unwrap();
+    let rows: i64 = file
+        .query_row("select count(*) from ran", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+// A write that waits at the row limit when its tab closes is not called done or stopped.
+// GIVEN an insert that waits at the row limit
+// WHEN its tab is closed
+// THEN the history says that its end is not known
+#[gpui_kit::test]
+fn a_write_in_a_closed_tab_has_no_known_end(cx: &mut TestAppContext) {
+    let opening = open_at_limit(cx);
+
+    opening.press("secondary-w", cx);
+
+    wait_until("no history", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes() == [Outcome::Lost]
+    });
+}

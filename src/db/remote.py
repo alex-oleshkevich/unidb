@@ -288,6 +288,9 @@ class Server:
                 tell({"columns": columns})
                 self.send_rows(cursor, job["cell"], job["room"])
             elif writes:
+                # It is saved by now, and a late cancel must not tell otherwise
+                with self.lock:
+                    self.run_id = None
                 affected = self.db.execute("select changes()").fetchone()[0]
         except OSError:
             raise

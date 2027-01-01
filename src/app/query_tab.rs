@@ -49,6 +49,7 @@ use super::{CopyCell, RunAll, RunCurrent, RunStatement, Runtime, SaveQuery};
 use crate::completion::{matched, table_fix};
 use crate::db::{
     Access, DbError, End, Engine, Event, Limits, LongValues, MAX_RESULT_LONG_BYTES, Session,
+    only_reads,
 };
 use crate::export::{Format, Options};
 use crate::files::{self, OnDisk};
@@ -1153,10 +1154,14 @@ impl QueryTab {
 
     // For a tab that lets go of its query: the end of it is never told
     fn record_running(&mut self, cx: &mut App) {
-        let is_sent = |pane: &&ResultPane| matches!(pane.state, RunState::Running { .. });
-        let running = self.results.iter().find(is_sent);
-        let millis = running.map_or(0, |pane| elapsed(&pane.state));
-        self.record(Outcome::Stopped, millis, cx);
+        let sent = self.results.iter().find_map(|pane| match pane.state {
+            RunState::Running { .. } => Some((Outcome::Stopped, elapsed(&pane.state))),
+            // A write that waited there: a short one is saved and a long one is not
+            RunState::AtLimit { millis } => Some((Outcome::Lost, millis)),
+            _ => None,
+        });
+        let (outcome, millis) = sent.unwrap_or((Outcome::Stopped, 0));
+        self.record(outcome, millis, cx);
     }
 
     fn begin(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1208,7 +1213,10 @@ impl QueryTab {
             Event::LimitReached => {
                 let millis = elapsed(&pane.state);
                 pane.state = RunState::AtLimit { millis };
-                self.record(Outcome::Done, millis, cx);
+                // Nobody knows yet whether a write will be saved
+                if self.access == Access::ReadOnly || only_reads(&pane.statement.sql) {
+                    self.record(Outcome::Done, millis, cx);
+                }
                 self.refresh_output(window, cx);
             }
             Event::Messages(messages) => pane.messages.extend(messages),
@@ -1230,7 +1238,7 @@ impl QueryTab {
         };
         match &end {
             End::Failed(error) => self.recheck(Heard::of(error), window, cx),
-            End::Complete { .. } | End::Stopped if self.is_last(index) => {
+            End::Complete { .. } | End::Stopped | End::CarriedOut if self.is_last(index) => {
                 self.recheck(Heard::Answer, window, cx);
             }
             // It can be cancelled before it is sent
@@ -1244,7 +1252,7 @@ impl QueryTab {
             .update(cx, |grid, _| grid.delegate_mut().is_done = true);
         let millis = elapsed(&pane.state);
         let outcome = match &end {
-            End::Complete { .. } | End::Stopped => Outcome::Done,
+            End::Complete { .. } | End::Stopped | End::CarriedOut => Outcome::Done,
             End::Cancelled => Outcome::Stopped,
             End::Failed(error) if was_sent && error.connection_lost => Outcome::Lost,
             End::Failed(_) => Outcome::Failed,
