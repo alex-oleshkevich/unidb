@@ -2351,6 +2351,7 @@ impl Shell {
         }
 
         if self.holds_settings(cx) {
+            self.ask_waiting(window, cx);
             return false;
         }
         let waiters = [self.saves.wait(), cx.global::<Preferences>().saves.wait()];
@@ -2442,6 +2443,7 @@ impl Shell {
                 if let Some(failure) = landed.failure {
                     window.activate_window();
                     this.show(failure, cx);
+                    this.ask_waiting(window, cx);
                     return;
                 }
                 let closes = if landed.has_scratchpad && landed.has_layout {
