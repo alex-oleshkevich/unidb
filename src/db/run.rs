@@ -119,7 +119,17 @@ pub enum End {
     Complete { affected: Option<u64> },
     Stopped,
     Cancelled,
+    // Stop came when the server had carried the statement out; not all of its rows were read
+    CarriedOut,
     Failed(DbError),
+}
+
+// What the server answered to a statement that it did not refuse
+pub(super) struct Answer {
+    pub affected: Option<u64>,
+    pub may_have_written: bool,
+    // Broken off, although the server called it a success
+    pub is_cut: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -274,8 +284,12 @@ impl Run {
 }
 
 pub(super) struct Sink {
+    // By the user, the timeout or the end of the session; the server may not know yet
+    pub stop_asked: watch::Sender<bool>,
     pub cancel_sent: watch::Sender<bool>,
     pub leaving: Leaving,
+    // The driver has cancelled the rest of a read at the row limit
+    pub is_dropped: bool,
     cell_bytes: usize,
     long: LongValues,
     events: mpsc::Sender<Event>,
@@ -313,8 +327,10 @@ pub(super) fn channel(
     };
     let sink = Sink {
         cell_bytes,
+        stop_asked: watch::Sender::new(false),
         cancel_sent: watch::Sender::new(false),
         leaving,
+        is_dropped: false,
         long,
         events,
         more: wait_more,

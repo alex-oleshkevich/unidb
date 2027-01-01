@@ -945,3 +945,40 @@ async fn lists_a_folder() {
     let error = remote_folder(&tunnel, "/nowhere").await.err().unwrap();
     assert!(!error.connection_lost, "{error:?}");
 }
+
+// What a stopped write says is what happened to the file on the server.
+// GIVEN a tab with a temporary table, and inserts of 3,000 and 300,000 rows with a limit of 500
+// WHEN each is stopped at the limit
+// THEN it ends as carried out when its rows are there, and as cancelled when none is
+// AND the temporary table can still be read
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_stopped_write_tells_what_was_saved() {
+    let lab = Lab::new();
+    let path = put_shop(&lab, &lab.bastion);
+    let tunnel = reach(&lab, &lab.bastion).await;
+    let session = open(&tunnel, &path, Access::Write).await.unwrap();
+    all(&session, "create temp table mine as select 7 as n").await;
+
+    for rows in [3_000, 300_000] {
+        let table = format!("made_{rows}");
+        all(&session, &format!("create table {table} (n integer)")).await;
+        let insert = format!(
+            "insert into {table} with recursive n(i) as \
+             (select 1 union all select i + 1 from n limit {rows}) select i from n returning n"
+        );
+        let mut run = session.run(insert, 500);
+        assert_eq!(to_limit(&mut run).await, 500);
+        run.cancel();
+        let end = finish(&mut run).await.end;
+
+        let count = format!("select count(*), (select n from mine) from {table}");
+        let saved = match end {
+            Some(End::CarriedOut) => rows.to_string(),
+            Some(End::Cancelled) => "0".to_string(),
+            end => panic!("{rows}: {end:?}"),
+        };
+        let seen = all(&session, &count).await;
+        assert_eq!(seen.texts(), [[saved.as_str(), "7"]], "{rows}: {end:?}");
+    }
+}

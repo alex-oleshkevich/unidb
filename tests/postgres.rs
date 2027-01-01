@@ -467,3 +467,63 @@ async fn a_timeout_stops_the_statement() {
     let left = all(&session, "select count(*) from late").await;
     assert_eq!(left.texts(), [["0"]]);
 }
+
+// Stop at the row limit does not hide that the server has saved a write.
+// GIVEN a tab with a temporary table, and an insert of 60,000 rows that waits at the limit of 500
+// WHEN it is stopped
+// THEN it ends as carried out, and the 60,000 rows are there
+// AND the temporary table can still be read
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_saved_write_is_not_called_stopped() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    all(&session, "create temp table mine as select 7 as n").await;
+    all(&session, "create temp table saved (n int)").await;
+    let mut run = session.run(
+        "insert into saved select i from generate_series(1, 60000) i returning n",
+        500,
+    );
+    assert_eq!(to_limit(&mut run).await, 500);
+
+    run.cancel();
+
+    assert_eq!(finish(&mut run).await.end, Some(End::CarriedOut));
+    let seen = all(&session, "select count(*), (select n from mine) from saved").await;
+    assert_eq!(seen.texts(), [["60000", "7"]]);
+}
+
+// A write that the server broke off is stopped, and one that failed by itself says why.
+// GIVEN an insert that sleeps after each row, and one that divides by zero once Stop is pressed
+// WHEN each is stopped
+// THEN the first ends as cancelled and the second with the error of the server
+// AND the table is empty
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn tells_a_stopped_write_from_a_failed_one() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    all(&session, "create temp table saved (n int)").await;
+    all(
+        &session,
+        "create function pg_temp.fails() returns int language plpgsql as $$ begin \
+         perform pg_sleep(60); return 1; exception when query_canceled then return 1 / 0; end $$",
+    )
+    .await;
+
+    let sleeps = "insert into saved select i from generate_series(1, 9) i, pg_sleep(60)";
+    for (sql, code) in [
+        (sleeps, None),
+        ("insert into saved select pg_temp.fails()", Some("22012")),
+    ] {
+        let mut run = session.run(sql, 10);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        run.cancel();
+        let seen = finish(&mut run).await;
+        match code {
+            None => assert_eq!(seen.end, Some(End::Cancelled)),
+            Some(_) => assert_eq!(seen.error().code.as_deref(), code),
+        }
+    }
+
+    let seen = all(&session, "select count(*) from saved").await;
+    assert_eq!(seen.texts(), [["0"]]);
+}

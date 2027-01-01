@@ -2281,7 +2281,7 @@ fn a_timeout_does_not_end_offline(cx: &mut TestAppContext) {
     opening.press("secondary-enter", cx);
     wait_until("it was not stopped", || {
         opening.with(cx, |_, _| {});
-        opening.outcomes() == [Outcome::Failed, Outcome::Done]
+        opening.outcomes() == [Outcome::TimedOut, Outcome::Done]
     });
 
     let started = Instant::now();
@@ -3293,8 +3293,11 @@ fn a_file_on_a_server_opens_or_is_copied(cx: &mut TestAppContext) {
         click_at(window, up, MouseButton::Left, cx);
     });
     let name = folders[0].trim_start_matches("/tmp/");
-    wait_until("no folder", || opening.sees(name, cx));
+    // The folder is shared with the other tests, and only the rows in view are drawn
+    let above = format!("{}:/tmp/", lab.bastion);
+    wait_until("not above", || opening.sees(&above, cx));
     opening.with(cx, |window, cx| window.input(name, cx));
+    wait_until("no folder", || opening.sees(name, cx));
     opening.press("enter", cx);
     wait_until("not back", || opening.sees("shop.db", cx));
     opening.with(cx, |window, cx| window.input("shop", cx));
@@ -3410,4 +3413,73 @@ fn a_question_of_ssh_keeps_the_focus(cx: &mut TestAppContext) {
     wait_until("not online", || opening.is_online(cx));
     opening.with(cx, |window, cx| window.input("select 2", cx));
     assert_eq!(opening.text(cx).as_deref(), Some("select 2"));
+}
+
+const LONG_INSERT: &str = "insert into ran with recursive n(i) as \
+                           (select 1 union all select i + 1 from n limit 60000) \
+                           select i from n returning id";
+
+fn open_at_limit(cx: &mut TestAppContext) -> Opening {
+    let opening = open_writable(cx);
+    let file = opening.root.path().join("till.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("create table ran (id integer)")
+        .unwrap();
+    opening.with(cx, |window, cx| window.input(LONG_INSERT, cx));
+    opening.press("secondary-enter", cx);
+    opening.wait_for("the limit", cx, |window| {
+        !window.find_all_by_label("Load 1,000 more").is_empty()
+    });
+
+    opening
+}
+
+// The history does not say that a write was done before anybody knows.
+// GIVEN an insert that waits at the row limit, and is not in the history yet
+// WHEN the user presses Stop, and the file takes it back
+// THEN the history has it as stopped, and the table is empty
+#[gpui_kit::test]
+fn the_history_waits_for_the_end_of_a_write(cx: &mut TestAppContext) {
+    let opening = open_at_limit(cx);
+    assert!(opening.outcomes().is_empty());
+
+    opening.press("secondary-.", cx);
+
+    wait_until("no history", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes() == [Outcome::Stopped]
+    });
+    let file = rusqlite::Connection::open(opening.root.path().join("till.db")).unwrap();
+    let rows: i64 = file
+        .query_row("select count(*) from ran", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+// A write that is let go at the row limit is in the history, and as nobody knows its end.
+// GIVEN an insert that waits at the row limit
+// WHEN the user runs it again, and then closes the tab and its text
+// THEN the history has both, each with an end that is not known
+#[gpui_kit::test]
+fn a_write_that_was_let_go_has_no_known_end(cx: &mut TestAppContext) {
+    let opening = open_at_limit(cx);
+
+    opening.press("secondary-enter", cx);
+    wait_until("the first is not in the history", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes() == [Outcome::Unknown]
+    });
+    opening.wait_for("the limit", cx, |window| {
+        !window.find_all_by_label("Load 1,000 more").is_empty()
+    });
+    opening.press("secondary-w", cx);
+    opening.with(cx, |window, cx| {
+        window.click(ElementId::from(("prompt-answer", 1usize)), cx);
+    });
+
+    wait_until("the second is not in the history", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes() == [Outcome::Unknown, Outcome::Unknown]
+    });
 }
