@@ -2050,13 +2050,15 @@ fn a_hidden_column_leaves_the_marked_cells(cx: &mut TestAppContext) {
     assert_eq!(copied, "1\n2\n");
 }
 
-// Alt+Down moves a column in Order columns.
-// GIVEN a table with the columns id and note, and Order columns with id selected
-// WHEN Alt+Down, Alt+Up, Alt+Down and Enter are pressed, and all cells are copied
-// THEN note comes before id
+// Alt+Down and Alt+Up move a column in Order columns.
+// GIVEN a table with the columns id, note and more, and Order columns with id selected
+// WHEN Alt+Down, Alt+Down, Alt+Up and Enter are pressed, and all cells are copied
+// THEN id is between note and more
 #[gpui_kit::test]
-fn alt_down_moves_a_column(cx: &mut TestAppContext) {
-    let opening = open_table(ORDERS, cx);
+fn alt_down_and_up_move_a_column(cx: &mut TestAppContext) {
+    let script = "create table orders (id integer primary key, note text, more text);
+                  insert into orders values (1, 'first', 'a')";
+    let opening = open_table(script, cx);
     opening.wait_for("rows", cx, |window| {
         !window.find_all_by_label("first").is_empty()
     });
@@ -2064,8 +2066,8 @@ fn alt_down_moves_a_column(cx: &mut TestAppContext) {
         window.dispatch_action(Box::new(app::OrderColumns), cx)
     });
     opening.press("alt-down", cx);
-    opening.press("alt-up", cx);
     opening.press("alt-down", cx);
+    opening.press("alt-up", cx);
     opening.press("enter", cx);
     opening.press("secondary-a", cx);
     opening.press("secondary-c", cx);
@@ -2079,7 +2081,7 @@ fn alt_down_moves_a_column(cx: &mut TestAppContext) {
         assert!(started.elapsed() < PATIENCE, "nothing was copied");
         thread::sleep(Duration::from_millis(10));
     };
-    assert_eq!(copied, "first\t1\n\t2\nthird\t3\n");
+    assert_eq!(copied, "first\t1\ta\n");
 }
 
 // A pinned column does not bring others between the ends of the marked cells.
