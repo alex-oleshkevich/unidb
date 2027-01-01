@@ -169,11 +169,17 @@ async fn a_late_cancel_spares_the_next_statement_of_mysql() {
             Ends::RowLimit,
         ),
     ] {
+        // With a FLOAT the warnings of the prepare are read too, as a part of the statement
+        let watched: &'static [&'static str] = if sql.contains("float") {
+            &["'next'"]
+        } else {
+            &["SHOW WARNINGS", "'next'"]
+        };
         next_runs_whole(
             &address,
             sql,
             ends,
-            &["SHOW WARNINGS", "'next'"],
+            watched,
             ("select 'next', sleep(0.5)", &["next", "0"]),
         )
         .await;

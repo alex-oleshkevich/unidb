@@ -123,11 +123,13 @@ fn grouped_number(text: &str) -> String {
 // The fewest digits that read as the same number, in the form MySQL writes them
 pub fn shortest<T: fmt::Display + fmt::LowerExp>(number: T) -> String {
     let scientific = format!("{number:e}");
-    let power = scientific
-        .split_once('e')
-        .and_then(|(_, power)| power.parse::<i32>().ok());
+    let (digits, power) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let power = power.parse::<i32>().unwrap_or_default();
+    let digits = digits.bytes().filter(u8::is_ascii_digit).count();
 
-    if power.is_some_and(|power| PLAIN_POWERS.contains(&power)) {
+    // A long number with a fraction stays plain too
+    let has_fraction = power >= 0 && digits > power as usize + 1;
+    if PLAIN_POWERS.contains(&power) || has_fraction {
         number.to_string()
     } else {
         scientific

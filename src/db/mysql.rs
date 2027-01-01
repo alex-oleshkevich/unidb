@@ -1,8 +1,7 @@
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::{Protocol, Queryable as _};
 use mysql_async::{
-    ClientIdentity, Conn, DriverError, Error, Opts, OptsBuilder, QueryResult, SslOpts, Statement,
-    Value,
+    ClientIdentity, Conn, Error, Opts, OptsBuilder, QueryResult, SslOpts, Statement, Value,
 };
 use mysql_common::named_params::ParsedNamedParams;
 use secrecy::ExposeSecret as _;
@@ -28,13 +27,19 @@ const BINARY_CHARSET: u16 = 63;
 const ANY_DECIMALS: u8 = 31;
 // No type is wider, and a hostile server names any width
 const MAX_DISPLAY_WIDTH: usize = 255;
-const INTERRUPTED: u16 = 1317;
 
 pub struct MySql {
     conn: Conn,
     server_id: String,
     access: Access,
     bridge: Option<Arc<Bridge>>,
+}
+
+// What a read-only connection asks the server before it sends a statement
+#[derive(Default)]
+struct Prepared {
+    statement: Option<Statement>,
+    warnings: Vec<String>,
 }
 
 pub struct Canceller {
@@ -211,15 +216,17 @@ impl MySql {
 
     pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
         let is_mariadb = self.conn.server_version().0 >= 10;
-        let mut prepared = None;
+        let mut prepared = Prepared::default();
         let mut result = self.statement(sql, &mut prepared, sink).await;
         let may_send = sink.settle().await;
         // A statement killed at the limit warns only about being killed
         let was_killed = sink.stopped() && (self.access == Access::ReadOnly || only_reads(sql));
         let warned = self.conn.get_warnings();
-        if may_send && result.is_ok() && !was_killed && warned > 0 {
+        if may_send && result.is_ok() && !was_killed {
             // SHOW WARNINGS would change what the next statement sees, as in ROW_COUNT()
-            let messages = if sink.is_closed() {
+            let later = if warned == 0 {
+                Vec::new()
+            } else if sink.is_closed() {
                 let noun = if warned == 1 { "warning" } else { "warnings" };
                 vec![format!(
                     "{warned} {noun}, not read: another statement follows"
@@ -227,11 +234,14 @@ impl MySql {
             } else {
                 self.warnings().await
             };
+            let mut messages = prepared.warnings;
+            messages.retain(|message| !later.contains(message));
+            messages.extend(later);
             sink.messages(messages).await;
         }
         // Without an answer to a cancel the session ends here anyway
-        if let Some(prepared) = prepared.filter(|_| may_send) {
-            let _ = self.conn.close(prepared).await;
+        if let Some(statement) = prepared.statement.filter(|_| may_send) {
+            let _ = self.conn.close(statement).await;
         }
         if let Err(error) = &mut result {
             error.connection_lost |=
@@ -244,22 +254,19 @@ impl MySql {
     async fn statement(
         &mut self,
         sql: &str,
-        prepared: &mut Option<Statement>,
+        prepared: &mut Prepared,
         sink: &mut Sink,
     ) -> Result<Answer, DbError> {
-        match self.access {
-            Access::ReadOnly => self.guard(sql, prepared).await?,
-            Access::Write => *prepared = self.prepare(sql).await?,
+        // Not where it can write: on MariaDB a prepare already runs some of the functions, and a
+        // deadlock in it would end the transaction before the statement
+        if self.access == Access::ReadOnly {
+            self.guard(sql, prepared).await?;
         }
 
         let access = self.access;
         // A prepared statement sends a FLOAT as it is stored, and a plain one six digits of it
-        let exact = prepared.as_ref().filter(|prepared| {
-            prepared.columns().iter().any(is_rounded_as_text)
-                && prepared.num_params() == 0
-                && is_sent_as_written(sql)
-        });
-        if let Some(exact) = exact {
+        let exact = prepared.statement.as_ref();
+        if let Some(exact) = exact.filter(|statement| has_exact(statement, sql)) {
             let result = self
                 .conn
                 .exec_iter(exact, ())
@@ -274,23 +281,6 @@ impl MySql {
             .map_err(|error| db_error(error, sql))?;
 
         read(result, sql, access, false, sink).await
-    }
-
-    // None for what the server does not prepare: it then says itself what is wrong, if anything
-    async fn prepare(&mut self, sql: &str) -> Result<Option<Statement>, DbError> {
-        let gives_rows = ["select", "table", "values", "with"].contains(&first_word(sql).as_str());
-        // A prepare counts its own warnings, and @@warning_count has to tell those before it
-        let text = sql.to_ascii_lowercase();
-        if !gives_rows || text.contains("warning_count") || text.contains("error_count") {
-            return Ok(None);
-        }
-
-        match self.conn.prep(sql).await {
-            Ok(prepared) => Ok(Some(prepared)),
-            Err(Error::Server(server)) if server.code != INTERRUPTED => Ok(None),
-            Err(Error::Driver(DriverError::MixedParams)) => Ok(None),
-            Err(error) => Err(db_error(error, sql)),
-        }
     }
 
     // Read once the rows of a run's last statement are through; the statement is not sent again
@@ -333,10 +323,14 @@ impl MySql {
         Ok(())
     }
 
-    async fn guard(&mut self, sql: &str, prepared: &mut Option<Statement>) -> Result<(), DbError> {
+    async fn guard(&mut self, sql: &str, prepared: &mut Prepared) -> Result<(), DbError> {
+        // On MariaDB a prepare runs some of the functions, and one of them may write
+        self.forbid_writes().await?;
         // The driver always allows several statements in one text; a prepare on the server does not
         let statement = self.conn.prep(sql).await;
-        *prepared = Some(statement.map_err(|error| db_error(error, sql))?);
+        let statement = statement.map_err(|error| db_error(error, sql))?;
+        let is_exact = has_exact(&statement, sql);
+        prepared.statement = Some(statement);
 
         // After the prepare, so that a mistake in the words is told by the server
         if !is_reading(sql) {
@@ -349,18 +343,25 @@ impl MySql {
             });
         }
 
-        // With completion_type=1 a plain ROLLBACK opens the next transaction, one that can write
-        for step in [
-            "ROLLBACK AND NO CHAIN NO RELEASE",
-            "SET SESSION TRANSACTION READ ONLY",
-        ] {
-            self.conn
-                .query_drop(step)
+        // MySQL does not repeat them when the prepared statement runs
+        if is_exact {
+            let mut messages = Messages::default();
+            self.read_warnings(0, &mut messages)
                 .await
                 .map_err(|error| db_error(error, ""))?;
+            prepared.warnings = messages.take();
         }
 
-        Ok(())
+        // Once more, for such a function can also lift the mode
+        self.forbid_writes().await
+    }
+
+    // With completion_type=1 a plain ROLLBACK opens the next transaction, one that can write
+    async fn forbid_writes(&mut self) -> Result<(), DbError> {
+        self.conn
+            .query_drop("ROLLBACK AND NO CHAIN NO RELEASE; SET SESSION TRANSACTION READ ONLY")
+            .await
+            .map_err(|error| db_error(error, ""))
     }
 }
 
@@ -428,6 +429,12 @@ async fn read<P: Protocol>(
         .map_err(|error| db_error(error, sql))?;
 
     Ok(answer)
+}
+
+fn has_exact(statement: &Statement, sql: &str) -> bool {
+    statement.columns().iter().any(is_rounded_as_text)
+        && statement.num_params() == 0
+        && is_sent_as_written(sql)
 }
 
 // The driver prepares another text when it takes a part of this one, as :name, for a parameter
@@ -525,9 +532,7 @@ fn printed(value: Value, column: &mysql_async::Column) -> Option<Vec<u8>> {
         Value::Int(number) => number.to_string(),
         Value::UInt(number) => number.to_string(),
         Value::Float(number) => float(number, decimals),
-        Value::Double(number) if decimals < ANY_DECIMALS => {
-            format!("{number:.*}", usize::from(decimals))
-        }
+        Value::Double(number) if decimals < ANY_DECIMALS => fixed(number, decimals),
         Value::Double(number) => shortest(number),
         Value::Date(year, month, day, hour, minute, second, micros) => {
             let date = format!("{year:04}-{month:02}-{day:02}");
@@ -540,7 +545,7 @@ fn printed(value: Value, column: &mysql_async::Column) -> Option<Vec<u8>> {
         }
         Value::Time(is_negative, days, hours, minutes, seconds, micros) => {
             let sign = if is_negative { "-" } else { "" };
-            let hours = days * 24 + u32::from(hours);
+            let hours = u64::from(days) * 24 + u64::from(hours);
             let fraction = fraction(micros, decimals);
             format!("{sign}{hours:02}:{minutes:02}:{seconds:02}{fraction}")
         }
@@ -562,13 +567,28 @@ fn float(number: f32, decimals: u8) -> String {
         text.parse::<f64>()
             .is_ok_and(|read| read as f32 == number && read.abs() <= f64::from(f32::MAX))
     };
-    let fixed = (decimals < ANY_DECIMALS).then(|| format!("{number:.*}", usize::from(decimals)));
+    let fixed = (decimals < ANY_DECIMALS).then(|| fixed(f64::from(number), decimals));
 
     fixed
         .into_iter()
         .chain([shortest(number)])
         .find(is_same)
         .unwrap_or_else(|| shortest(f64::from(number)))
+}
+
+// Zeros follow the last digit that tells the number from the next one
+fn fixed(number: f64, decimals: u8) -> String {
+    let short = number.to_string();
+    let (whole, part) = short.split_once('.').unwrap_or((&short, ""));
+    let decimals = usize::from(decimals);
+
+    if part.len() > decimals {
+        format!("{number:.decimals$}")
+    } else if decimals == 0 {
+        short
+    } else {
+        format!("{whole}.{part:0<decimals$}")
+    }
 }
 
 fn fraction(micros: u32, decimals: u8) -> String {
