@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context as _, Result, bail};
 use atomic_write_file::AtomicWriteFile;
+use nix::libc::ENOTSUP;
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
@@ -379,13 +380,9 @@ impl Project {
             // Another program can take the name at any moment, so the system decides who is first
             match file.persist_noclobber(&path) {
                 Ok(_) => Ok(()),
-                Err(refused) => match refused.error.kind() {
-                    // Some file systems, exFAT for one, can not do both in one step
-                    ErrorKind::Unsupported
-                    | ErrorKind::InvalidInput
-                    | ErrorKind::PermissionDenied => write_new(&path, text),
-                    _ => Err(refused.error),
-                },
+                // Some file systems, exFAT for one, can not do both in one step
+                Err(refused) if is_unsupported(&refused.error) => write_new(&path, text),
+                Err(refused) => Err(refused.error),
             }
         };
         match save() {
@@ -503,6 +500,15 @@ impl Project {
 
         Ok(())
     }
+}
+
+// macOS has a code of its own for it
+fn is_unsupported(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(ENOTSUP)
+        || matches!(
+            error.kind(),
+            ErrorKind::Unsupported | ErrorKind::InvalidInput | ErrorKind::PermissionDenied
+        )
 }
 
 fn write_new(path: &Path, text: &str) -> std::io::Result<()> {

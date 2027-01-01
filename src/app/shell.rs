@@ -2371,11 +2371,18 @@ impl Shell {
                 };
                 landed = (&mut landing).now_or_never();
                 if closes && landed.is_none() {
-                    this.update_in(cx, |_, window, cx| {
+                    this.update_in(cx, |this, window, cx| {
+                        // Typed while the window waited
+                        let tabs = this.tabs.clone();
+                        let scratchpad = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
+                        let layout = this.write_layout(cx);
                         // Another window would read what is not written yet, and write before it
                         let claim = windows::claim(window.window_handle().window_id(), cx);
                         cx.spawn(async move |_, _| {
                             landing.await;
+                            for written in [scratchpad, layout].into_iter().flatten() {
+                                written.await;
+                            }
                             drop(claim);
                         })
                         .detach();
