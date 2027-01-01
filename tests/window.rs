@@ -2603,7 +2603,10 @@ fn a_stop_without_an_answer_tells_of_the_closed_session(cx: &mut TestAppContext)
     opening.with(cx, |window, cx| window.input("select pg_sleep(2)", cx));
     opening.press("secondary-enter", cx);
     wait_until("no way to stop", || opening.sees("Stop", cx));
-    wait_until("the statement is not sent", || way.sleeps() > 0);
+    wait_until("the statement is not sent", || {
+        opening.with(cx, |_, _| {});
+        way.sleeps() > 0
+    });
 
     opening.with(cx, |window, cx| window.click("stop", cx));
 
