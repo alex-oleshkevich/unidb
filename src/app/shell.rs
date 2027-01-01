@@ -2368,6 +2368,12 @@ impl Shell {
         .detach();
     }
 
+    // Closing this window would drop a value typed in the settings, which is now on the screen
+    fn holds_settings(&self, cx: &mut App) -> bool {
+        let closes = (!windows::is_last(cx)).then_some(&self.settings);
+        settings_window::hold(closes, cx)
+    }
+
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.may_close_after(Agreed::default(), window, cx)
     }
@@ -2378,11 +2384,19 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_closing || self.ask_export(window, cx) {
+        if self.is_closing {
             return false;
         }
 
-        settings_window::save_fields(cx);
+        // Before anything is asked: a yes stops an export, and the window must then go
+        if self.holds_settings(cx) {
+            self.ask_waiting(window, cx);
+            return false;
+        }
+        if self.ask_export(window, cx) {
+            return false;
+        }
+
         let waiters = [self.saves.wait(), cx.global::<Preferences>().saves.wait()];
         let tabs = self.tabs.clone();
         let scratchpad = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
@@ -2433,6 +2447,13 @@ impl Shell {
                 landed = (&mut landing).now_or_never();
                 if closes && landed.is_none() {
                     this.update_in(cx, |this, window, cx| {
+                        if this.holds_settings(cx) {
+                            // Dropped, the writes under way would be cancelled
+                            landing.detach();
+                            this.is_closing = false;
+                            this.ask_waiting(window, cx);
+                            return;
+                        }
                         // Typed while the window waited
                         let tabs = this.tabs.clone();
                         let scratchpad = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
@@ -2473,6 +2494,7 @@ impl Shell {
                 if let Some(failure) = landed.failure {
                     window.activate_window();
                     this.show(failure, cx);
+                    this.ask_waiting(window, cx);
                     return;
                 }
                 let closes = if landed.has_scratchpad && landed.has_layout {
@@ -2563,7 +2585,8 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let closes = answer.await == Some(0);
             this.update_in(cx, |this, window, cx| {
-                if !closes {
+                // The settings can be typed in while the question is up
+                if !closes || this.holds_settings(cx) {
                     this.ask_waiting(window, cx);
                     return;
                 }
@@ -2628,7 +2651,7 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             this.update_in(cx, |this, window, cx| {
-                if answer != Ok(0) {
+                if answer != Ok(0) || this.holds_settings(cx) {
                     this.ask_waiting(window, cx);
                 } else if !this.ask_export(window, cx) {
                     // A path can be chosen in the system's dialog while this question is up
