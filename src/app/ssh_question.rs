@@ -71,7 +71,7 @@ impl SshQuestion {
             .text
             .lines()
             .filter(|line| !line.trim().is_empty() && !line.contains("(yes/no"))
-            .map(|line| visible(&line.trim_end().replace('\t', "    ")).into())
+            .map(|line| visible(&line.trim_end_matches([' ', '\r']).replace('\t', "    ")).into())
             .collect();
 
         Self {

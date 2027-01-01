@@ -1717,7 +1717,7 @@ impl QueryTab {
         let label = if current.is_empty() {
             "No database".to_string()
         } else {
-            current.clone()
+            visible(&current)
         };
         let names = catalog.schemas();
         let tab = cx.weak_entity();
@@ -1727,7 +1727,7 @@ impl QueryTab {
                 names.iter().fold(menu.scrollable(true), |menu, name| {
                     let tab = tab.clone();
                     let schema = name.clone();
-                    menu.item(menu_item(name.clone()).checked(*name == current).on_click(
+                    menu.item(menu_item(visible(name)).checked(*name == current).on_click(
                         move |_, window, cx| {
                             tab.update(cx, |tab, cx| tab.choose_schema(schema.clone(), window, cx))
                                 .ok();

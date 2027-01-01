@@ -1,5 +1,8 @@
 // What a person decides by, written so that two texts that differ do not look alike
 
+use std::collections::HashSet;
+use std::ops::Range;
+
 use icu_properties::props::{
     CanonicalCombiningClass, DefaultIgnorableCodePoint, GeneralCategory, JoiningType,
     PrependedConcatenationMark,
@@ -20,13 +23,40 @@ enum Piece<'a> {
 }
 
 pub fn visible(text: &str) -> String {
-    joined(&pieces(text))
+    // Most text is plain ASCII, and titles are written on every frame
+    let is_plain = text.len() <= MAX_CHARS
+        && text.bytes().all(|byte| matches!(byte, b' '..=b'~'))
+        && !text.starts_with(' ')
+        && !text.ends_with(' ');
+    if is_plain {
+        return text.to_string();
+    }
+
+    joined(&pieces(text, false))
+}
+
+// The two values of a thing that changed, which the user tells apart. No joiner and no emoji is
+// taken on trust: where a script allows one, the font can still draw nothing for it
+pub fn changed(before: &str, after: &str) -> (String, String) {
+    // Where a line wraps, a space is not seen either
+    let spaceless = |text: &str| text.replace(' ', "");
+    let by_spaces = before != after && spaceless(before) == spaceless(after);
+    let strict = |text| {
+        let shown = joined(&pieces(text, true));
+        if by_spaces {
+            shown.replace(' ', "⟨U+0020⟩")
+        } else {
+            shown
+        }
+    };
+
+    (strict(before), strict(after))
 }
 
 // The middle goes: a path tells where it is at the start and what it is at the end.
 // Never a middle with a mark in it, which is all that may tell two values apart
 pub fn short(text: &str, max: usize) -> String {
-    let pieces = pieces(text);
+    let pieces = pieces(text, false);
     let half = max / 2;
     let is_cut = pieces.len() > max
         && !pieces[half..pieces.len() - half]
@@ -44,41 +74,65 @@ pub fn short(text: &str, max: usize) -> String {
 }
 
 fn joined(pieces: &[Piece]) -> String {
-    pieces
-        .iter()
-        .map(|piece| match piece {
-            Piece::Text(text) => (*text).to_string(),
-            Piece::Mark(next) => format!("⟨U+{:04X}⟩", u32::from(*next)),
-        })
-        .collect()
+    let mut shown = String::new();
+    for piece in pieces {
+        match piece {
+            Piece::Text(text) => shown.push_str(text),
+            Piece::Mark(next) => shown.push_str(&format!("⟨U+{:04X}⟩", u32::from(*next))),
+        }
+    }
+
+    shown
 }
 
-// A piece is what is drawn as one: a character, a whole emoji, or the mark of a hidden character
-fn pieces(text: &str) -> Vec<Piece<'_>> {
-    let end = text
-        .char_indices()
-        .nth(MAX_CHARS)
-        .map_or(text.len(), |(at, _)| at);
-    let (text, is_longer) = (&text[..end], end < text.len());
+// A piece is what is drawn as one: a character, a whole emoji, or the mark of a hidden character.
+// Of a text that is too long, both ends are read
+fn pieces(text: &str, is_strict: bool) -> Vec<Piece<'_>> {
     // A space at an end is not seen
     let first = text.len() - text.trim_start_matches(' ').len();
     let last = text.trim_end_matches(' ').len();
+    let edges = (first, last);
 
     let mut pieces = Vec::new();
-    let mut previous = None;
+    if text.char_indices().nth(MAX_CHARS).is_none() {
+        read(text, 0..text.len(), edges, is_strict, &mut pieces);
+        return pieces;
+    }
+
+    let at = |found: Option<(usize, char)>| found.map_or(0, |(at, _)| at);
+    let head = at(text.char_indices().nth(MAX_CHARS / 2));
+    let tail = at(text.char_indices().nth_back(MAX_CHARS / 2));
+    read(text, 0..head, edges, is_strict, &mut pieces);
+    pieces.push(Piece::Text("…"));
+    read(text, tail..text.len(), edges, is_strict, &mut pieces);
+
+    pieces
+}
+
+fn read<'a>(
+    text: &'a str,
+    part: Range<usize>,
+    (first, last): (usize, usize),
+    is_strict: bool,
+    pieces: &mut Vec<Piece<'a>>,
+) {
     // A combining mark without something to stand on is drawn on the words around it
     let mut has_base = false;
-    for (at, cluster) in text.grapheme_indices(true) {
+    for (at, cluster) in text[part.clone()].grapheme_indices(true) {
         // Only the whole form: a joiner of a shorter one changes nothing on the screen
-        if emojis::get(cluster).is_some_and(|emoji| emoji.as_str() == cluster) {
+        let is_emoji =
+            !is_strict && emojis::get(cluster).is_some_and(|emoji| emoji.as_str() == cluster);
+        if is_emoji {
             pieces.push(Piece::Text(cluster));
-            previous = cluster.chars().next_back();
             has_base = true;
             continue;
         }
 
+        // The second of two equal marks is drawn over the first
+        let mut marks = HashSet::new();
         for (inside, next) in cluster.char_indices() {
-            let place = at + inside;
+            let place = part.start + at + inside;
+            let end = place + next.len_utf8();
             let is_end_space = next == ' ' && (place < first || place >= last);
             let category = CodePointMapData::<GeneralCategory>::new().get(next);
             let is_combining = matches!(
@@ -87,32 +141,31 @@ fn pieces(text: &str) -> Vec<Piece<'_>> {
                     | GeneralCategory::SpacingMark
                     | GeneralCategory::EnclosingMark
             );
-            let is_joiner = matches!(next, ZWNJ | ZWJ)
-                && changes_letters(next, &text[..place], &text[place + next.len_utf8()..]);
+            let is_stacked = matches!(
+                category,
+                GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark
+            ) && !marks.insert(next);
+            let is_joiner = !is_strict
+                && matches!(next, ZWNJ | ZWJ)
+                && changes_letters(next, &text[..place], &text[end..]);
             let is_hidden = !is_joiner
                 && (is_end_space
                     || is_unseen(next, category)
                     || (is_combining && !has_base)
-                    // The second of two equal marks is drawn over the first
-                    || (category == GeneralCategory::NonspacingMark && previous == Some(next)));
+                    || is_stacked);
 
             if is_hidden {
                 pieces.push(Piece::Mark(next));
-                has_base = false;
+                // The marks after a hidden one still stand on the letter before it
+                has_base &= is_combining || matches!(next, ZWNJ | ZWJ);
             } else {
-                pieces.push(Piece::Text(&text[place..place + next.len_utf8()]));
+                pieces.push(Piece::Text(&text[place..end]));
                 if !is_joiner && !is_combining {
                     has_base = next != ' ';
                 }
             }
-            previous = Some(next);
         }
     }
-    if is_longer {
-        pieces.push(Piece::Text("…"));
-    }
-
-    pieces
 }
 
 fn is_unseen(next: char, category: GeneralCategory) -> bool {
@@ -135,15 +188,16 @@ fn is_unseen(next: char, category: GeneralCategory) -> bool {
         }
 }
 
-// A joiner that shapes the letters beside it, by the rules of RFC 5892, appendix A
+// A joiner that shapes the letters beside it, by the rules of RFC 5892, appendix A, and
+// ZWJ before a virama, which Bengali writes
 fn changes_letters(joiner: char, before: &str, after: &str) -> bool {
     let classes = CodePointMapData::<CanonicalCombiningClass>::new();
-    let is_after_virama = before
-        .chars()
-        .next_back()
-        .is_some_and(|last| classes.get(last) == CanonicalCombiningClass::Virama);
+    let is_virama = |next: char| classes.get(next) == CanonicalCombiningClass::Virama;
+    let is_after_virama = before.chars().next_back().is_some_and(is_virama);
     if joiner == ZWJ {
-        return is_after_virama;
+        let is_before_virama = before.chars().next_back().is_some_and(char::is_alphabetic)
+            && after.chars().next().is_some_and(is_virama);
+        return is_after_virama || is_before_virama;
     }
     // At the end of a word the virama looks the same with it and without
     if is_after_virama {

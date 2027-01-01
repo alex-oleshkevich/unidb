@@ -2544,11 +2544,16 @@ impl Shell {
                     .enumerate()
                     .map(|(place, table)| Found {
                         icon: table_icon(table.kind),
-                        label: table.name.clone().into(),
+                        label: visible(&table.name).into(),
                         detail: if table.schema == catalog.current_schema {
                             entry.connection.shown_name().into()
                         } else {
-                            format!("{}, {}", table.schema, entry.connection.shown_name()).into()
+                            format!(
+                                "{}, {}",
+                                visible(&table.schema),
+                                entry.connection.shown_name()
+                            )
+                            .into()
                         },
                         is_production,
                         pick: Pick::Table {
@@ -2913,7 +2918,7 @@ impl Shell {
                         return None;
                     }
 
-                    let title = tab.title.clone();
+                    let title = visible(&tab.title);
                     Some(
                         (!window.has_active_prompt()).then(|| ask_still_saving(&title, window, cx)),
                     )
@@ -3194,7 +3199,7 @@ impl Shell {
                 return menu;
             };
             let node = row.node;
-            let name = entry.item().label.to_string();
+            let name = row.name.to_string();
             let item = |label: &'static str, run: Act| {
                 let shell = menu_shell.clone();
                 menu_item(label).on_click(move |_, window, cx| {

@@ -4,7 +4,7 @@ use jiff::tz::TimeZone;
 use unidb::db::{Cell, Column, Row};
 use unidb::settings::{Layer, Setting, Settings, Value};
 use unidb::text::{CellStyle, local_time, table};
-use unidb::visible::{short, visible};
+use unidb::visible::{changed, short, visible};
 
 fn column(name: &str, type_name: &str) -> Column {
     Column {
@@ -164,6 +164,7 @@ fn invisible_characters_are_marked() {
         "\u{301}shop",
         "shop \u{301}",
         "sho\u{301}\u{301}p",
+        "sho\u{338}\u{335}\u{338}p",
         "shop⟨U+034F⟩",
     ];
     let mut written: Vec<String> = odd.iter().map(|name| visible(name)).collect();
@@ -192,6 +193,7 @@ fn ordinary_text_stays_as_it_is() {
         "हिन्दी डेटाबेस",
         "क्\u{200d}ष",
         "क्\u{200c}ष",
+        "র\u{200d}\u{9cd}যাম",
         "ที่นี่",
         "データベース",
         "❤\u{fe0f} 👍🏽 👩\u{200d}⚕\u{fe0f} 👨\u{200d}👩\u{200d}👧 1\u{fe0f}\u{20e3} 🇵🇱",
@@ -210,4 +212,26 @@ fn a_cut_value_keeps_its_marks() {
     let host = format!("{}\u{34f}{}", "a".repeat(100), "b".repeat(100));
     assert!(short(&host, 72).contains("⟨U+034F⟩"));
     assert_eq!(short(&"a".repeat(100), 10), "aaaaa…aaaaa");
+}
+
+// The two values of a changed row never look alike for want of a glyph.
+// GIVEN a value and the same value with a joiner, a selector or a space that may draw nothing
+// WHEN they are written as the row of a thing that changed
+// THEN they differ
+#[test]
+fn a_changed_row_takes_nothing_on_trust() {
+    for (before, after) in [
+        ("हिन्दी", "हिन्\u{200d}दी"),
+        ("தமிழ்நாடு", "தமிழ்\u{200c}நாடு"),
+        ("shop©", "shop©\u{fe0f}"),
+        ("ی\u{64e}\u{200c}ر", "ی\u{200c}\u{64e}ر"),
+        ("/srv/production-database", "/srv/production- database"),
+    ] {
+        let (before_shown, after_shown) = changed(before, after);
+        assert!(
+            before_shown.contains("⟨U+") || after_shown.contains("⟨U+"),
+            "{before:?} {after:?}"
+        );
+    }
+    assert_eq!(changed("Not verified", "Verified").0, "Not verified");
 }

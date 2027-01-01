@@ -24,6 +24,7 @@ use super::theme::Colors;
 use crate::catalog::{Catalog, Named, ObjectKind, Table};
 use crate::db::Engine;
 use crate::project::ConnectionKind;
+use crate::visible::visible;
 
 const ROW_HEIGHT: f32 = 26.;
 const INDENT: f32 = 14.;
@@ -42,6 +43,8 @@ pub enum Node {
 }
 
 pub struct TreeRow {
+    // As it is, for the clipboard
+    pub name: SharedString,
     pub node: Node,
     icon: Option<Lucide>,
     engine: Option<Engine>,
@@ -130,9 +133,16 @@ impl Builder<'_> {
         let row_id = row_id.into();
         let is_open = self.open.contains(&row_id)
             || (!self.filter.is_empty() && matches!(node, Node::Schema | Node::Group));
+        // A message of a server has lines; a name that breaks must not lose its end
+        let shown = if matches!(node, Node::Note(_)) {
+            label.lines().map(visible).collect::<Vec<_>>().join("\n")
+        } else {
+            visible(label)
+        };
         self.rows.insert(
             row_id.clone(),
             TreeRow {
+                name: label.to_string().into(),
                 node,
                 icon: icon.into(),
                 engine: None,
@@ -142,7 +152,7 @@ impl Builder<'_> {
             },
         );
 
-        TreeItem::new(row_id, label.to_string()).expanded(is_open)
+        TreeItem::new(row_id, shown).expanded(is_open)
     }
 
     fn detail(&mut self, row_id: &SharedString, detail: impl Into<SharedString>) {
@@ -159,7 +169,7 @@ impl Builder<'_> {
         let row_id = connection_row(index);
         let item = self.item(
             row_id.clone(),
-            &entry.connection.shown_name(),
+            &entry.connection.name,
             Node::Connection(index),
             None,
         );
