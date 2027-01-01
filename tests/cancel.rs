@@ -156,6 +156,18 @@ async fn a_late_cancel_spares_the_next_statement_of_mysql() {
             "select sleep(2), cast('x' as signed)",
             Ends::Stop(Duration::ZERO),
         ),
+        // Read by another protocol of the server
+        (
+            address.clone(),
+            "select cast(1 as float), sleep(2), cast('x' as signed)",
+            Ends::Stop(Duration::ZERO),
+        ),
+        (
+            address.clone(),
+            "select cast(1 as float), repeat('x', 1000) from information_schema.collations a, \
+             information_schema.collations b, information_schema.collations c",
+            Ends::RowLimit,
+        ),
     ] {
         next_runs_whole(
             &address,
