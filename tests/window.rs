@@ -14,9 +14,9 @@ use common::ssh::{self, Lab};
 use gpui_kit::component::Theme;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ClipboardItem, ElementId, InputEvent as _, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, TestAppContext,
-    Window, point, px, size,
+    AnyWindowHandle, App, AppContext as _, ClipboardItem, ElementId, InputEvent as _, KeyDownEvent,
+    KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, TestAppContext, Window, point, px, size,
 };
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
@@ -51,6 +51,16 @@ user = "ann"
 tls = "unverified"
 cert = "ann.pem"
 key = "ann.key"
+"#;
+
+// A file on a server, so there is an approval to give and no password to type
+const FAR_SQLITE_FILE: &str = r#"
+[[connections]]
+id = "till"
+name = "till"
+engine = "sqlite"
+path = "/srv/till.db"
+ssh_host = "gate"
 "#;
 
 #[derive(Default)]
@@ -380,6 +390,29 @@ impl Opening {
         self.with(cx, |window, cx| window.press(key, cx));
     }
 
+    // What the keyboard sends for a key that was down before: repeats, then the release
+    fn hold(&self, key: &'static str, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| {
+            let keystroke = Keystroke::parse_with_os(key, cx.platform_info().os).unwrap();
+            for _ in 0..3 {
+                let down = KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: true,
+                    prefer_character_input: false,
+                };
+                window.dispatch_event(down.to_platform_input(), cx);
+                window.render_frame(cx);
+            }
+            let keystroke = keystroke.clone();
+            window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn is_waiting_for_approval(&self, cx: &mut TestAppContext) -> bool {
+        self.with(cx, |window, _| window.try_find("approve").is_some())
+    }
+
     fn is_asked(&self, cx: &mut TestAppContext) -> bool {
         self.with(cx, |window, _| window.has_active_prompt())
     }
@@ -605,30 +638,85 @@ fn a_question_closes_the_menu_behind_it(cx: &mut TestAppContext) {
 }
 
 // A long project file can not push a row out of sight and have it approved unseen.
-// GIVEN a small window and a connection whose host, user and key path are very long
+// GIVEN a small window and a connection whose values are very long, with and without a password
 // WHEN the user presses Enter in the approval dialog again and again
 // THEN each press shows the next page, and only the one after the last page approves
 #[gpui_kit::test]
 fn hidden_rows_are_shown_before_they_are_approved(cx: &mut TestAppContext) {
     let long = "long/".repeat(500);
-    let file = KEY_FILE
+    let server = KEY_FILE
         .replace("ann.pem", &format!("{long}ann.pem"))
         .replace("ann.key", &format!("{long}ann.key"))
         .replace("127.0.0.1", &long)
         .replace("\"ann\"", &format!("{long:?}"));
-    let opening = open(&file, cx);
-    cx.simulate_window_resize(opening.window, size(px(800.), px(340.)));
+    let file = FAR_SQLITE_FILE.replace("till.db", &format!("{long}{long}till.db"));
 
-    let mut presses = 0;
-    while opening.with(cx, |window, _| {
-        window.try_find_by_label("Password").is_some()
-    }) {
-        opening.with(cx, |window, cx| window.press("enter", cx));
-        presses += 1;
-        assert!(presses < 20);
+    // The file has fewer rows, so it takes a lower window to hide one
+    for (file, height) in [(server, 340.), (file, 200.)] {
+        let opening = open(&file, cx);
+        cx.simulate_window_resize(opening.window, size(px(800.), px(height)));
+
+        let mut presses = 0;
+        while opening.is_waiting_for_approval(cx) {
+            opening.press("enter", cx);
+            presses += 1;
+            assert!(presses < 20);
+        }
+
+        assert!(presses > 1, "{presses} at {height}");
+        opening.with(cx, |window, cx| {
+            window.dispatch_action(Box::new(CloseWindow), cx)
+        });
+        cx.run_until_parked();
     }
+}
 
-    assert!(presses > 2, "{presses}");
+// A key that was down before the approval came up is no answer to it.
+// GIVEN an approval dialog with a password field, and one of a SQLite file on a server without
+// WHEN Enter, Ctrl+Enter, Shift+Enter or Space repeat in it and are released
+// THEN the connection still waits for approval
+// AND a new press of Enter approves it
+#[gpui_kit::test]
+fn a_held_key_approves_nothing(cx: &mut TestAppContext) {
+    for file in [KEY_FILE, FAR_SQLITE_FILE] {
+        let opening = open(file, cx);
+
+        for key in ["enter", "secondary-enter", "shift-enter", "space"] {
+            opening.hold(key, cx);
+            assert!(opening.is_waiting_for_approval(cx), "{key} in {file}");
+        }
+        opening.press("enter", cx);
+
+        assert!(!opening.is_waiting_for_approval(cx), "{file}");
+        opening.with(cx, |window, cx| {
+            window.dispatch_action(Box::new(CloseWindow), cx)
+        });
+        cx.run_until_parked();
+    }
+}
+
+// Enter is for the dialog, wherever in it the focus is.
+// GIVEN an approval dialog with a password field, and one without
+// WHEN the user clicks an empty place of the dialog and presses Enter
+// THEN the connection is approved
+#[gpui_kit::test]
+fn enter_approves_after_a_click_in_the_dialog(cx: &mut TestAppContext) {
+    for file in [KEY_FILE, FAR_SQLITE_FILE] {
+        let opening = open(file, cx);
+
+        opening.with(cx, |window, cx| {
+            let button = window.find("approve").bounds();
+            let beside = point(button.left() - px(200.), button.center().y);
+            click_at(window, beside, MouseButton::Left, cx);
+        });
+        opening.press("enter", cx);
+
+        assert!(!opening.is_waiting_for_approval(cx), "{file}");
+        opening.with(cx, |window, cx| {
+            window.dispatch_action(Box::new(CloseWindow), cx)
+        });
+        cx.run_until_parked();
+    }
 }
 
 fn click(window: &mut Window, y: f32, button: MouseButton, cx: &mut App) {
@@ -849,6 +937,10 @@ fn asks_before_it_overwrites_what_it_can_not_read(cx: &mut TestAppContext) {
 
     opening.press("secondary-s", cx);
     assert!(opening.is_asked(cx));
+    // Overwrite is the default answer, and a key still held does not give it
+    opening.hold("enter", cx);
+    assert!(opening.is_asked(cx));
+    assert_eq!(fs::read(&path).unwrap(), latin);
     opening.press("escape", cx);
     assert!(!opening.is_asked(cx));
     assert_eq!(fs::read(&path).unwrap(), latin);
@@ -1487,14 +1579,20 @@ fn a_key_opens_the_scratchpad(cx: &mut TestAppContext) {
 // GIVEN a query on a connection that may only read
 // WHEN "Read-only" in the status bar is clicked
 // THEN the tab asks whether to allow writes
+// AND an Enter that repeats does not allow them, and a new press does
 #[gpui_kit::test]
 fn the_status_bar_leads_to_allowing_writes(cx: &mut TestAppContext) {
-    let opening = open(SQLITE_FILE, cx);
+    // Production asks for the name first, and there a key alone allows nothing
+    let opening = open(&format!("{SQLITE_FILE}kind = \"local\"\n"), cx);
     assert!(!opening.sees("Allow", cx));
 
     opening.with(cx, |window, cx| window.click("status-read-only", cx));
 
     assert!(opening.sees("Allow", cx));
+    opening.hold("enter", cx);
+    assert!(opening.sees("Allow", cx));
+    opening.press("enter", cx);
+    assert!(!opening.sees("Allow", cx));
 }
 
 // The rows keep their room in a small window.
@@ -1950,6 +2048,40 @@ fn a_hidden_column_leaves_the_marked_cells(cx: &mut TestAppContext) {
         thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(copied, "1\n2\n");
+}
+
+// Alt+Down and Alt+Up move a column in Order columns.
+// GIVEN a table with the columns id, note and more, and Order columns with id selected
+// WHEN Alt+Down, Alt+Down, Alt+Up and Enter are pressed, and all cells are copied
+// THEN id is between note and more
+#[gpui_kit::test]
+fn alt_down_and_up_move_a_column(cx: &mut TestAppContext) {
+    let script = "create table orders (id integer primary key, note text, more text);
+                  insert into orders values (1, 'first', 'a')";
+    let opening = open_table(script, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(app::OrderColumns), cx)
+    });
+    opening.press("alt-down", cx);
+    opening.press("alt-down", cx);
+    opening.press("alt-up", cx);
+    opening.press("enter", cx);
+    opening.press("secondary-a", cx);
+    opening.press("secondary-c", cx);
+
+    let started = Instant::now();
+    let copied = loop {
+        opening.with(cx, |_, _| {});
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            break text;
+        }
+        assert!(started.elapsed() < PATIENCE, "nothing was copied");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(copied, "first\t1\ta\n");
 }
 
 // A pinned column does not bring others between the ends of the marked cells.
@@ -3649,6 +3781,64 @@ fn a_window_connects_through_ssh(cx: &mut TestAppContext) {
     wait_until("not offline", || opening.sees("Reconnect", cx));
     opening.with(cx, |window, cx| window.click("reconnect", cx));
     wait_until("no way back", || opening.is_online(cx));
+}
+
+// A key that was down before `ssh` asked is no answer to it.
+// GIVEN a server behind "bastion", whose key nobody has seen
+// WHEN Enter repeats in the question and is released
+// THEN the question stays, neither trusted nor refused
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_held_enter_answers_no_host_key(cx: &mut TestAppContext) {
+    let lab = Lab::new();
+    fs::write(lab.known(), "").unwrap();
+    let opening = open_through(&lab, cx);
+    let is_asked = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| window.try_find("ssh-text").is_some())
+    };
+    wait_until("no question", || is_asked(cx));
+
+    opening.hold("enter", cx);
+
+    assert!(is_asked(cx));
+    assert_eq!(fs::read_to_string(lab.known()).unwrap(), "");
+}
+
+// The same for the field of a passphrase.
+// GIVEN a server whose key file has a passphrase
+// WHEN Enter repeats in the field after its first moment, and typing goes on right after it
+// THEN nothing is sent, and the question stays
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_held_enter_sends_no_passphrase(cx: &mut TestAppContext) {
+    let lab = Lab::new();
+    let config = fs::read_to_string(lab.config()).unwrap();
+    let locked = format!(
+        "Host {}\n  IdentityFile {}\n  IdentityAgent none\n",
+        lab.bastion,
+        lab.key("locked").display()
+    );
+    fs::write(lab.config(), locked + &config).unwrap();
+    let opening = open_through(&lab, cx);
+    wait_until("no question", || {
+        opening.with(cx, |window, _| window.try_find("ssh-text").is_some())
+    });
+    assert!(opening.sees("SSH answer", cx));
+    thread::sleep(Duration::from_millis(600));
+
+    opening.hold("enter", cx);
+
+    assert!(opening.sees("SSH answer", cx));
+
+    // The key stays down past the pause, and typing goes on right after it is released
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(300));
+        opening.hold("enter", cx);
+    }
+    opening.with(cx, |window, cx| window.input("select", cx));
+    opening.press("enter", cx);
+
+    assert!(opening.sees("SSH answer", cx));
 }
 
 // A refused host key is no connection, and nobody asks again by itself.

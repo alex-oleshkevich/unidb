@@ -36,6 +36,7 @@ use super::cell_menu::{
 };
 use super::clipboard::copy as copy_text;
 use super::controls::{menu_item, normal, segments, small, text_input};
+use super::dialogs::ignore_held;
 use super::exporter::{Asked, Exporter, NOTHING_MARKED, Scope, Wanted};
 use super::grid::{Grid, GridView};
 use super::history_panel::HistoryPanel;
@@ -63,6 +64,7 @@ use crate::split::{statement_at, statements};
 use crate::ssh::{Link, SshError, Step, Tunnel};
 use crate::text;
 use crate::text::CellStyle;
+use crate::visible::visible;
 
 const ALL_ROWS: usize = 100_000;
 const MORE_ROWS: usize = 1_000;
@@ -535,7 +537,7 @@ impl QueryTab {
         buttons.push(PromptButton::cancel("Cancel"));
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("{} changed on disk", self.title),
+            &format!("{} changed on disk", visible(&self.title)),
             detail.as_deref(),
             &buttons,
             cx,
@@ -725,8 +727,10 @@ impl QueryTab {
     }
 
     fn may_allow(&self, cx: &App) -> bool {
-        self.connection.kind != ConnectionKind::Production
-            || self.unlock_name.read(cx).value() == self.connection.name
+        self.connection.kind != ConnectionKind::Production || {
+            let typed = self.unlock_name.read(cx).value();
+            typed == self.connection.name || typed == self.connection.shown_name()
+        }
     }
 
     fn allow_writes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -742,7 +746,7 @@ impl QueryTab {
 
     pub fn open_unlock(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.unlock_open = open;
-        let label = format!("Type {}", self.connection.name);
+        let label = format!("Type {}", self.connection.shown_name());
         self.unlock_name.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.set_placeholder(label, window, cx);
@@ -1677,7 +1681,7 @@ impl QueryTab {
         let current = self.connection.connection_id.clone();
         let tab_id = cx.entity_id();
 
-        picker("connection", self.connection.name.clone(), cx).dropdown_menu(
+        picker("connection", self.connection.shown_name(), cx).dropdown_menu(
             move |mut menu, _, cx| {
                 let choices = shell
                     .read_with(cx, |shell, _| shell.connection_names())
@@ -1714,7 +1718,7 @@ impl QueryTab {
         let label = if current.is_empty() {
             "No database".to_string()
         } else {
-            current.clone()
+            visible(&current)
         };
         let names = catalog.schemas();
         let tab = cx.weak_entity();
@@ -1724,7 +1728,7 @@ impl QueryTab {
                 names.iter().fold(menu.scrollable(true), |menu, name| {
                     let tab = tab.clone();
                     let schema = name.clone();
-                    menu.item(menu_item(name.clone()).checked(*name == current).on_click(
+                    menu.item(menu_item(visible(name)).checked(*name == current).on_click(
                         move |_, window, cx| {
                             tab.update(cx, |tab, cx| tab.choose_schema(schema.clone(), window, cx))
                                 .ok();
@@ -1760,7 +1764,7 @@ impl QueryTab {
         let asks_name = self.connection.kind == ConnectionKind::Production;
         let may_allow = self.may_allow(cx);
         let name = self.unlock_name.clone();
-        let label = format!("Type {}", self.connection.name);
+        let label = format!("Type {}", self.connection.shown_name());
         let allow_focus = self.allow_focus.clone();
         let focus = if asks_name {
             name.read(cx).focus_handle(cx)
@@ -1785,6 +1789,7 @@ impl QueryTab {
                 let cancel = tab.clone();
 
                 v_flex()
+                    .capture_key_down(ignore_held)
                     .w(px(276.))
                     .gap(px(10.))
                     .text_color(palette.text)

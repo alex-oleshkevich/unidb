@@ -31,6 +31,7 @@ use crate::project::Connection;
 use crate::secrets::Login;
 use crate::settings::{self, Setting};
 use crate::text::line;
+use crate::visible::visible;
 
 const MESSAGE_CHARS: usize = 2_000;
 const NAME_CHARS: usize = 60;
@@ -205,9 +206,10 @@ impl Exporter {
         cx.notify();
     }
 
-    // The name of the file that is being written
+    // The name of the file that is being written, as a question shows it. The server can name it
     pub fn writes(&self) -> Option<SharedString> {
-        self.running.as_ref()?.file.clone()
+        let file = self.running.as_ref()?.file.as_ref()?;
+        Some(visible(file).into())
     }
 
     pub fn fail(&mut self, message: &str, cx: &mut Context<Self>) {
@@ -626,7 +628,7 @@ pub fn save_folder(cx: &App) -> Task<Option<PathBuf>> {
 
 fn file_name(path: &Path) -> SharedString {
     let name = path.file_name().unwrap_or(path.as_os_str());
-    line(&name.to_string_lossy()).into()
+    name.to_string_lossy().into_owned().into()
 }
 
 // The server chooses the name of a table

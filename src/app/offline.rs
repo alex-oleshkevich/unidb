@@ -44,9 +44,9 @@ impl Offline {
 
         // A server that answers with a refusal is not offline
         let title = if error.code.is_none() {
-            format!("{} is offline", connection.name)
+            format!("{} is offline", connection.shown_name())
         } else {
-            format!("Cannot connect to {}", connection.name)
+            format!("Cannot connect to {}", connection.shown_name())
         };
 
         Self {

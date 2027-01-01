@@ -65,7 +65,11 @@ async fn read_only_refuses_every_way_to_write() {
         assert!(all(&writer, sql).await.is_complete(), "{sql}");
     }
 
+    // MariaDB runs this function in the prepare already, here of the first statement of a session
+    let evaluated = "select round(1.5e0, erase())";
     let reader = open(&server(ADDRESS), Access::ReadOnly).await;
+    let seen = all(&reader, evaluated).await;
+    assert!(matches!(seen.end, Some(End::Failed(_))), "{seen:?}");
     for sql in [
         "delete from guarded",
         "create table t (a int)",
@@ -96,6 +100,7 @@ async fn read_only_refuses_every_way_to_write() {
         "analyze /*M! table */ guarded",
         "with one as (select 1) delete from guarded",
         "select erase()",
+        "select cast(1 as float), erase()",
         // MySQL 8.4 dies of this one, and the last count here would find no server
         "set default role guarded_role to 'guarded_user'@'%'",
         "set password = 'other'",
@@ -125,6 +130,11 @@ async fn read_only_refuses_every_way_to_write() {
             "set completion_type = 1, transaction_read_only = 0",
             "select erase()",
         ],
+        [
+            "set completion_type = 1, transaction_read_only = 0",
+            "select cast(1 as float), erase()",
+        ],
+        ["set session transaction_read_only = 0", evaluated],
         ["set transaction read write", "create table t (a int)"],
     ] {
         all(&reader, sequence[0]).await;
@@ -484,4 +494,211 @@ async fn a_stopped_write_tells_what_was_saved() {
 
     let seen = all(&session, "select count(*) from two").await;
     assert_eq!(seen.texts(), [["2"]]);
+}
+
+// A FLOAT is shown as it is stored, although the server prints six digits of it.
+// GIVEN a FLOAT column with 16777216, 0.1, the largest and the smallest number, and one whose
+// shortest text the server reads as the number next to it
+// WHEN a person selects them on a read-only connection
+// THEN each text reads as the number that is stored, and a round one stays short
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn shows_a_float_as_it_is_stored() {
+    let writer = open(&server(ADDRESS), Access::Write).await;
+    all(&writer, "drop table if exists floats").await;
+    all(&writer, "create table floats (id int primary key, f float)").await;
+    let insert = "insert into floats values (1, 16777216), (2, 0.1), (3, 3.4028234663852886e38), \
+                  (4, 1.401298464324817e-45), (5, 7.038530691851209e-26), (6, -1234567.9), (7, null), (8, 1e15)";
+    assert!(all(&writer, insert).await.is_complete());
+
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    // The server widens it to a DOUBLE, and prints every digit of that
+    let seen = all(&session, "select f, f * 1e0 from floats order by id").await;
+
+    assert_eq!(seen.columns[0].type_name, "float");
+    let texts = seen.texts();
+    for row in &texts {
+        let read = row.iter().map(|text| text.parse::<f64>().ok());
+        let read: Vec<_> = read.map(|number| number.map(|it| it as f32)).collect();
+        assert_eq!(read[0], read[1], "{row:?}");
+    }
+    let shown: Vec<_> = texts.iter().map(|row| row[0]).collect();
+    assert_eq!(shown[..3], ["16777216", "0.1", "3.4028234663852886e38"]);
+    assert_eq!(shown[5..], ["-1234567.9", "NULL", "1e15"]);
+}
+
+// A FLOAT in a result changes nothing in the columns beside it.
+// GIVEN a table with a column of every type, zero dates, filled numbers and fixed decimals
+// WHEN its columns are selected alone, and once more with a FLOAT behind them
+// THEN both results are the same
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_float_leaves_the_other_columns_alone() {
+    let writer = open(&server(ADDRESS), Access::Write).await;
+    for sql in [
+        "set sql_mode = ''",
+        "drop table if exists beside",
+        "create table beside (
+           id int primary key, tiny tinyint, small smallint unsigned, medium mediumint, big bigint unsigned,
+           filled int(6) zerofill, filled_big bigint zerofill, filled_double double zerofill,
+           filled_float float(10, 2) zerofill, total decimal(30, 10), filled_total decimal(8, 2) zerofill,
+           d double, fixed double(20, 2), long_fixed double(20, 6), short_fixed float(10, 2), tenths float(7, 4),
+           day date, at datetime, at_micros datetime(6), at_millis timestamp(3) null,
+           t time, t_micros time(6), y year, flags bit(12), name varchar(20), code binary(3), body text,
+           data blob, doc json, kind enum('a', 'b'), kinds set('a', 'b'), place point)",
+        "insert into beside values
+           (1, -128, 65535, -8388608, 18446744073709551615, 7, 5, 2.5, 1.5, 1.5, 3.5, 0.1, 12345678901234567.89,
+            1234567890123.4567, 1234567.89, 999.9999, '2026-12-31', '2026-12-31 23:59:58', '2026-12-31 23:59:58.000120',
+            '2026-12-31 23:59:58.120', '-838:59:59', '-00:00:01.000120', 1999, b'101', 'é', 'ab', 'text', x'00ff',
+            '{\"a\": 1}', 'a', 'a,b', point(1, 2))",
+        "insert into beside values
+           (2, 0, 0, 0, 0, 0, 0, 1e15, 0, 0, 0, 1e15, -0.125, 98765432109876.54, 0.125, -0.00001, '0000-00-00', '0000-00-00',
+            '2026-00-00', '0000-00-00', '100:00:00', '00:00:00', 0, 0, '', '', '', '', '[]', '', '', null)",
+        "insert into beside (id, d, fixed, filled_double) values (3, 1e14, 0.1, 1e14), (4, 1e-15, 1e17, 1e-15),
+           (5, 1e-16, 0, 1e-16), (6, -1.7976931348623157e308, 0, 0), (7, 5e-324, 0, 0), (8, 0.30000000000000004, 0, 0),
+           (9, 1608665312070533.5, 98765432109876.545, 1608665312070533.5)",
+    ] {
+        let seen = all(&writer, sql).await;
+        assert!(seen.is_complete(), "{sql}: {:?}", seen.end);
+    }
+
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    for columns in [
+        "beside.*",
+        "d / 3, fixed / 3, d / 7, sum(fixed), avg(short_fixed), max(filled), year(at), sec_to_time(1.5), \
+             timestamp(day, '01:02:03.4'), addtime(at, '0.5'), timediff(at_micros, at), count(*), id > 1, \
+             id / 3, null, time(at_micros), cast(d as decimal(20, 3))",
+    ] {
+        let rest = "from beside group by id order by id";
+        let alone = all(&session, &format!("select {columns} {rest}")).await;
+        let beside = all(
+            &session,
+            &format!("select {columns}, cast(0.1 as float) {rest}"),
+        )
+        .await;
+
+        assert!(alone.is_complete(), "{columns}: {:?}", alone.end);
+        assert!(beside.is_complete(), "{columns}: {:?}", beside.end);
+        let width = alone.columns.len();
+        let names: Vec<_> = alone.columns.iter().map(|column| &column.name).collect();
+        assert_eq!(beside.columns[..width], alone.columns);
+        assert_eq!(beside.rows.len(), alone.rows.len());
+        for (beside, alone) in beside.rows.iter().zip(&alone.rows) {
+            let pairs = beside.iter().zip(alone).zip(&names);
+            let other: Vec<_> = pairs.filter(|((one, other), _)| one != other).collect();
+            assert!(other.is_empty(), "{other:?}");
+            assert_eq!(beside[width], Cell::Number("0.1".into()));
+        }
+    }
+}
+
+// Where the server sends only its own text of a FLOAT, the column says so.
+// GIVEN a connection that can write, where a person's text goes to the server once and as it is,
+// and a read-only one with a text that the driver would take a parameter from
+// WHEN a select and a procedure give a FLOAT there
+// THEN each gives its rows, and the type of the column is "float (rounded)"
+// AND a FLOAT with fixed decimals, which the server prints whole, has no such sign
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn says_that_a_float_is_rounded() {
+    let session = open(&server(ADDRESS), Access::Write).await;
+    for sql in [
+        "drop procedure if exists give_float",
+        "create procedure give_float() select cast(16777216 as float) as f",
+        "create temporary table fixed_float (f float(10, 2))",
+        "insert into fixed_float values (1234567.89)",
+    ] {
+        assert!(all(&session, sql).await.is_complete(), "{sql}");
+    }
+
+    for sql in ["select cast(16777216 as float)", "call give_float()"] {
+        let seen = all(&session, sql).await;
+        assert_eq!(seen.texts(), [["16777200"]], "{sql}");
+        assert!(seen.columns[0].is_rounded(), "{sql}");
+        assert_eq!(seen.columns[0].type_name, "float (rounded)");
+    }
+
+    let seen = all(&session, "select f from fixed_float").await;
+    assert_eq!(seen.texts(), [["1234567.88"]]);
+    assert!(!seen.columns[0].is_rounded());
+
+    let reader = open(&server(ADDRESS), Access::ReadOnly).await;
+    all(&reader, "set sql_mode = 'NO_BACKSLASH_ESCAPES'").await;
+    let seen = all(&reader, r"select '\', ':a', cast(16777216 as float)").await;
+    assert_eq!(seen.texts(), [[r"\", ":a", "16777200"]], "{:?}", seen.end);
+    assert!(seen.columns[2].is_rounded());
+}
+
+// Reading a FLOAT whole does not change what the statement sees of the one before.
+// GIVEN a read-only connection, and a select that counts all the rows behind its limit and warns
+// WHEN the count is asked for alone and with a FLOAT beside it
+// THEN both give the same number
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_float_keeps_found_rows() {
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    let counts = "select sql_calc_found_rows 1 + '2x' from information_schema.engines limit 1";
+    all(&session, counts).await;
+    let alone = all(&session, "select found_rows()").await;
+    all(&session, counts).await;
+    let beside = all(&session, "select found_rows(), cast(1 as float)").await;
+
+    assert_ne!(alone.texts(), [["1"]]);
+    assert_eq!(beside.texts()[0][0], alone.texts()[0][0]);
+}
+
+// Reading a FLOAT whole changes no warning.
+// GIVEN a read-only connection
+// WHEN a select warns when it is read, when it runs or both, alone and with a FLOAT beside it,
+//      as the last statement of a run and before another one
+// THEN both runs tell the same warnings, or how many came before another statement
+// AND a FLOAT without a warning after them tells none
+// AND on MariaDB a person who asks for the warnings in the next statement gets them
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_float_keeps_the_warnings() {
+    let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    for sql in [
+        "select 1 && 1, cast('x' as signed)",
+        "select round(1.5e0, '1x')",
+        "select 1 as ' a'",
+        "select 1 + '2x' as ' a', round(1.5e0, '1x')",
+        "select /*+ SET_VAR(sort_buffer_size=1) */ 1 as ' a'",
+    ] {
+        let float = format!("{sql}, cast(0.1 as float)");
+        let mut told = Vec::new();
+        for (sql, limits) in [
+            (sql, Limits::of(10)),
+            (sql, Limits::of(10).closed()),
+            (float.as_str(), Limits::of(10)),
+            (float.as_str(), Limits::of(10).closed()),
+        ] {
+            let mut messages = finish(&mut session.run_page(sql, limits)).await.messages;
+            messages.sort();
+            told.push(messages);
+        }
+        assert!(!told[0].is_empty(), "{sql}");
+        assert_eq!(told[2], told[0], "{sql}");
+        assert!(told[3] == told[0] || told[3] == told[1], "{sql}: {told:?}");
+
+        // MySQL drops its list at the ROLLBACK before each statement
+        if is_mariadb(&session).await {
+            finish(&mut session.run_page(sql, Limits::of(10).closed())).await;
+            let asked = all(&session, "show warnings").await;
+            assert!(!asked.rows.is_empty(), "{sql}");
+        }
+
+        all(&session, sql).await;
+        let after = all(&session, "select cast(0.1 as float)").await;
+        assert!(after.messages.is_empty(), "{sql}: {after:?}");
+    }
+
+    // More than are kept
+    let many = format!("select 1{}", ", 1 as ' a'".repeat(250));
+    let alone = all(&session, &many).await.messages;
+    let beside = all(&session, &format!("{many}, cast(0.1 as float)"))
+        .await
+        .messages;
+    assert_eq!(beside.len(), alone.len());
+    assert!(beside.last().unwrap().contains("left out"), "{beside:?}");
 }

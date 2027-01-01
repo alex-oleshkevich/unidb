@@ -1,3 +1,5 @@
+use std::fmt;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jiff::Timestamp;
@@ -10,6 +12,8 @@ use crate::value::is_number;
 
 const SHOWN_CHARS: usize = 300;
 const SHOWN_BYTES: usize = 32;
+// MySQL writes a number outside of them with its power of ten
+const PLAIN_POWERS: Range<i32> = -15..15;
 
 // One line, however the value is written
 pub fn line(text: &str) -> String {
@@ -116,6 +120,22 @@ fn grouped_number(text: &str) -> String {
     format!("{sign}{}{}", grouped_digits(whole), &rest[whole.len()..])
 }
 
+// The fewest digits that read as the same number, in the form MySQL writes them
+pub fn shortest<T: fmt::Display + fmt::LowerExp>(number: T) -> String {
+    let scientific = format!("{number:e}");
+    let (digits, power) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let power = power.parse::<i32>().unwrap_or_default();
+    let digits = digits.bytes().filter(u8::is_ascii_digit).count();
+
+    // A long number with a fraction stays plain too
+    let has_fraction = power >= 0 && digits > power as usize + 1;
+    if PLAIN_POWERS.contains(&power) || has_fraction {
+        number.to_string()
+    } else {
+        scientific
+    }
+}
+
 pub fn grouped(number: usize) -> String {
     grouped_digits(&number.to_string())
 }
@@ -142,7 +162,15 @@ pub fn table(
 ) -> String {
     let names: Vec<String> = order
         .iter()
-        .map(|column| line(&columns[*column].name))
+        .map(|column| {
+            let column = &columns[*column];
+            let sign = if column.is_rounded() {
+                " (rounded)"
+            } else {
+                ""
+            };
+            line(&column.name) + sign
+        })
         .collect();
     let numbers: Vec<bool> = order
         .iter()

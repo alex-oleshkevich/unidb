@@ -1,12 +1,14 @@
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable as _,
+    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    point, px,
 };
 use rever_ui::{Palette, icon_button};
 
@@ -17,6 +19,7 @@ use super::value_panel::ValuePanel;
 use crate::db::{Engine, Password};
 use crate::local::Approval;
 use crate::project::Connection;
+use crate::visible::{changed, short};
 
 const VALUE_WIDTH: f32 = 860.;
 const VALUE_HEIGHT: f32 = 600.;
@@ -59,6 +62,19 @@ pub fn dialog_foot(palette: Palette) -> Div {
         .gap(px(6.))
         .border_t_1()
         .border_color(palette.line)
+}
+
+// A key that was down before a question came up is no answer to it. A field answers Enter before
+// this is asked, so a dialog that guards its field also takes Enter from it in `keys`
+pub fn ignore_held(event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    if event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+}
+
+pub fn is_enter(event: &KeyDownEvent) -> bool {
+    event.keystroke.key == "enter" && !event.keystroke.modifiers.modified()
 }
 
 pub enum DialogEvent<T> {
@@ -186,33 +202,6 @@ impl Render for SaveAs {
     }
 }
 
-// The middle goes: a path tells where it is at the start and what it is at the end.
-// Marks that hide or reorder text would let a value look like another one
-fn short(text: &str, max: usize) -> String {
-    let chars: Vec<char> = text
-        .chars()
-        .map(|c| match c {
-            '\u{ad}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{feff}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}' => char::REPLACEMENT_CHARACTER,
-            c if c.is_control() => char::REPLACEMENT_CHARACTER,
-            c => c,
-        })
-        .collect();
-    if chars.len() <= max {
-        return chars.into_iter().collect();
-    }
-
-    let half = max / 2;
-    let start: String = chars[..half].iter().collect();
-    let end: String = chars[chars.len() - half..].iter().collect();
-    format!("{start}…{end}")
-}
-
 // Shown when a pulled project file points a known connection at another place
 pub struct Changed {
     pub connection: Connection,
@@ -220,6 +209,8 @@ pub struct Changed {
     approved: Option<Vec<(String, String)>>,
     password: Entity<InputState>,
     approve_focus: FocusHandle,
+    // A click beside the controls leaves the keys in the dialog
+    trap: FocusHandle,
     scroll: ScrollHandle,
 }
 
@@ -248,18 +239,13 @@ impl Changed {
         } else {
             approve_focus.focus(window, cx);
         }
-        cx.subscribe(&password, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.approve(cx);
-            }
-        })
-        .detach();
 
         Self {
             connection,
             approved: approval.map(|approval| approval.target.clone()),
             password,
             approve_focus,
+            trap: cx.focus_handle(),
             scroll: ScrollHandle::new(),
         }
     }
@@ -280,6 +266,17 @@ impl Changed {
         let password = self.password.read(cx).value();
         let password = (!password.is_empty()).then(|| Password::from(password.to_string()));
         cx.emit(DialogEvent::Done(password));
+    }
+
+    // A focused button answers Enter itself
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let is_ours =
+            self.trap.is_focused(window) || self.password.focus_handle(cx).is_focused(window);
+        if is_enter(event) && is_ours {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.approve(cx);
+        }
     }
 }
 
@@ -313,8 +310,17 @@ impl Render for Changed {
             let before = find(approved, name);
             let after = find(&now, name);
             let is_changed = self.approved.is_some() && before != after;
-            let shown = |value: Option<String>| {
-                value.map_or_else(|| "–".to_string(), |value| short(&value, VALUE_CHARS))
+            let (before, after) = if is_changed {
+                let missing = || "–".to_string();
+                changed(
+                    &before.unwrap_or_else(missing),
+                    &after.unwrap_or_else(missing),
+                )
+            } else {
+                let shown = |value: Option<String>| {
+                    value.map_or_else(|| "–".to_string(), |value| short(&value, VALUE_CHARS))
+                };
+                (shown(before), shown(after))
             };
 
             row()
@@ -332,7 +338,7 @@ impl Render for Changed {
                         .min_w_0()
                         .font_family(mono.clone())
                         .text_size(px(13.))
-                        .child(shown(before)),
+                        .child(before),
                 )
                 .child(
                     div()
@@ -341,7 +347,7 @@ impl Render for Changed {
                         .font_family(mono.clone())
                         .text_size(px(13.))
                         .when(is_changed, |value| value.text_color(colors.draft))
-                        .child(shown(after)),
+                        .child(after),
                 )
         });
         let has_password = self.connection.target.engine() != Engine::Sqlite;
@@ -356,7 +362,9 @@ impl Render for Changed {
 
         dialog_frame(560., cx)
             .max_h_full()
-            .key_context("ConnectionForm")
+            .key_context("ConnectionForm Guarded")
+            .capture_key_down(ignore_held)
+            .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(DialogEvent::Closed)))
             .child(
                 dialog_head(palette)
@@ -420,6 +428,8 @@ impl Render for Changed {
                             .on_click(cx.listener(|this, _, _, cx| this.approve(cx))),
                     ),
             )
+            // What is open behind it has its own Tab stops
+            .focus_trap("changed", &self.trap)
     }
 }
 

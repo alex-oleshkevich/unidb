@@ -14,6 +14,7 @@ use crate::db::{Access, CertFile, ClientCert, Engine, Server, Target, Tls, is_lo
 use crate::files::{self, OnDisk};
 use crate::settings::{Layer, SPECS, Setting, Value};
 use crate::ssh::{Destination, SignIn, Ssh};
+use crate::visible::visible;
 
 pub const FILE: &str = "unidb.toml";
 const QUERIES: &str = "queries";
@@ -64,6 +65,11 @@ pub struct Connection {
 }
 
 impl Connection {
+    // The project file is someone else's text
+    pub fn shown_name(&self) -> String {
+        visible(&self.name)
+    }
+
     // What a person reads when the target changes, so every part that decides it is here
     pub fn details(&self) -> Vec<(String, String)> {
         let kind = match self.kind {

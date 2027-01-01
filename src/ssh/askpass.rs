@@ -271,7 +271,8 @@ impl Server {
                 Wanted::Secret(_) | Wanted::Other => QuestionKind::Secret,
             },
             about: self.asked.about.clone(),
-            text: plain(&request.prompt),
+            // The dialog marks what is not drawn, so nothing is taken out here
+            text: request.prompt.chars().take(MAX_PROMPT_CHARS).collect(),
             was_refused,
             answer: sender,
         };

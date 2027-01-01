@@ -135,6 +135,7 @@ async fn a_late_cancel_spares_the_next_statement_of_postgres() {
 // AND 20 more stop a statement with a warning when it is about to end
 // THEN every next statement runs to its end, and the warnings are read
 // AND neither of them is sent while a cancel has no answer
+// AND no text carries two commands, for a cancel between them leaves the session waiting
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn a_late_cancel_spares_the_next_statement_of_mysql() {
@@ -156,12 +157,31 @@ async fn a_late_cancel_spares_the_next_statement_of_mysql() {
             "select sleep(2), cast('x' as signed)",
             Ends::Stop(Duration::ZERO),
         ),
+        // Read by another protocol of the server
+        (
+            address.clone(),
+            "select cast(1 as float), sleep(2), cast('x' as signed)",
+            // Six round trips come before it on a read-only connection
+            Ends::Stop(Duration::from_millis(4_200)),
+        ),
+        (
+            address.clone(),
+            "select cast(1 as float), repeat('x', 1000) from information_schema.collations a, \
+             information_schema.collations b, information_schema.collations c",
+            Ends::RowLimit,
+        ),
     ] {
+        // With a FLOAT the warnings of the prepare are read too, as a part of the statement
+        let watched: &'static [&'static str] = if sql.contains("float") {
+            &["'next'"]
+        } else {
+            &["SHOW WARNINGS", "'next'"]
+        };
         next_runs_whole(
             &address,
             sql,
             ends,
-            &["SHOW WARNINGS", "'next'"],
+            watched,
             ("select 'next', sleep(0.5)", &["next", "0"]),
         )
         .await;

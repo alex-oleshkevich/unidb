@@ -607,7 +607,8 @@ async fn sql_puts_the_rows_back_in_postgres() {
     .await;
 }
 
-// As above, on a MySQL server
+// As above, on a MySQL server.
+// GIVEN also FLOAT columns with and without fixed decimals, and a DOUBLE of a hundred digits
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn sql_puts_the_rows_back_in_mysql() {
@@ -622,6 +623,50 @@ async fn sql_puts_the_rows_back_in_mysql() {
 update source set id = 0 where id = 2"#,
     )
     .await;
+
+    // The server finds every FLOAT and DOUBLE of the one table in the other
+    let address = server("UNIDB_TEST_MYSQL");
+    let create = "create table source (id int primary key, f float, fixed float(10, 2), d double, long_d double(255, 0))";
+    round_trip(
+        Engine::MySql,
+        &address,
+        create,
+        "insert into source values (1, 16777216, 1234567.89, 0, '1e100'), (2, 0.1, 0.1, 1e-16, 1),
+         (3, 7.038530691851209e-26, 16777217, 1e300, -1), (4, 1.401298464324817e-45, 0, 5e-324, 0),
+         (5, 3.4028234663852886e38, -0.01, 0.30000000000000004, 0), (6, null, null, null, null)",
+    )
+    .await;
+
+    let session = open(&address, Access::ReadOnly).await;
+    let same = "select count(*) from source s join copy c on s.id = c.id and s.f <=> c.f \
+                and s.fixed <=> c.fixed and s.d <=> c.d and s.long_d <=> c.long_d";
+    assert_eq!(all(&session, same).await.texts(), [["6"]]);
+}
+
+// Every format has the stored FLOAT of MySQL.
+// GIVEN 16777216 in a FLOAT column, which the server prints as 16777200
+// WHEN the table is exported to a text format
+// THEN the text has 16777216
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn every_format_has_the_stored_float() {
+    let address = server("UNIDB_TEST_MYSQL");
+    let writer = open(&address, Access::Write).await;
+    all(&writer, "drop table if exists whole_float").await;
+    all(&writer, "create table whole_float (f float)").await;
+    all(&writer, "insert into whole_float values (16777216)").await;
+
+    for format in Format::FILES.into_iter().chain([Format::Tabs]) {
+        // A sheet is packed
+        if format == Format::Xlsx {
+            continue;
+        }
+        let sql = "select * from whole_float";
+        let reader = open(&address, Access::ReadOnly).await;
+        let export = of_table(format, Engine::MySql, columns(&["f"]), reader, sql);
+        let text = written(export).await;
+        assert!(text.contains("16777216"), "{format:?}: {text}");
+    }
 }
 
 // SQL that names a column the server computes is refused when it is run again.

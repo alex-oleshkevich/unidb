@@ -75,6 +75,7 @@ use crate::settings::{Setting, Settings};
 use crate::ssh::{Asks, Question};
 use crate::text::read_zone;
 use crate::value::Related;
+use crate::visible::visible;
 
 const MESSAGE_CHARS: usize = 500;
 const STILL_SAVING: &str = "Still saving. Close anyway?";
@@ -427,7 +428,7 @@ impl Shell {
             .collect();
 
         let mut this = Self {
-            name: opened.name.into(),
+            name: visible(&opened.name).into(),
             settings: settings.clone(),
             entries,
             queries: opened.queries,
@@ -1302,7 +1303,7 @@ impl Shell {
             .map(|entry| {
                 (
                     entry.connection.connection_id.clone(),
-                    entry.connection.name.clone().into(),
+                    entry.connection.shown_name().into(),
                 )
             })
             .collect()
@@ -1331,7 +1332,7 @@ impl Shell {
                 };
                 (database(other) != database(connection), risk)
             })
-            .map(|other| (other.connection_id.clone(), other.name.clone()))
+            .map(|other| (other.connection_id.clone(), other.shown_name()))
     }
 
     // The text in a new tab on that connection, not run
@@ -1778,7 +1779,7 @@ impl Shell {
         }
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("Remove {}?", connection.name),
+            &format!("Remove {}?", connection.shown_name()),
             Some(&detail),
             &[PromptButton::ok("Remove"), PromptButton::cancel("Cancel")],
             cx,
@@ -2620,11 +2621,16 @@ impl Shell {
                     .enumerate()
                     .map(|(place, table)| Found {
                         icon: table_icon(table.kind),
-                        label: table.name.clone().into(),
+                        label: visible(&table.name).into(),
                         detail: if table.schema == catalog.current_schema {
-                            entry.connection.name.clone().into()
+                            entry.connection.shown_name().into()
                         } else {
-                            format!("{}, {}", table.schema, entry.connection.name).into()
+                            format!(
+                                "{}, {}",
+                                visible(&table.schema),
+                                entry.connection.shown_name()
+                            )
+                            .into()
                         },
                         is_production,
                         pick: Pick::Table {
@@ -2644,7 +2650,7 @@ impl Shell {
         all.extend(self.queries.iter().map(|path| {
             plain(
                 Lucide::FileCode,
-                file_title(path),
+                visible(&file_title(path)).into(),
                 Pick::Query(path.clone()),
             )
         }));
@@ -3027,7 +3033,7 @@ impl Shell {
                         return None;
                     }
 
-                    let title = tab.title.clone();
+                    let title = visible(&tab.title);
                     Some(
                         (!window.has_active_prompt())
                             .then(|| ask_close(STILL_SAVING, &title, window, cx)),
@@ -3315,7 +3321,7 @@ impl Shell {
                 return menu;
             };
             let node = row.node;
-            let name = entry.item().label.to_string();
+            let name = row.name.to_string();
             let item = |label: &'static str, run: Act| {
                 let shell = menu_shell.clone();
                 menu_item(label).on_click(move |_, window, cx| {
@@ -3424,8 +3430,8 @@ impl Shell {
             .iter()
             .map(|known| ProjectRow {
                 icon: Lucide::Folder,
-                label: file_title(&known.root),
-                detail: Some(shown_path(&known.root, home_dir.as_deref()).into()),
+                label: visible(&file_title(&known.root)).into(),
+                detail: Some(visible(&shown_path(&known.root, home_dir.as_deref())).into()),
                 is_current: Some(&known.root) == current,
             })
             .collect();
@@ -3539,7 +3545,7 @@ impl Shell {
                         row.child(tree::production_dot(palette))
                     })
                     .child(tree::engine_badge(connection.target.engine(), cx))
-                    .child(connection.name.clone())
+                    .child(connection.shown_name())
             }))
             .children(
                 active

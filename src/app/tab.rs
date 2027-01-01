@@ -11,6 +11,7 @@ use crate::catalog::ObjectKind;
 use crate::db::Access;
 use crate::layout::SavedTab;
 use crate::project::Connection;
+use crate::visible::visible;
 
 #[derive(Clone, PartialEq)]
 pub enum OpenTab {
@@ -49,8 +50,8 @@ impl OpenTab {
 
     pub fn title(&self, cx: &App) -> SharedString {
         match self {
-            Self::Query(tab) => tab.read(cx).title.clone(),
-            Self::Table(tab) => tab.read(cx).title(),
+            Self::Query(tab) => visible(&tab.read(cx).title).into(),
+            Self::Table(tab) => visible(&tab.read(cx).title()).into(),
         }
     }
 

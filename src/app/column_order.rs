@@ -9,11 +9,11 @@ use gpui_kit::{
 };
 use rever_ui::{Palette, icon_button};
 
-use super::CloseForm;
 use super::controls::normal;
 use super::dialogs::{DialogEvent, dialog_foot, dialog_frame, dialog_head};
 use super::grid::{Grid, short};
 use super::table_tab::TableTab;
+use super::{CloseForm, MoveColumnDown, MoveColumnUp};
 
 // Every change shows in the table behind at once
 pub struct ColumnOrder {
@@ -83,10 +83,7 @@ impl ColumnOrder {
 
     fn on_key(&mut self, event: &KeyDownEvent, count: usize, cx: &mut Context<Self>) {
         let last = count.saturating_sub(1);
-        let moves = event.keystroke.modifiers.alt;
         match event.keystroke.key.as_str() {
-            "up" if moves => self.shift(false, cx),
-            "down" if moves => self.shift(true, cx),
             "up" => self.select(self.selected.saturating_sub(1), cx),
             "down" => self.select((self.selected + 1).min(last), cx),
             "home" => self.select(0, cx),
@@ -157,8 +154,10 @@ impl Render for ColumnOrder {
             .children(rows);
 
         dialog_frame(400., cx)
-            .key_context("ConnectionForm")
+            .key_context("ConnectionForm ColumnOrder")
             .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(DialogEvent::Closed)))
+            .on_action(cx.listener(|this, _: &MoveColumnUp, _, cx| this.shift(false, cx)))
+            .on_action(cx.listener(|this, _: &MoveColumnDown, _, cx| this.shift(true, cx)))
             .child(dialog_head(palette).child("Order columns"))
             .child(list)
             .child(

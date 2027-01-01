@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::visible::visible;
 use gpui_kit::SharedString;
 use tokio::sync::watch;
 
@@ -46,8 +47,9 @@ impl Saves {
     pub fn names(&self) -> Vec<SharedString> {
         let mut names = Vec::new();
         for name in self.0.borrow().under_way.values() {
-            if !names.contains(name) {
-                names.push(name.clone());
+            let name = SharedString::from(visible(name));
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
 

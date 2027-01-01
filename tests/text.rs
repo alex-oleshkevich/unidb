@@ -4,6 +4,7 @@ use jiff::tz::TimeZone;
 use unidb::db::{Cell, Column, Row};
 use unidb::settings::{Layer, Setting, Settings, Value};
 use unidb::text::{CellStyle, local_time, table};
+use unidb::visible::{changed, message_line, short, visible};
 
 fn column(name: &str, type_name: &str) -> Column {
     Column {
@@ -134,4 +135,133 @@ fn writes_the_local_time() {
     for text in ["infinity", "0044-03-15 12:00:00+00 BC", ""] {
         assert_eq!(local_time(text, &zone), None, "{text}");
     }
+}
+
+// A number that the server rounded is not taken for the stored one.
+// GIVEN a column whose FLOAT came rounded, and one that came whole
+// WHEN the result is written as text
+// THEN only the name of the first one says so
+#[test]
+fn a_rounded_column_says_so() {
+    let columns = [column("reading", "float (rounded)"), column("id", "float")];
+    let row = Arc::new(vec![
+        Cell::Number("16777200".into()),
+        Cell::Number("1".into()),
+    ]);
+
+    let text = table(&columns, &[0, 1], &[row], 1, 1_000);
+
+    assert!(text.starts_with(" reading (rounded) | id\n"), "{text}");
+}
+
+// Text that differs only by what is not drawn is written differently.
+// GIVEN the names "shop" and "shop" with an invisible character in it
+// WHEN both are written for a person who decides by them
+// THEN they differ
+// AND two different invisible characters differ from each other
+// AND a text that spells a mark out differs from the text that is marked
+#[test]
+fn invisible_characters_are_marked() {
+    let odd = [
+        "shop\u{34f}",
+        "shop\u{200b}",
+        "shop\u{3164}",
+        "shop\u{fe0f}",
+        "shop\u{e0041}",
+        "shop\u{e000}",
+        "shop\u{2800}",
+        "shop\u{1d159}",
+        "shop\u{1}",
+        "shop ",
+        " shop",
+        "shop\u{a0}",
+        "shop\u{3000}",
+        "sh\u{200c}op",
+        "sh\u{200d}op",
+        "\u{301}shop",
+        "shop \u{301}",
+        "sho\u{301}\u{301}p",
+        "sho\u{338}\u{335}\u{338}p",
+        "shop⟨U+034F⟩",
+    ];
+    let mut written: Vec<String> = odd.iter().map(|name| visible(name)).collect();
+    written.extend(["shop", "shóp", "shop \u{2d}"].map(visible));
+    for (index, name) in written.iter().enumerate() {
+        assert!(!written[..index].contains(name), "{name:?} twice");
+    }
+    assert_eq!(visible("shop\u{34f}"), "shop⟨U+034F⟩");
+    assert_ne!(visible("😀\u{200d}😀"), visible("😀😀"));
+    assert_ne!(visible("❤\u{fe0f}\u{fe0f}"), visible("❤\u{fe0f}"));
+}
+
+// Ordinary text of any language is written as it is.
+// GIVEN names in Cyrillic, Arabic, Persian, Hindi, Thai, Japanese and with emoji
+// WHEN they are written for a person who decides by them
+// THEN nothing in them is changed
+#[test]
+fn ordinary_text_stays_as_it_is() {
+    for name in [
+        "prod db (eu)",
+        "Магазин",
+        "cafe\u{301}",
+        "قاعدة البيانات",
+        "مُحَمَّد \u{600}١٢",
+        "می\u{200c}روم",
+        "हिन्दी डेटाबेस",
+        "राष्ट्र लक्ष्मी মন্ত্রী",
+        "क्\u{200d}ष",
+        "क्\u{200c}ष",
+        "র\u{200d}\u{9cd}যাম",
+        "ที่นี่",
+        "データベース",
+        "❤\u{fe0f} 👍🏽 👩\u{200d}⚕\u{fe0f} 👨\u{200d}👩\u{200d}👧 1\u{fe0f}\u{20e3} 🇵🇱",
+        "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+    ] {
+        assert_eq!(visible(name), name);
+    }
+}
+
+// A long value that is cut still shows what is not drawn in it.
+// GIVEN a host of 200 characters with U+034F in the middle
+// WHEN it is cut to 72 characters
+// THEN the mark is still there
+#[test]
+fn a_cut_value_keeps_its_marks() {
+    let host = format!("{}\u{34f}{}", "a".repeat(100), "b".repeat(100));
+    assert!(short(&host, 72).contains("⟨U+034F⟩"));
+    assert_eq!(short(&"a".repeat(100), 10), "aaaaa…aaaaa");
+}
+
+// The two values of a changed row never look alike for want of a glyph.
+// GIVEN a value and the same value with a joiner, a selector or a space that may draw nothing
+// WHEN they are written as the row of a thing that changed
+// THEN they differ
+#[test]
+fn a_changed_row_takes_nothing_on_trust() {
+    for (before, after) in [
+        ("हिन्दी", "हिन्\u{200d}दी"),
+        ("தமிழ்நாடு", "தமிழ்\u{200c}நாடு"),
+        ("shop©", "shop©\u{fe0f}"),
+        ("ی\u{64e}\u{200c}ر", "ی\u{200c}\u{64e}ر"),
+        ("/srv/production-database", "/srv/production- database"),
+    ] {
+        let (before_shown, after_shown) = changed(before, after);
+        assert!(
+            before_shown.contains("⟨U+") || after_shown.contains("⟨U+"),
+            "{before:?} {after:?}"
+        );
+    }
+    assert_eq!(changed("Not verified", "Verified").0, "Not verified");
+}
+
+// A message keeps its indent and marks what else is not drawn.
+// GIVEN a line of an SSH question indented with spaces, with U+200B in it
+// WHEN it is written for the dialog
+// THEN the indent is four spaces and the mark is there
+#[test]
+fn a_message_keeps_its_indent() {
+    assert_eq!(
+        message_line("\tknown\u{200b}_hosts:12 \r"),
+        "    known⟨U+200B⟩_hosts:12"
+    );
 }
