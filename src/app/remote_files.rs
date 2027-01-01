@@ -14,6 +14,7 @@ use rever_ui::{Palette, palette};
 
 use super::dialogs::dialog_frame;
 use crate::db::RemoteFolder;
+use crate::visible::visible;
 
 const WIDTH: f32 = 544.;
 const UP: &str = "..";
@@ -120,7 +121,7 @@ impl Render for RemoteFiles {
                     ""
                 };
                 (
-                    format!("{}:{}{cut}", self.host, folder.path).into(),
+                    visible(&format!("{}:{}{cut}", self.host, folder.path)).into(),
                     colors.muted,
                 )
             }
@@ -151,7 +152,7 @@ impl Render for RemoteFiles {
 }
 
 fn item(name: &str, is_folder: bool) -> CommandItem {
-    let name = SharedString::from(name.to_string());
+    let name = SharedString::from(visible(name));
 
     CommandItem::new()
         .label(name.clone())

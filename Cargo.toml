@@ -10,10 +10,12 @@ atomic-write-file = "0.3.1"
 clap = { version = "4.6.10", default-features = false, features = ["derive", "std", "help", "usage"] }
 crc = "3.4.0"
 directories = "6.0.0"
+emojis = "0.9.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 glob = "0.3.4"
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "tree-sitter", "tree-sitter-sql"] }
 hex = "0.4.3"
+icu_properties = "2.4.0"
 jiff = "1.1.1"
 keyring = "4.2.0"
 keyring-core = "1.1.1"
@@ -44,6 +46,7 @@ tokio-postgres-rustls = "0.14.0"
 toml_edit = { version = "0.25.21", features = ["serde"] }
 tree-sitter = "=0.27.2"
 tree-sitter-sequel = "0.3.13"
+unicode-segmentation = "1.14.0"
 unicode-width = "0.2"
 ureq = { version = "3.6.1", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 url = "2.5.9"

@@ -32,6 +32,7 @@ use crate::settings::{
     Control, Layer, MAX_TEXT_CHARS, Origin, Page, SPECS, Setting, Settings, Spec, Value, matches,
     search,
 };
+use crate::visible::visible;
 
 const WIDTH: f32 = 860.;
 const HEIGHT: f32 = 560.;
@@ -938,7 +939,7 @@ fn stored(runtime: &Runtime, state: &State) -> Result<Vec<Stored>, SecretError> 
             };
             names
                 .entry(connection.keyring_account(to.as_ref()))
-                .or_insert_with(|| short(&connection.name));
+                .or_insert_with(|| short(&connection.shown_name()));
         }
     }
 
@@ -948,8 +949,10 @@ fn stored(runtime: &Runtime, state: &State) -> Result<Vec<Stored>, SecretError> 
             let (name, detail) =
                 described(&account).unwrap_or_else(|| (account.clone(), account.clone()));
             Stored {
-                name: names.remove(&account).unwrap_or_else(|| short(&name)),
-                detail: short(&detail),
+                name: names
+                    .remove(&account)
+                    .unwrap_or_else(|| short(&visible(&name))),
+                detail: short(&visible(&detail)),
                 account,
                 is_forgotten: false,
                 error: None,
@@ -966,7 +969,8 @@ fn stored(runtime: &Runtime, state: &State) -> Result<Vec<Stored>, SecretError> 
             .enumerate()
             .any(|(place, other)| place != index && *other == shown[index]);
         if is_like_another {
-            stored.detail = stored.account.chars().take(MAX_ACCOUNT_CHARS).collect();
+            let account = visible(&stored.account);
+            stored.detail = account.chars().take(MAX_ACCOUNT_CHARS).collect();
         }
     }
 
