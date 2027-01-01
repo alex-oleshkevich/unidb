@@ -21,7 +21,6 @@ The screenshot is the design mockup in `docs/mockups/index.html`, not a running 
 - SSH tunnels through your own `ssh`: its config, agent, known hosts and jump hosts.
 - SQLite files on a server: read live through its `python3`, or downloaded as a copy.
 
-
 ## Requirements
 
 - Linux with Wayland. X11 is not supported. Release archives also exist for macOS on Apple silicon (aarch64): they are built and tested on each release, but not yet run live.
