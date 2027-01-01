@@ -916,6 +916,76 @@ fn a_form_without_its_focus_closes(cx: &mut TestAppContext) {
     assert!(!is_open(cx));
 }
 
+// A field that leaves the screen gives the keyboard to another one.
+// GIVEN a new form with the caret in a field of the host, the CA file or the SSH password
+// WHEN SQLite is chosen, an address of SQLite is pasted, TLS is turned off or the agent signs in
+// THEN what is typed goes into the name, or the SSH host on the SSH page, and Escape closes the form
+#[gpui_kit::test]
+fn a_form_gives_the_keyboard_to_a_field_it_still_has(cx: &mut TestAppContext) {
+    let opening = open("", cx);
+    let click = |id: (&'static str, usize), cx: &mut TestAppContext| {
+        opening.with(cx, |window, cx| window.click(id, cx));
+    };
+    let takes_the_keyboard = |label: &str, cx: &mut TestAppContext| {
+        let before = opening.value(label, cx);
+        opening.with(cx, |window, cx| window.input("z", cx));
+        assert_eq!(opening.value(label, cx), format!("{before}z"), "{label}");
+        opening.press("escape", cx);
+        assert!(!opening.with(cx, |window, _| window.try_find("save").is_some()));
+        opening.with(cx, |window, cx| window.click("new-connection", cx));
+    };
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+
+    opening.type_into("Host", "db", cx);
+    click(("engine", 2), cx);
+    takes_the_keyboard("Name", cx);
+
+    opening.type_into("Host", "db", cx);
+    opening.paste("sqlite:///tmp/till.db", cx);
+    takes_the_keyboard("Name", cx);
+
+    click(("tls", 2), cx);
+    opening.type_into("CA file", "ca.pem", cx);
+    click(("tls", 0), cx);
+    takes_the_keyboard("Name", cx);
+
+    click(("page", 1), cx);
+    opening.with(cx, |window, cx| window.click("through-ssh", cx));
+    click(("sign-in", 2), cx);
+    opening.type_into("SSH password", "x", cx);
+    click(("sign-in", 0), cx);
+    takes_the_keyboard("SSH host", cx);
+}
+
+// Enter in a field saves the connection, as "Save and connect" does.
+// GIVEN a form of SQLite with the caret in its name
+// WHEN Enter is pressed with no name, held down with one, and then pressed
+// THEN the form says what is missing, stays for the held key, and closes with the connection saved
+#[gpui_kit::test]
+fn enter_in_a_field_saves_the_connection(cx: &mut TestAppContext) {
+    let opening = open("", cx);
+    let is_open =
+        |cx: &mut TestAppContext| opening.with(cx, |window, _| window.try_find("save").is_some());
+    opening.with(cx, |window, cx| window.click("new-connection", cx));
+    opening.with(cx, |window, cx| window.click(("engine", 2_usize), cx));
+    opening.type_into("File", "till.db", cx);
+
+    opening.press("enter", cx);
+    assert_eq!(opening.check(cx), "Enter a name");
+
+    opening.type_into("Name", "till", cx);
+    opening.hold("enter", cx);
+    assert!(is_open(cx));
+
+    opening.press("enter", cx);
+    wait_until("the form stays", || {
+        cx.run_until_parked();
+        !is_open(cx)
+    });
+    let file = fs::read_to_string(opening.root.path().join("unidb.toml")).unwrap();
+    assert!(file.contains("name = \"till\""), "{file}");
+}
+
 // Certificates named for one server are not shown to the next one.
 // GIVEN a new form with an address that names a CA, a certificate and a key
 // WHEN an address of another server without them is pasted
