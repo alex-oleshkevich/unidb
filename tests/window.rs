@@ -2675,6 +2675,138 @@ fn a_timeout_does_not_end_offline(cx: &mut TestAppContext) {
     }
 }
 
+// A tab with a session, a tree that could not read the file, and the file readable again
+fn open_marked(timeout: u32, cx: &mut TestAppContext) -> Opening {
+    let opening = open_timed(timeout, cx);
+    let file = opening.root.path().join("till.db");
+    fs::write(&file, "").unwrap();
+    opening.with(cx, |window, cx| {
+        window.input("create table ran (id integer)", cx);
+    });
+    opening.press("secondary-enter", cx);
+    wait_until("the query did not run", || {
+        opening.is_online(cx) && opening.outcomes() == [Outcome::Done]
+    });
+    let content = fs::read(&file).unwrap();
+    fs::write(&file, "x".repeat(content.len())).unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+    fs::write(&file, content).unwrap();
+
+    opening
+}
+
+// The second statement answers nothing by itself
+const ANSWER_THEN_ENDLESS: &str = "select 1; insert into ran with recursive n(i) as \
+    (select 1 union all select i + 1 from n where i < 300000000) select count(*) from n";
+
+// An answer clears "offline" also when the script is stopped after it.
+// GIVEN a connection that is offline, and a tab whose server answers again
+// WHEN a script of "select 1" and an endless insert is run, and Stop is clicked
+// THEN the connection is not offline any more
+#[gpui_kit::test]
+fn a_stopped_script_ends_offline(cx: &mut TestAppContext) {
+    let opening = open_marked(0, cx);
+    opening.press("secondary-a", cx);
+    opening.paste(ANSWER_THEN_ENDLESS, cx);
+    opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
+    wait_until("the insert does not run", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes().len() == 2 && opening.sees("Stop", cx)
+    });
+
+    opening.with(cx, |window, cx| window.click("stop", cx));
+
+    wait_until("not stopped", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes().len() == 3
+    });
+    wait_until("still offline", || opening.is_online(cx));
+}
+
+// The statement timeout of a later statement does not take back the answer of an earlier one.
+// GIVEN a connection that is offline, and a tab whose server answers again
+// WHEN a script of "select 1" and an endless insert is stopped by the timeout of 1 s
+// THEN the connection is not offline any more
+#[gpui_kit::test]
+fn a_timed_out_script_ends_offline(cx: &mut TestAppContext) {
+    let opening = open_marked(1, cx);
+    opening.press("secondary-a", cx);
+    opening.paste(ANSWER_THEN_ENDLESS, cx);
+    opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
+
+    wait_until("it was not stopped", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes().first() == Some(&Outcome::TimedOut)
+    });
+    wait_until("still offline", || opening.is_online(cx));
+}
+
+// The table "items" with two rows on the screen, a tree that could not read the file, and the file
+// readable again
+fn open_marked_items(cx: &mut TestAppContext) -> Opening {
+    let opening = open_items(cx);
+    let file = opening.root.path().join("till.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("insert into items values (7), (9223372036854775807)")
+        .unwrap();
+    opening.filter("id > 0", cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("7").is_empty()
+    });
+    let content = fs::read(&file).unwrap();
+    fs::write(&file, "x".repeat(content.len())).unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+    fs::write(&file, content).unwrap();
+
+    opening
+}
+
+// A page that has begun to come is an answer, also when it is stopped.
+// GIVEN a table and a connection that is offline
+// WHEN a page gives its first row and no more
+// THEN the connection is not offline any more, while Stop is still offered
+#[gpui_kit::test]
+fn a_page_that_begins_ends_offline(cx: &mut TestAppContext) {
+    let opening = open_marked_items(cx);
+
+    // The second row counts to the largest id in the table
+    opening.filter(
+        "id = 7 or id <= (with recursive n(x) as (select 1 union all select x + 1 from n \
+         where x < 300000000) select count(*) from n)",
+        cx,
+    );
+
+    wait_until("still offline", || {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        opening.sees("Stop", cx) && opening.is_online(cx)
+    });
+    opening.with(cx, |window, cx| window.click("stop", cx));
+    assert!(opening.is_online(cx));
+}
+
+// An export reads the server too, also one that then fails.
+// GIVEN a table and a connection that is offline
+// WHEN the rows of the filter are saved into a folder that is not there
+// THEN the connection is not offline any more
+#[gpui_kit::test]
+fn an_export_ends_offline(cx: &mut TestAppContext) {
+    let opening = open_marked_items(cx);
+
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    opening.with(cx, |window, cx| window.click("export-save", cx));
+    opening.with(cx, |_, _| {});
+    let path = opening.root.path().join("gone/items.csv");
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+
+    wait_until("still offline", || {
+        opening.with(cx, |_, _| {});
+        opening.is_online(cx)
+    });
+}
+
 // A database of its own on the test server, with ORDERS in it
 struct Served {
     runtime: Runtime,
@@ -2882,6 +3014,91 @@ fn only_the_user_sends_an_ended_page_again(cx: &mut TestAppContext) {
         opening.with(cx, |_, _| {});
         served.sleepers() == 1
     });
+}
+
+// An answer clears "offline" also when the mark came in the middle of the script.
+// GIVEN a script whose first statement has answered, and a tree that loses the server after that
+// WHEN the server is back and the second statement answers
+// THEN the connection is not offline any more, and it stays so after Stop
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_later_answer_of_a_script_ends_offline(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_mid_script", cx);
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| {
+        // The last one answers nothing before its end
+        let last = "do 'begin perform pg_sleep(60); end'";
+        window.input(&format!("select 1; select pg_sleep(8); {last}"), cx);
+    });
+    opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
+    wait_until("the first statement did not answer", || {
+        opening.with(cx, |_, _| {});
+        served.sleepers() == 1 && outcomes(&served.history).len() == 1
+    });
+
+    served.go_away("state <> 'active'");
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+    served.accept(true);
+    // The second statement is still running, so nothing has answered since the mark
+    assert_eq!(outcomes(&served.history).len(), 1);
+
+    wait_until("still offline", || {
+        opening.with(cx, |_, _| {});
+        outcomes(&served.history).len() == 2 && opening.is_online(cx)
+    });
+    opening.with(cx, |window, cx| window.click("stop", cx));
+    wait_until("not stopped", || {
+        opening.with(cx, |_, _| {});
+        served.sleepers() == 0
+    });
+    assert!(opening.is_online(cx));
+}
+
+// The last statement of a script is heard, also when an earlier one could not bring the tree back.
+// GIVEN a connection that is offline, and a server that still takes no new session
+// WHEN "select 1" answers, the server takes sessions again, and the last statement ends
+// THEN the connection is not offline any more
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn the_last_statement_of_a_script_ends_offline(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_last", cx);
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| window.input("select 0", cx));
+    opening.press("secondary-enter", cx);
+    wait_until("the tab has no session", || {
+        opening.with(cx, |_, _| {});
+        outcomes(&served.history).len() == 1
+    });
+    // The session of the tab is the newest one
+    served.go_away(
+        "backend_start < (select max(backend_start) from pg_stat_activity \
+         where datname = 'ended_last')",
+    );
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+
+    opening.press("secondary-a", cx);
+    opening.paste("select 1; do 'begin perform pg_sleep(8); end'", cx);
+    opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
+    wait_until("the first statement did not answer", || {
+        opening.with(cx, |_, _| {});
+        served.history.list("").unwrap().len() == 2
+    });
+    // The look that this answer started is refused
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(2) {
+        opening.with(cx, |_, _| {});
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(opening.sees("Reconnect", cx));
+    served.accept(true);
+
+    wait_until("still offline", || {
+        opening.with(cx, |_, _| {});
+        outcomes(&served.history).len() == 3 && opening.is_online(cx)
+    });
+    assert_eq!(outcomes(&served.history), [Outcome::Done; 3]);
 }
 
 // A refused login is not "offline", and the page it kept back is read all the same.

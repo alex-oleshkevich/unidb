@@ -141,6 +141,8 @@ pub struct QueryTab {
     history: Entity<HistoryPanel>,
     // The statement that runs now, kept until its result is known
     sent: Option<Command>,
+    // Since the run started, or the tree last looked at a server that was not marked
+    is_answer_told: bool,
     _run: Option<Task<()>>,
     _output: Option<Task<()>>,
     _fix: Option<Task<()>>,
@@ -280,6 +282,7 @@ impl QueryTab {
             allow_focus: cx.focus_handle(),
             history: entry.history.clone(),
             sent: None,
+            is_answer_told: false,
             _run: None,
             _output: None,
             _fix: None,
@@ -1046,6 +1049,7 @@ impl QueryTab {
         let count = queue.len();
         self.dropped = 0;
         self.total = count;
+        self.is_answer_told = false;
         self.results = queue
             .iter()
             .take(MAX_RESULTS)
@@ -1262,8 +1266,13 @@ impl QueryTab {
     }
 
     fn receive(&mut self, index: usize, event: Event, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(event, Event::Columns(_)) && self.is_last(index) {
-            self.recheck(Heard::Answer, window, cx);
+        // Rows and notices come again and again, so they are news only once
+        if matches!(
+            event,
+            Event::Columns(_) | Event::Rows(_) | Event::Messages(_)
+        ) {
+            let is_end = matches!(event, Event::Columns(_)) && self.is_last(index);
+            self.answered(is_end, window, cx);
         }
         let pane = &mut self.results[index];
         match event {
@@ -1309,8 +1318,8 @@ impl QueryTab {
         };
         match &end {
             End::Failed(error) => self.recheck(Heard::of(error), window, cx),
-            End::Complete { .. } | End::Stopped | End::CarriedOut if self.is_last(index) => {
-                self.recheck(Heard::Answer, window, cx);
+            End::Complete { .. } | End::Stopped | End::CarriedOut => {
+                self.answered(self.is_last(index), window, cx);
             }
             // It can be cancelled before it is sent
             _ => {}
@@ -1380,6 +1389,19 @@ impl QueryTab {
                 })
                 .ok();
         });
+    }
+
+    // Any statement of a run shows that the server is there. Of those between the first and the
+    // last one is enough, or a tree that can not connect would be tried again after each
+    fn answered(&mut self, is_last: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::replace(&mut self.is_answer_told, true) || is_last {
+            self.recheck(Heard::Answer, window, cx);
+        }
+    }
+
+    // The next answer is news again
+    pub fn tell_again(&mut self) {
+        self.is_answer_told = false;
     }
 
     fn open_on_offer(&self, error: &DbError, cx: &App) -> Option<Offer> {
