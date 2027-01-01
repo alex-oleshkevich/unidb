@@ -22,10 +22,11 @@ pub const MAX_COPY_MEGABYTES: usize = 32;
 const MAX_SHEET_ROWS: usize = 1_048_576;
 // A sheet shows no more digits of a number than these
 const SHEET_DIGITS: usize = 15;
-// An insert does not know whether its table counts, and MySQL numbers a 0 anew there
-const KEEP_ZERO: &[u8] = b"set @unidb_sql_mode = @@sql_mode, \
+// An insert does not know whether its table counts, and MySQL numbers a 0 anew there. The mode
+// saved by a load that stopped halfway is still the one to return to
+const KEEP_ZERO: &[u8] = b"set @unidb_sql_mode = coalesce(@unidb_sql_mode, @@sql_mode), \
 sql_mode = concat_ws(',', nullif(@@sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO');\n";
-const KEEP_ZERO_NO_MORE: &[u8] = b"set sql_mode = @unidb_sql_mode;\n";
+const KEEP_ZERO_NO_MORE: &[u8] = b"set sql_mode = @unidb_sql_mode, @unidb_sql_mode = null;\n";
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +301,7 @@ struct Writer<W> {
     // "insert into … values (", the same for every row
     insert: String,
     workbook: Workbook,
+    keeps_zero: bool,
     rows: usize,
 }
 
@@ -341,6 +343,7 @@ impl<W: Write + Send> Writer<W> {
             names,
             insert,
             workbook: Workbook::new(),
+            keeps_zero: false,
             rows: 0,
         };
         writer.start(columns, folder)?;
@@ -421,8 +424,12 @@ impl<W: Write + Send> Writer<W> {
                 self.out.write_all(b"\n")?;
             }
             Format::Sql => {
-                if self.engine == Engine::MySql && self.rows == 0 {
+                if self.engine == Engine::MySql
+                    && !self.keeps_zero
+                    && cells.iter().any(|cell| is_zero(cell))
+                {
                     self.out.write_all(KEEP_ZERO)?;
+                    self.keeps_zero = true;
                 }
                 self.out.write_all(self.insert.as_bytes())?;
                 for (place, cell) in cells.iter().enumerate() {
@@ -494,9 +501,7 @@ impl<W: Write + Send> Writer<W> {
                 self.out.write_all(after)?;
             }
             Format::Xlsx => self.workbook.save_to_writer(self.out)?,
-            Format::Sql if self.engine == Engine::MySql && self.rows > 0 => {
-                self.out.write_all(KEEP_ZERO_NO_MORE)?;
-            }
+            Format::Sql if self.keeps_zero => self.out.write_all(KEEP_ZERO_NO_MORE)?,
             Format::Csv | Format::Tabs | Format::JsonLines | Format::Sql | Format::Markdown => {}
         }
 
@@ -597,6 +602,11 @@ pub fn is_whole(cell: &Cell) -> bool {
         Cell::Bytes { head, len } => head.len() == *len,
         Cell::CutText { .. } => false,
     }
+}
+
+// A text is counted as the number it reads as
+fn is_zero(cell: &Cell) -> bool {
+    matches!(cell, Cell::Number(text) | Cell::Text(text) if text.trim().parse::<f64>() == Ok(0.0))
 }
 
 // Asked only of whole values

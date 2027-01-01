@@ -533,7 +533,7 @@ async fn round_trip(engine: Engine, address: &str, create: &str, insert: &str) {
     };
     let reader = open(address, Access::ReadOnly).await;
 
-    let mut export = of_table(
+    let export = of_table(
         Format::Sql,
         engine,
         before.columns.clone(),
@@ -543,6 +543,11 @@ async fn round_trip(engine: Engine, address: &str, create: &str, insert: &str) {
     let script = written(export).await;
     // The program that reads the file would drop the one and end at the other
     assert!(!script.contains(['\r', '\0']), "{script:?}");
+    // As a load that stopped halfway leaves the session
+    if mode.is_some() {
+        let first = statements(&script, engine).into_iter().next().unwrap();
+        assert!(all(&writer, &script[first]).await.is_complete());
+    }
     for place in statements(&script, engine) {
         let sql = &script[place];
         let seen = all(&writer, sql).await;
@@ -614,7 +619,7 @@ update source set id = 0 where id = 2"#,
 
 // SQL that names a column the server computes is refused when it is run again.
 // GIVEN a table with a plain column and one computed from it, on each server
-// AND on PostgreSQL an identity column, on MySQL a counted one
+// AND on PostgreSQL an identity column, on MySQL a counted one that anyone may fill
 // WHEN the catalog is read
 // THEN it tells them apart
 #[tokio::test(flavor = "multi_thread")]
@@ -649,7 +654,7 @@ async fn knows_who_fills_a_column() {
         let first = if engine == Engine::Postgres {
             Fill::Identity
         } else {
-            Fill::Counter
+            Fill::Anyone
         };
         assert_eq!(fills, [first, Fill::Anyone, Fill::Computed, Fill::Anyone]);
     }
@@ -683,23 +688,39 @@ async fn one_row_is_one_object() {
 }
 
 // An id of 0 stays 0 in whatever MySQL table takes the SQL of a query result.
-// GIVEN the rows 0 and 1 of a MySQL result, which does not say what counts them
+// GIVEN MySQL results, which do not say what counts their rows
 // WHEN they are written as SQL
-// THEN the inserts keep a 0 as it is, and the session gets its mode back behind them
+// THEN from the first row with a 0, as a number or a text, the inserts keep it, and the session
+// gets its mode back behind them
+// AND a result without a 0 is only its inserts
 #[tokio::test(flavor = "multi_thread")]
 async fn mysql_sql_of_a_result_keeps_a_zero() {
-    let rows = vec![vec![number("0")], vec![number("1")]];
-    let mut export = export(Options::new(Format::Sql), &["id"], rows);
-    export.engine = Engine::MySql;
+    let mysql = |rows| {
+        let mut export = export(Options::new(Format::Sql), &["id"], rows);
+        export.engine = Engine::MySql;
+        written(export)
+    };
 
-    let sql = written(export).await;
+    for zero in [number("0"), text("0")] {
+        let shown = if matches!(zero, Cell::Text(_)) {
+            "'0'"
+        } else {
+            "0"
+        };
+        let sql = mysql(vec![vec![number("1")], vec![zero], vec![number("2")]]).await;
+        assert_eq!(
+            sql,
+            format!(
+                "insert into `notes` (`id`) values (1);\n\
+                 set @unidb_sql_mode = coalesce(@unidb_sql_mode, @@sql_mode), \
+                 sql_mode = concat_ws(',', nullif(@@sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO');\n\
+                 insert into `notes` (`id`) values ({shown});\n\
+                 insert into `notes` (`id`) values (2);\n\
+                 set sql_mode = @unidb_sql_mode, @unidb_sql_mode = null;\n"
+            )
+        );
+    }
 
-    assert_eq!(
-        sql,
-        "set @unidb_sql_mode = @@sql_mode, \
-         sql_mode = concat_ws(',', nullif(@@sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO');\n\
-         insert into `notes` (`id`) values (0);\n\
-         insert into `notes` (`id`) values (1);\n\
-         set sql_mode = @unidb_sql_mode;\n"
-    );
+    let sql = mysql(vec![vec![number("10")]]).await;
+    assert_eq!(sql, "insert into `notes` (`id`) values (10);\n");
 }
