@@ -36,6 +36,6 @@ test *args:
 mockup port="8771":
     python3 -m http.server {{port}} --bind 127.0.0.1 -d docs/mockups
 
-[doc("run all tests, PostgreSQL and MySQL in throwaway containers")]
+[doc("run all tests, PostgreSQL, MySQL and MariaDB in throwaway containers")]
 test-servers *args:
     scripts/test-servers.sh "$@"

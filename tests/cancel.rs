@@ -11,6 +11,7 @@ const POSTGRES: &str = "UNIDB_TEST_POSTGRES";
 const MYSQL: &str = "UNIDB_TEST_MYSQL";
 const DELAY: Duration = Duration::from_millis(300);
 const TRIES: u32 = 20;
+const PATIENCE: Duration = Duration::from_secs(40);
 
 // A statement, and how the program comes to cancel it
 #[derive(Clone, Copy, Debug)]
@@ -50,8 +51,10 @@ async fn next_runs_whole(
             tokio::time::sleep(first + Duration::from_millis(100) * number).await;
             run.cancel();
         }
-        let seen = finish(&mut run).await;
-        let next_seen = all(&session, next.0).await;
+        let both = async { (finish(&mut run).await, all(&session, next.0).await) };
+        let Ok((seen, next_seen)) = tokio::time::timeout(PATIENCE, both).await else {
+            return (vec![format!("{number} {access:?}: no end")], way.cancels());
+        };
 
         let what = format!("{number} {access:?} {ends:?} {sql}: {:?}", seen.end);
         let ended_well = match (ends, &seen.end) {
@@ -137,8 +140,7 @@ async fn a_late_cancel_spares_the_next_statement_of_postgres() {
 async fn a_late_cancel_spares_the_next_statement_of_mysql() {
     let address = server(MYSQL);
     let sleeps = "select sleep(60) from information_schema.tables";
-    let rows = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 900) \
-                select a.i from n a, n b, n c";
+    let rows = "select 1 from information_schema.columns a, information_schema.columns b";
     for (address, sql, ends) in [
         (
             format!("{address}?ssl-mode=REQUIRED"),
