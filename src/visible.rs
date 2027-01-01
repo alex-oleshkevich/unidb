@@ -35,6 +35,15 @@ pub fn visible(text: &str) -> String {
     joined(&pieces(text, false))
 }
 
+// A line of a message, whose indent is its layout
+pub fn message_line(line: &str) -> String {
+    let line = line.replace('\t', "    ");
+    let text = line.trim_end_matches([' ', '\r']);
+    let words = text.trim_start_matches(' ');
+
+    format!("{}{}", &text[..text.len() - words.len()], visible(words))
+}
+
 // The two values of a thing that changed, which the user tells apart. No joiner and no emoji is
 // taken on trust: where a script allows one, the font can still draw nothing for it
 pub fn changed(before: &str, after: &str) -> (String, String) {
@@ -128,7 +137,8 @@ fn read<'a>(
             continue;
         }
 
-        // The second of two equal marks is drawn over the first
+        // The second of two equal marks on a letter is drawn over the first. A cluster can hold
+        // several letters, as a Hindi conjunct does
         let mut marks = HashSet::new();
         for (inside, next) in cluster.char_indices() {
             let place = part.start + at + inside;
@@ -161,6 +171,7 @@ fn read<'a>(
             } else {
                 pieces.push(Piece::Text(&text[place..end]));
                 if !is_joiner && !is_combining {
+                    marks.clear();
                     has_base = next != ' ';
                 }
             }

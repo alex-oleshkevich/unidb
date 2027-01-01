@@ -24,7 +24,7 @@ use super::theme::Colors;
 use crate::catalog::{Catalog, Named, ObjectKind, Table};
 use crate::db::Engine;
 use crate::project::ConnectionKind;
-use crate::visible::visible;
+use crate::visible::{message_line, visible};
 
 const ROW_HEIGHT: f32 = 26.;
 const INDENT: f32 = 14.;
@@ -135,7 +135,11 @@ impl Builder<'_> {
             || (!self.filter.is_empty() && matches!(node, Node::Schema | Node::Group));
         // A message of a server has lines; a name that breaks must not lose its end
         let shown = if matches!(node, Node::Note(_)) {
-            label.lines().map(visible).collect::<Vec<_>>().join("\n")
+            label
+                .lines()
+                .map(message_line)
+                .collect::<Vec<_>>()
+                .join("\n")
         } else {
             visible(label)
         };
@@ -179,7 +183,7 @@ impl Builder<'_> {
             let ssh = entry.connection.ssh.as_ref();
             row.detail = ssh
                 .filter(|_| engine == Engine::Sqlite)
-                .map(|ssh| ssh.host().into());
+                .map(|ssh| visible(ssh.host()).into());
             row.is_production = entry.connection.kind == ConnectionKind::Production;
             // A server that answers with a refusal is not offline
             row.is_offline = entry

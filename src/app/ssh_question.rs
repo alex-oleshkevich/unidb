@@ -17,7 +17,7 @@ use super::controls::{normal, text_input};
 use super::dialogs::{dialog_foot, dialog_frame, dialog_head, ignore_held, is_enter};
 use crate::db::Password;
 use crate::ssh::{Question, QuestionKind};
-use crate::visible::{short, visible};
+use crate::visible::{message_line, short};
 
 const TITLE_CHARS: usize = 60;
 // What is typed before the first pause was meant for the place that had the focus
@@ -71,7 +71,7 @@ impl SshQuestion {
             .text
             .lines()
             .filter(|line| !line.trim().is_empty() && !line.contains("(yes/no"))
-            .map(|line| visible(&line.trim_end_matches([' ', '\r']).replace('\t', "    ")).into())
+            .map(|line| message_line(line).into())
             .collect();
 
         Self {

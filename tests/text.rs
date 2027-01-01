@@ -4,7 +4,7 @@ use jiff::tz::TimeZone;
 use unidb::db::{Cell, Column, Row};
 use unidb::settings::{Layer, Setting, Settings, Value};
 use unidb::text::{CellStyle, local_time, table};
-use unidb::visible::{changed, short, visible};
+use unidb::visible::{changed, message_line, short, visible};
 
 fn column(name: &str, type_name: &str) -> Column {
     Column {
@@ -191,6 +191,7 @@ fn ordinary_text_stays_as_it_is() {
         "مُحَمَّد \u{600}١٢",
         "می\u{200c}روم",
         "हिन्दी डेटाबेस",
+        "राष्ट्र लक्ष्मी মন্ত্রী",
         "क्\u{200d}ष",
         "क्\u{200c}ष",
         "র\u{200d}\u{9cd}যাম",
@@ -234,4 +235,16 @@ fn a_changed_row_takes_nothing_on_trust() {
         );
     }
     assert_eq!(changed("Not verified", "Verified").0, "Not verified");
+}
+
+// A message keeps its indent and marks what else is not drawn.
+// GIVEN a line of an SSH question indented with spaces, with U+200B in it
+// WHEN it is written for the dialog
+// THEN the indent is four spaces and the mark is there
+#[test]
+fn a_message_keeps_its_indent() {
+    assert_eq!(
+        message_line("\tknown\u{200b}_hosts:12 \r"),
+        "    known⟨U+200B⟩_hosts:12"
+    );
 }
