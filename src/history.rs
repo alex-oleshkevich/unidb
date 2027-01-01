@@ -46,9 +46,12 @@ create table if not exists clears (
 pub enum Outcome {
     Done,
     Stopped,
+    TimedOut,
     Failed,
     // With the connection, so nobody knows what the server did
     Lost,
+    // Let go before its end was heard
+    Unknown,
 }
 
 impl Outcome {
@@ -56,8 +59,10 @@ impl Outcome {
         match self {
             Self::Done => "done",
             Self::Stopped => "stopped",
+            Self::TimedOut => "timed out",
             Self::Failed => "failed",
             Self::Lost => "lost",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -65,7 +70,9 @@ impl Outcome {
         match name {
             "done" => Self::Done,
             "stopped" => Self::Stopped,
+            "timed out" => Self::TimedOut,
             "lost" => Self::Lost,
+            "unknown" => Self::Unknown,
             _ => Self::Failed,
         }
     }

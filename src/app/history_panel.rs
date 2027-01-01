@@ -402,8 +402,10 @@ fn shown(index: usize, row: &Row, marks: Option<Marks>, has_focus: bool, cx: &Ap
     let result = match past.outcome {
         Outcome::Done => duration(past.millis),
         Outcome::Stopped => "stopped".to_string(),
+        Outcome::TimedOut => "timed out".to_string(),
         Outcome::Failed => "failed".to_string(),
         Outcome::Lost => "connection lost".to_string(),
+        Outcome::Unknown => "end not known".to_string(),
     };
     let first = match marks {
         Some(marks) => div()
@@ -452,7 +454,10 @@ fn shown(index: usize, row: &Row, marks: Option<Marks>, has_focus: bool, cx: &Ap
                         .child(
                             div()
                                 .when(
-                                    matches!(past.outcome, Outcome::Failed | Outcome::Lost),
+                                    matches!(
+                                        past.outcome,
+                                        Outcome::TimedOut | Outcome::Failed | Outcome::Lost
+                                    ),
                                     |result| result.text_color(palette.error),
                                 )
                                 .child(result),

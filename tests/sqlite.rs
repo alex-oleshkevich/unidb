@@ -359,3 +359,27 @@ async fn keeps_the_bytes_of_a_broken_text() {
     };
     assert_eq!(seen.rows, [vec![bytes]]);
 }
+
+// A write stopped at the row limit is rolled back and says so.
+// GIVEN a tab with a temporary table, and an insert of 60,000 rows that waits at the limit of 500
+// WHEN it is stopped
+// THEN it ends as cancelled, and no new row is there
+// AND the temporary table can still be read
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_stopped_at_the_limit_is_rolled_back() {
+    let (_dir, session) = shop(Access::Write).await;
+    all(&session, "create temp table mine as select 7 as n").await;
+    let insert = format!("insert into orders (total) {ENDLESS} limit 60000 returning id");
+    let mut run = session.run(insert, 500);
+    assert_eq!(to_limit(&mut run).await, 500);
+
+    run.cancel();
+
+    assert_eq!(finish(&mut run).await.end, Some(End::Cancelled));
+    let seen = all(
+        &session,
+        "select count(*), (select n from mine) from orders",
+    )
+    .await;
+    assert_eq!(seen.texts(), [["2", "7"]]);
+}

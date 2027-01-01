@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::Icon;
 use gpui_kit::component::command::{CommandItem, CommandState};
@@ -137,6 +138,7 @@ impl Render for RemoteFiles {
                     .id("remote-folder")
                     .role(Role::Status)
                     .aria_label(said.clone())
+                    .test_support()
                     .px(px(12.))
                     .py(px(7.))
                     .border_b_1()

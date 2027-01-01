@@ -17,7 +17,7 @@ issue() { # NAME AUTHORITY COMMON_NAME EXTENSIONS
 
 authority ca
 authority other
-issue server ca localhost "subjectAltName=DNS:localhost,DNS:postgres,DNS:mysql,IP:127.0.0.1"
+issue server ca localhost "subjectAltName=DNS:localhost,DNS:postgres,DNS:mysql,DNS:mariadb,IP:127.0.0.1"
 issue signed ca signed "extendedKeyUsage=clientAuth"
 issue stranger other signed "extendedKeyUsage=clientAuth"
 
