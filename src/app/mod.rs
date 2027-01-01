@@ -74,6 +74,8 @@ gpui_kit::actions!(
         RunStatement,
         RunAll,
         RunCurrent,
+        MoveColumnUp,
+        MoveColumnDown,
         StopStatement,
         NewQuery,
         SaveQuery,
