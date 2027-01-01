@@ -1,6 +1,6 @@
 mod common;
 
-use common::{all, finish, to_limit};
+use common::{all, finish, only_kept_rows_take_room, to_limit};
 use tempfile::TempDir;
 use unidb::catalog::Catalog;
 use unidb::completion::table_fix;
@@ -316,6 +316,22 @@ async fn statements_share_the_room_for_long_values() {
         &second.rows[0][0],
         Cell::CutText { len: 200_000, .. }
     ));
+}
+
+// A row that a result does not keep takes none of the room for long values.
+// GIVEN room for 500,000 bytes of long values and rows of one text of 200,000 characters
+// WHEN a statement ends at its limit of one row, is stopped there, or loads one more row first
+// AND a write returns such rows past its limit
+// THEN once its result is dropped, two such texts are whole, and before that only what it kept counts
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_past_the_limit_take_no_room_for_long_values() {
+    let (_dir, session) = shop(Access::Write).await;
+    let rows = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 3)
+                select printf('%.200000c', 'x') from n";
+    let two = "select printf('%.200000c', 'x'), printf('%.200000c', 'y')";
+    let write = format!("insert into orders (note) {rows} returning note");
+
+    only_kept_rows_take_room(&session, rows, two, Some(&write)).await;
 }
 
 // Long values of one result can not take all the memory.
