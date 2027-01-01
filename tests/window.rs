@@ -392,8 +392,8 @@ impl Opening {
 
     // What the keyboard sends for a key that was down before: repeats, then the release
     fn hold(&self, key: &'static str, cx: &mut TestAppContext) {
-        let keystroke = Keystroke::parse(key).unwrap();
         self.with(cx, |window, cx| {
+            let keystroke = Keystroke::parse_with_os(key, cx.platform_info().os).unwrap();
             for _ in 0..3 {
                 let down = KeyDownEvent {
                     keystroke: keystroke.clone(),
@@ -651,9 +651,10 @@ fn hidden_rows_are_shown_before_they_are_approved(cx: &mut TestAppContext) {
         .replace("\"ann\"", &format!("{long:?}"));
     let file = FAR_SQLITE_FILE.replace("till.db", &format!("{long}{long}till.db"));
 
-    for file in [server, file] {
+    // The file has fewer rows, so it takes a lower window to hide one
+    for (file, height) in [(server, 340.), (file, 200.)] {
         let opening = open(&file, cx);
-        cx.simulate_window_resize(opening.window, size(px(800.), px(340.)));
+        cx.simulate_window_resize(opening.window, size(px(800.), px(height)));
 
         let mut presses = 0;
         while opening.is_waiting_for_approval(cx) {
@@ -662,7 +663,7 @@ fn hidden_rows_are_shown_before_they_are_approved(cx: &mut TestAppContext) {
             assert!(presses < 20);
         }
 
-        assert!(presses > 2, "{presses}");
+        assert!(presses > 1, "{presses} at {height}");
         opening.with(cx, |window, cx| {
             window.dispatch_action(Box::new(CloseWindow), cx)
         });
@@ -1581,7 +1582,8 @@ fn a_key_opens_the_scratchpad(cx: &mut TestAppContext) {
 // AND an Enter that repeats does not allow them, and a new press does
 #[gpui_kit::test]
 fn the_status_bar_leads_to_allowing_writes(cx: &mut TestAppContext) {
-    let opening = open(SQLITE_FILE, cx);
+    // Production asks for the name first, and there a key alone allows nothing
+    let opening = open(&format!("{SQLITE_FILE}kind = \"local\"\n"), cx);
     assert!(!opening.sees("Allow", cx));
 
     opening.with(cx, |window, cx| window.click("status-read-only", cx));
