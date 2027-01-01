@@ -22,7 +22,7 @@ use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use unidb::app::preferences::{self, Preferences};
-use unidb::app::{self, CloseWindow, Opened, OpenedProject, ShowValue, updates};
+use unidb::app::{self, CloseWindow, Opened, OpenedProject, Quit, ShowValue, updates};
 use unidb::db::{Access, Password};
 use unidb::history::{History, Outcome};
 use unidb::layout::SavedTab;
@@ -4224,4 +4224,266 @@ fn a_write_that_was_let_go_has_no_known_end(cx: &mut TestAppContext) {
         opening.with(cx, |_, _| {});
         opening.outcomes() == [Outcome::Unknown, Outcome::Unknown]
     });
+}
+
+// A page of it loads, and an export of all of it writes these rows and then searches for more for
+// longer than a test takes. It does end, so a failed test does not wait for it forever
+const ENDLESS_ORDERS: &str = "create view orders as with recursive n(id) as
+     (select 1 union all select id + 1 from n where id < 300000000)
+     select id, 'row' as note from n where id <= 5000";
+
+// The view is not in the shown part of the tree, so `open_table` would not see it come
+fn open_endless(cx: &mut TestAppContext) -> Opening {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let file = root.path().join("till.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch(ENDLESS_ORDERS)
+        .unwrap();
+    let mut opened = Opened::quick(&format!("sqlite://{}", file.display()), None).unwrap();
+    opened.scratchpad = data.path().join("scratchpad.sql");
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+    opening.wait_for_table("orders", cx);
+    opening.press("enter", cx);
+
+    opening
+}
+
+// The rows of the view go to a file in the returned folder
+fn start_export(opening: &Opening, cx: &mut TestAppContext) -> TempDir {
+    let out = tempfile::tempdir().unwrap();
+    // The button does nothing until the rows are read
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("row").is_empty()
+    });
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    opening.with(cx, |window, cx| window.click("export-save", cx));
+    opening.with(cx, |_, _| {});
+    let path = out.path().join("rows.csv");
+    cx.simulate_new_path_selection(|_| Some(path));
+    wait_for_export(opening, cx);
+
+    out
+}
+
+fn wait_for_export(opening: &Opening, cx: &mut TestAppContext) {
+    wait_until("no running export", || {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        opening.sees("Stop export", cx)
+    });
+}
+
+// The window goes once the stopped export has let go of its file
+fn wait_for_no_window(cx: &mut TestAppContext) {
+    wait_until("the window stays", || {
+        cx.run_until_parked();
+        cx.windows().is_empty()
+    });
+}
+
+// Quitting during an export asks once, also about the text that is not saved.
+// GIVEN an export of an endless view into rows.csv
+// WHEN the user quits and picks Cancel
+// THEN the export still runs
+// AND quitting again, with a new query that has text in it, and picking Close closes the window
+// without a second question
+// AND the folder of rows.csv is empty
+#[gpui_kit::test]
+fn quitting_during_an_export_asks_once(cx: &mut TestAppContext) {
+    let opening = open_endless(cx);
+    let out = start_export(&opening, cx);
+    let quit = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, cx| window.dispatch_action(Box::new(Quit), cx));
+        cx.run_until_parked();
+    };
+
+    quit(cx);
+    assert!(opening.is_asked(cx));
+    opening.press("escape", cx);
+    assert!(!opening.is_asked(cx));
+    wait_for_export(&opening, cx);
+
+    opening.with(cx, |window, cx| window.press("secondary-t", cx));
+    opening.with(cx, |window, cx| window.input("select 1", cx));
+    quit(cx);
+    opening.press("enter", cx);
+
+    wait_for_no_window(cx);
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+}
+
+// Closing the tab of a running export asks first.
+// GIVEN an export of an endless view into rows.csv
+// WHEN the user closes the tab and picks Cancel
+// THEN the export still runs
+// AND closing the tab again and picking Close removes the tab
+// AND the window then closes without a question, and the folder of rows.csv is empty
+#[gpui_kit::test]
+fn closing_the_tab_of_an_export_asks(cx: &mut TestAppContext) {
+    let opening = open_endless(cx);
+    let out = start_export(&opening, cx);
+
+    opening.with(cx, |window, cx| window.press("secondary-w", cx));
+    assert!(opening.is_asked(cx));
+    opening.press("escape", cx);
+    wait_for_export(&opening, cx);
+
+    opening.with(cx, |window, cx| window.press("secondary-w", cx));
+    opening.press("enter", cx);
+    assert!(!opening.sees("Stop export", cx));
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+
+    wait_for_no_window(cx);
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+}
+
+// Closing many tabs at once keeps the tab of a running export.
+// GIVEN an export of an endless view into rows.csv, and a new query tab beside it
+// WHEN the user picks "Close others" on the query tab
+// THEN the export still runs in its tab
+#[gpui_kit::test]
+fn closing_other_tabs_keeps_an_export(cx: &mut TestAppContext) {
+    let opening = open_endless(cx);
+    let _out = start_export(&opening, cx);
+    opening.with(cx, |window, cx| window.press("secondary-t", cx));
+
+    opening.with(cx, |window, cx| {
+        let tab = window.find_by_label("Query 1").bounds().center();
+        click_at(window, tab, MouseButton::Right, cx);
+    });
+    for key in ["down", "down", "enter"] {
+        opening.press(key, cx);
+    }
+
+    opening.go_to("orders", cx);
+    wait_for_export(&opening, cx);
+}
+
+// Removing a connection says that its export stops, and asks nothing more.
+// GIVEN an export of an endless view of the connection "till" into rows.csv
+// WHEN the user removes the connection and confirms
+// THEN the tab is gone with no second question
+#[gpui_kit::test]
+fn removing_a_connection_stops_its_export(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute_batch(ENDLESS_ORDERS)
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("orders", cx);
+    opening.press("enter", cx);
+    let _out = start_export(&opening, cx);
+
+    opening.remove_first_connection(cx);
+
+    assert!(!opening.is_asked(cx));
+    assert!(!opening.sees("Stop export", cx));
+}
+
+// A file the disk is still taking after the user agreed to close is no second question so soon.
+// GIVEN an export into rows.csv, and another save of a file with that name that does not end
+// WHEN the user closes the window and picks Close
+// THEN nothing more is asked after 4 seconds
+// AND after a minute more the window asks, because it still waits
+#[gpui_kit::test]
+fn a_slow_exported_file_is_not_asked_about_at_once(cx: &mut TestAppContext) {
+    let opening = open_endless(cx);
+    let _out = start_export(&opening, cx);
+    let _slow = cx.update(|cx| cx.global::<Preferences>().saves.start("rows.csv"));
+
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    assert!(opening.is_asked(cx));
+    opening.press("enter", cx);
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(4));
+
+    assert!(!opening.is_asked(cx));
+    cx.executor().advance_clock(Duration::from_secs(61));
+    assert!(opening.is_asked(cx));
+}
+
+// Saves the shown table, with the path still to be picked in the dialog of the system
+fn ask_for_path(opening: &Opening, cx: &mut TestAppContext) {
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("row").is_empty()
+    });
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    opening.with(cx, |window, cx| window.click("export-save", cx));
+    opening.with(cx, |_, _| {});
+}
+
+// The answer to a question covers only the exports it names.
+// GIVEN an export of an endless view into rows.csv, and another view waiting for its path
+// WHEN the user closes the window, then picks the path late.csv, then picks Close
+// THEN the window asks again, about the export that began later
+// AND after Close it is gone, with both folders empty
+#[gpui_kit::test]
+fn an_export_begun_during_the_question_is_asked_about(cx: &mut TestAppContext) {
+    let opening = open_endless(cx);
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute_batch("create view payments as select * from orders")
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    let out = start_export(&opening, cx);
+    opening.wait_for_table("payments", cx);
+    opening.press("enter", cx);
+    ask_for_path(&opening, cx);
+    let late = tempfile::tempdir().unwrap();
+
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    assert!(opening.is_asked(cx));
+    let path = late.path().join("late.csv");
+    cx.simulate_new_path_selection(|_| Some(path));
+    wait_for_export(&opening, cx);
+    opening.press("enter", cx);
+
+    assert!(opening.is_asked(cx));
+    opening.press("enter", cx);
+    wait_for_no_window(cx);
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(late.path()).unwrap().count(), 0);
+}
+
+// An export that begins while "Remove" is asked about still asks for itself.
+// GIVEN a table of the connection "till" waiting for the path of its export
+// WHEN the user asks to remove the connection, picks the path, and confirms
+// THEN the window asks about the export
+#[gpui_kit::test]
+fn an_export_begun_during_a_removal_is_asked_about(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute_batch(ENDLESS_ORDERS)
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("orders", cx);
+    opening.press("enter", cx);
+    ask_for_path(&opening, cx);
+    let out = tempfile::tempdir().unwrap();
+
+    opening.with(cx, |window, cx| click(window, 79., MouseButton::Right, cx));
+    for key in ["up", "enter"] {
+        opening.press(key, cx);
+    }
+    assert!(opening.is_asked(cx));
+    let path = out.path().join("rows.csv");
+    cx.simulate_new_path_selection(|_| Some(path));
+    wait_for_export(&opening, cx);
+    opening.press("enter", cx);
+
+    wait_until("no question about the export", || {
+        cx.run_until_parked();
+        opening.is_asked(cx)
+    });
+    opening.press("enter", cx);
+    assert!(!opening.sees("Stop export", cx));
 }

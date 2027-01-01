@@ -220,7 +220,8 @@ impl QueryTab {
         let exporter = cx.new(|cx| {
             let engine = entry.connection.target.engine();
             let scopes = &[Scope::Loaded, Scope::Marked];
-            Exporter::new(engine, "result".to_string(), scopes, window, cx)
+            let saves = entry.saves.clone();
+            Exporter::new(engine, "result".to_string(), scopes, saves, window, cx)
         });
         cx.subscribe(&exporter, Self::export).detach();
         cx.observe(&exporter, |_, _, cx| cx.notify()).detach();
