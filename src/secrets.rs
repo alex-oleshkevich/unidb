@@ -162,18 +162,12 @@ pub fn release(
     };
 
     // Only one with the same target can have the same account, so `ssh` is asked about those
-    let account = removed.keyring_account(to.as_ref());
-    let (target, is_unread) = without_hashes(removed);
+    let target = without_hashes(removed);
     let is_used = others.iter().any(|(other, approval)| {
-        let (other_target, is_other_unread) = without_hashes(other);
-        other_target == target
-            && (is_unread
-                || is_other_unread
-                || end_of(other, *approval)
-                    .map_or(true, |to| other.keyring_account(to.as_ref()) == account))
+        without_hashes(other) == target && end_of(other, *approval).map_or(true, |end| end == to)
     });
     if !is_used {
-        keyring.delete(&account).ok();
+        keyring.delete(&removed.keyring_account(to.as_ref())).ok();
     }
 
     let (Some(ssh), Some(to)) = (&removed.ssh, &to) else {
@@ -195,11 +189,10 @@ pub fn release(
     }
 }
 
-// The account names a hash of each certificate, and a file that can not be read now has none. The
-// target without them, and whether one is missing
-fn without_hashes(connection: &Connection) -> (String, bool) {
+// The account names a hash of each certificate, and the hash changes with the branch and the drive
+// the file is on, so targets are compared without it
+fn without_hashes(connection: &Connection) -> String {
     let mut connection = connection.clone();
-    let mut is_unread = false;
     if let Target::Postgres(server) | Target::MySql(server) = &mut connection.target {
         let ca = match &mut server.tls {
             Tls::Verified { ca } => ca.as_mut(),
@@ -207,11 +200,11 @@ fn without_hashes(connection: &Connection) -> (String, bool) {
         };
         let cert = server.client_cert.as_mut().map(|it| &mut it.cert);
         for file in ca.into_iter().chain(cert) {
-            is_unread |= file.sha256.take().is_none();
+            file.sha256 = None;
         }
     }
 
-    (connection.keyring_account(None), is_unread)
+    connection.keyring_account(None)
 }
 
 // Of every project opened on this computer, or nothing when one of them can not be read. A folder

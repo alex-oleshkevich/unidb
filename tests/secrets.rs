@@ -225,27 +225,32 @@ fn a_doubt_keeps_the_passwords() {
     }
 }
 
-// A certificate that can not be read now does not make the same target look like another.
+// A certificate file that reads differently now does not make the same target look like another.
 // GIVEN "shop" and "copy" with one target, checked by one CA file
-// WHEN the file goes away after "shop" was read, and "shop" is removed
+// WHEN the file changes or goes away after "shop" was read, and "shop" is removed
 // THEN the password is still there
 #[test]
-fn an_unread_certificate_keeps_the_password() {
+fn a_changed_certificate_keeps_the_password() {
     let keys = tempfile::tempdir().unwrap();
     let ca = keys.path().join("ca.pem");
-    fs::write(&ca, "made up").unwrap();
     let verified = |connection_id: &str| {
         connection(connection_id, "shop", "")
             .replace("tls = \"off\"", &format!("tls = \"verified\"\nca = {ca:?}"))
     };
-    let mut computer = Computer::new();
-    let here = computer.project(&verified("shop")).to_path_buf();
-    computer.project(&verified("copy"));
-    let shop = Project::open(&here).unwrap().connections()[0].clone();
-    let accounts = computer.store(&shop);
+    let changed = || fs::write(&ca, "another branch").unwrap();
+    let away = || fs::remove_file(&ca).unwrap();
 
-    fs::remove_file(&ca).unwrap();
-    computer.remove(&here, &shop);
+    for make in [&changed as &dyn Fn(), &away] {
+        fs::write(&ca, "made up").unwrap();
+        let mut computer = Computer::new();
+        let here = computer.project(&verified("shop")).to_path_buf();
+        computer.project(&verified("copy"));
+        let shop = Project::open(&here).unwrap().connections()[0].clone();
+        let accounts = computer.store(&shop);
 
-    assert!(computer.has(&accounts[0]));
+        make();
+        computer.remove(&here, &shop);
+
+        assert!(computer.has(&accounts[0]));
+    }
 }
