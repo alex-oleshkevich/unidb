@@ -1343,7 +1343,7 @@ fn a_key_opens_the_scratchpad(cx: &mut TestAppContext) {
 // GIVEN a query on a connection that may only read
 // WHEN "Read-only" in the status bar is clicked
 // THEN the tab asks whether to allow writes
-// AND an Enter that repeats does not allow them
+// AND an Enter that repeats does not allow them, and a new press does
 #[gpui_kit::test]
 fn the_status_bar_leads_to_allowing_writes(cx: &mut TestAppContext) {
     let opening = open(SQLITE_FILE, cx);
@@ -1354,6 +1354,8 @@ fn the_status_bar_leads_to_allowing_writes(cx: &mut TestAppContext) {
     assert!(opening.sees("Allow", cx));
     opening.hold("enter", cx);
     assert!(opening.sees("Allow", cx));
+    opening.press("enter", cx);
+    assert!(!opening.sees("Allow", cx));
 }
 
 // The rows keep their room in a small window.
