@@ -2339,13 +2339,18 @@ impl Shell {
         .detach();
     }
 
+    // Closing this window would drop a value typed in the settings, which is now on the screen
+    fn holds_settings(&self, cx: &mut App) -> bool {
+        let closes = (!windows::is_last(cx)).then_some(&self.settings);
+        settings_window::hold(closes, cx)
+    }
+
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.is_closing {
             return false;
         }
 
-        let closes = (!windows::is_last(cx)).then_some(&self.settings);
-        if settings_window::hold(closes, cx) {
+        if self.holds_settings(cx) {
             return false;
         }
         let waiters = [self.saves.wait(), cx.global::<Preferences>().saves.wait()];
@@ -2390,6 +2395,10 @@ impl Shell {
                 landed = (&mut landing).now_or_never();
                 if closes && landed.is_none() {
                     this.update_in(cx, |this, window, cx| {
+                        if this.holds_settings(cx) {
+                            this.is_closing = false;
+                            return;
+                        }
                         // Typed while the window waited
                         let tabs = this.tabs.clone();
                         let scratchpad = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
@@ -2517,7 +2526,9 @@ impl Shell {
             let answer = answer.await;
             this.update_in(cx, |this, window, cx| {
                 if answer == Ok(0) {
-                    window.remove_window();
+                    if !this.holds_settings(cx) {
+                        window.remove_window();
+                    }
                 } else {
                     this.ask_waiting(window, cx);
                 }

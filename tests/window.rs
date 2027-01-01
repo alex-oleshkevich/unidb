@@ -2292,28 +2292,70 @@ fn a_time_not_saved_holds_the_program_once(cx: &mut TestAppContext) {
     }
 }
 
-// A longer time deletes nothing, so it needs no Enter.
-// GIVEN "365" typed into Keep history, and then the project window in front
-// WHEN the project window is closed
-// THEN both windows close and 365 is saved
+// Another unidb may have saved a longer time than this one knows of.
+// GIVEN 3650 in the file, saved after this program read 30 days
+// WHEN "36" is typed into Keep history and the field is left
+// THEN the file still has 3650
 #[gpui_kit::test]
-fn a_longer_time_is_saved_without_enter(cx: &mut TestAppContext) {
+fn a_typed_time_never_shortens_without_enter(cx: &mut TestAppContext) {
     let opening = open(SQLITE_FILE, cx);
     let local = Local::at(opening.data.path());
     let settings = opening.settings(cx);
     settings.click("Queries", cx);
-    settings.type_over("Keep history", "365", cx);
-    opening.with(cx, |window, _| window.activate_window());
-    settings.with(cx, |_, _| {});
+    local
+        .update(|state| {
+            let days = Some(Value::Number(3650));
+            state.settings.set(Setting::KeepHistory, days);
+        })
+        .unwrap();
 
-    opening.with(cx, |window, cx| {
-        window.dispatch_action(Box::new(CloseWindow), cx);
-    });
-    cx.run_until_parked();
+    settings.type_over("Keep history", "36", cx);
+    settings.click("General", cx);
+    settings.close(cx);
 
-    assert!(cx.windows().is_empty());
     let saved = local.read().unwrap().settings.get(Setting::KeepHistory);
-    assert_eq!(saved, Some(Value::Number(365)));
+    assert_eq!(saved, Some(Value::Number(3650)));
+}
+
+// Each typed value is shown before closing drops it.
+// GIVEN "3" typed into Keep history, then "0" into Row limit of the project side
+// WHEN the settings window is asked to close three times
+// THEN Row limit is shown first, then Keep history of the user, and the third time it closes
+#[gpui_kit::test]
+fn every_unsaved_value_is_shown_before_closing(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click("Queries", cx);
+    settings.type_over("Keep history", "3", cx);
+    settings.click(("scope", 1usize), cx);
+    settings.type_over("Row limit", "0", cx);
+
+    settings.close(cx);
+    assert!(settings.says_unsaved("row_limit", cx));
+    settings.close(cx);
+    assert!(settings.says_unsaved("keep_history", cx));
+    assert_eq!(cx.windows().len(), 2);
+    settings.close(cx);
+    assert_eq!(cx.windows().len(), 1);
+}
+
+// A refused value keeps its message while another one is refused.
+// GIVEN "0" typed into Row limit
+// WHEN "0" is typed into Keep history and the field is left
+// THEN both rows say why they were refused
+#[gpui_kit::test]
+fn each_refused_value_keeps_its_message(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let settings = opening.settings(cx);
+    settings.click("Queries", cx);
+
+    settings.type_over("Row limit", "0", cx);
+    settings.type_over("Keep history", "0", cx);
+    settings.type_over("Statement timeout, 0 for none", "5", cx);
+
+    for id in ["refused row_limit", "refused keep_history"] {
+        assert!(settings.with(cx, |window, _| window.try_find(id).is_some()));
+    }
 }
 
 // Another setting does not wipe or save a time that is still being typed.
