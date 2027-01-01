@@ -1,11 +1,14 @@
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use rusqlite::{OptionalExtension as _, Transaction, TransactionBehavior, params};
+use tokio::sync::watch;
 
 use crate::local::Local;
 use crate::settings::{Layer, Setting, Settings};
@@ -25,6 +28,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 static CREATING: Mutex<()> = Mutex::new(());
 // Those that got a command, one for each open project
 static USED: Mutex<Vec<History>> = Mutex::new(Vec::new());
+// Told after commands were deleted, one for each folder of the history
+static REMOVALS: Mutex<BTreeMap<PathBuf, watch::Sender<()>>> = Mutex::new(BTreeMap::new());
 
 const TABLES: &str = "create table if not exists commands (
     command_id integer primary key autoincrement,
@@ -281,6 +286,21 @@ impl History {
         clean(&self.open()?).context("the history is cleared, but its file is not cleaned")
     }
 
+    // Changes when this program deletes commands of any project in the same file
+    pub fn removals(&self) -> watch::Receiver<()> {
+        self.removed().subscribe()
+    }
+
+    fn removed(&self) -> watch::Sender<()> {
+        let mut removals = lock(&REMOVALS);
+        let folder = self.local.dir().to_path_buf();
+
+        removals
+            .entry(folder)
+            .or_insert_with(|| watch::channel(()).0)
+            .clone()
+    }
+
     // Old commands go when the program starts, even if nobody looks at them
     pub fn tidy(&self) -> Result<()> {
         self.with(|_, _| Ok(()))
@@ -301,20 +321,24 @@ impl History {
         };
         let run = || {
             transaction.execute_batch(TABLES)?;
+            let was = removals_in(&transaction)?;
             let before = prune(&transaction, &settings)?;
             let result = work(&transaction, &settings)?;
             let after = prune(&transaction, &settings)?;
             if before + after > 0 {
                 mark_removed(&transaction)?;
             }
-            Ok(result)
+            Ok((result, removals_in(&transaction)? != was))
         };
-        let done: rusqlite::Result<T> = run();
-        let result = done.context("cannot use the history")?;
+        let done: rusqlite::Result<(T, bool)> = run();
+        let (result, has_removed) = done.context("cannot use the history")?;
         transaction.commit().context("cannot use the history")?;
 
         // The change itself is already made, and the next use tries again
         clean(&db).ok();
+        if has_removed {
+            self.removed().send_replace(());
+        }
 
         Ok(result)
     }
@@ -390,14 +414,18 @@ fn past(row: &rusqlite::Row) -> rusqlite::Result<Past> {
 
 // user_version counts removals and application_id holds the last cleaned one, so a failed vacuum is redone
 fn mark_removed(db: &Transaction) -> rusqlite::Result<()> {
-    let removals: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let removals = removals_in(db)?;
 
     db.pragma_update(None, "user_version", removals.wrapping_add(1))
 }
 
+fn removals_in(db: &rusqlite::Connection) -> rusqlite::Result<i32> {
+    db.pragma_query_value(None, "user_version", |row| row.get(0))
+}
+
 // SQLite moves rows between pages and leaves copies behind, which only a vacuum takes away
 fn clean(db: &rusqlite::Connection) -> rusqlite::Result<()> {
-    let removals: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let removals = removals_in(db)?;
     let cleaned: i32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
     if removals == cleaned {
         return Ok(());

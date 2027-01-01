@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
     HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, StyledText, Window, div, px, relative,
+    Styled as _, StyledText, Task, Window, div, px, relative,
 };
 use rever_ui::{Palette, key_text, palette, palette_layer};
 
@@ -61,6 +61,8 @@ pub struct Finder {
     query: String,
     placeholder: &'static str,
     command: Entity<CommandState>,
+    // The read of the commands of the history, in the palette that lists them
+    history: Option<Task<()>>,
 }
 
 impl EventEmitter<FinderEvent> for Finder {}
@@ -82,6 +84,7 @@ impl Finder {
             query: String::new(),
             placeholder,
             command,
+            history: None,
         };
         this.search("", cx);
         this.read(queries, cx);
@@ -89,9 +92,20 @@ impl Finder {
         this
     }
 
+    pub fn lists_history(&self) -> bool {
+        self.history.is_some()
+    }
+
+    // A read still under way is dropped: it may bring back what is deleted since
+    pub fn read_history(&mut self, read: Task<()>) {
+        self.history = Some(read);
+    }
+
     // What takes a while to read comes after the rest is shown
-    pub fn extend(&mut self, more: impl IntoIterator<Item = Found>, cx: &mut Context<Self>) {
-        self.all.extend(more.into_iter().map(Rc::new));
+    pub fn show_history(&mut self, commands: impl Iterator<Item = Found>, cx: &mut Context<Self>) {
+        self.all
+            .retain(|found| !matches!(found.pick, Pick::Past(_)));
+        self.all.extend(commands.map(Rc::new));
         let query = self.query.clone();
         self.search(&query, cx);
     }

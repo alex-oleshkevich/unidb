@@ -1372,6 +1372,13 @@ impl Shell {
     ) {
         match event {
             HistoryEvent::Clear => self.clear_history(window, cx),
+            HistoryEvent::Removed => {
+                if let Some((Overlay::Finder(finder), _)) = &self.overlay
+                    && finder.read(cx).lists_history()
+                {
+                    self.find_commands(&finder.clone(), cx);
+                }
+            }
             HistoryEvent::Open(_) if self.entries.is_empty() => {
                 self.show("Add a connection first", cx);
             }
@@ -2798,10 +2805,10 @@ impl Shell {
             read_zone();
             history.recent()
         });
-        let finder = finder.downgrade();
-        cx.spawn(async move |this, cx| match work.await {
+        let found_in = finder.downgrade();
+        let read = cx.spawn(async move |this, cx| match work.await {
             Ok(commands) => {
-                finder
+                found_in
                     .update(cx, |finder, cx| {
                         let found = commands.into_iter().filter_map(|past| {
                             let label: String =
@@ -2814,16 +2821,20 @@ impl Shell {
                                 pick: Pick::Past(past.command_id),
                             })
                         });
-                        finder.extend(found, cx);
+                        finder.show_history(found, cx);
                     })
                     .ok();
             }
             Err(error) => {
+                // Those listed may be deleted already
+                found_in
+                    .update(cx, |finder, cx| finder.show_history(std::iter::empty(), cx))
+                    .ok();
                 this.update(cx, |this, cx| this.show(format!("{error:#}"), cx))
                     .ok();
             }
-        })
-        .detach();
+        });
+        finder.update(cx, |finder, _| finder.read_history(read));
     }
 
     fn order_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {

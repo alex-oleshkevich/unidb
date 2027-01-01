@@ -24,7 +24,7 @@ use tokio::runtime::Runtime;
 use unidb::app::preferences::{self, Preferences};
 use unidb::app::{self, CloseWindow, Opened, OpenedProject, Quit, ShowValue, updates};
 use unidb::db::{Access, Password};
-use unidb::history::{History, Outcome};
+use unidb::history::{Command, History, Outcome, now};
 use unidb::layout::SavedTab;
 use unidb::local::{Approval, Claim, Local};
 use unidb::project::{ConnectionKind, Project};
@@ -1343,6 +1343,34 @@ impl Opening {
         self.with(cx, |window, cx| window.press("enter", cx));
     }
 
+    // Commands of 20 days ago, 5 days ago and now, listed in the panel that is then shown
+    fn remember_old_and_new(&self, cx: &mut TestAppContext) {
+        let local = Local::at(self.data.path());
+        let known = local.opened(self.root.path()).unwrap();
+        let history = History::new(local, &known.project_id);
+        for (days, sql) in [
+            (20, "select 'old'"),
+            (5, "select 'week'"),
+            (0, "select 'new'"),
+        ] {
+            history.push(Command {
+                connection_id: "till".into(),
+                connection_name: "till".into(),
+                is_production: false,
+                at: now() - days * 24 * 60 * 60 * 1_000,
+                millis: 18,
+                outcome: Outcome::Done,
+                sql: sql.into(),
+            });
+        }
+        history.flush().unwrap();
+
+        self.with(cx, |window, cx| window.click("toggle-history", cx));
+        self.wait_for("old command", cx, |window| {
+            !window.find_all_by_label("select 'old'").is_empty()
+        });
+    }
+
     fn outcomes(&self) -> Vec<Outcome> {
         let local = Local::at(self.data.path());
         let known = local.opened(self.root.path()).unwrap();
@@ -2290,6 +2318,120 @@ fn a_time_not_saved_holds_the_program_once(cx: &mut TestAppContext) {
         let saved = local.read().unwrap().settings.get(Setting::KeepHistory);
         assert_eq!(saved, None);
     }
+}
+
+// What a removal takes out of the history leaves the screen at once.
+// GIVEN the history panel with a command of 20 days ago and one of now
+// WHEN Enter saves "7" in Keep history
+// THEN the panel has only the later command
+// AND the same with a command of 5 days ago after 3 days are kept and the list of Ctrl+Shift+P
+// is what reads the history first
+// AND that list, left open, loses the last command once it is cleared
+#[gpui_kit::test]
+fn removed_commands_leave_the_screen(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let local = Local::at(opening.data.path());
+    let known = local.opened(opening.root.path()).unwrap();
+    let history = History::new(local.clone(), &known.project_id);
+    opening.remember_old_and_new(cx);
+    let wait_for = |label: &str, is_there: bool, cx: &mut TestAppContext| {
+        wait_until(label, || opening.sees(label, cx) == is_there);
+    };
+
+    let settings = opening.settings(cx);
+    settings.click("Queries", cx);
+    settings.type_over("Keep history", "7", cx);
+    settings.with(cx, |window, cx| window.press("enter", cx));
+    wait_for("select 'old'", false, cx);
+    assert!(opening.sees("select 'week'", cx));
+    settings.close(cx);
+
+    // Written by hand, so nothing is removed until something reads the history
+    local
+        .update(|state| {
+            let days = Some(Value::Number(3));
+            state.settings.set(Setting::KeepHistory, days);
+        })
+        .unwrap();
+    opening.with(cx, |window, _| window.activate_window());
+    opening.press("secondary-shift-p", cx);
+    wait_for("select 'week'", false, cx);
+    assert!(opening.sees("select 'new'", cx));
+
+    opening.with(cx, |window, cx| window.input("select", cx));
+    wait_until("the list of Ctrl+Shift+P", || {
+        opening.lists("select 'new'", cx)
+    });
+    history.clear().unwrap();
+    wait_until("the list of Ctrl+Shift+P, cleared", || {
+        !opening.lists("select 'new'", cx)
+    });
+    wait_for("select 'new'", false, cx);
+}
+
+// A hidden history panel comes back without what was removed meanwhile.
+// GIVEN the history panel shown once with a command of 20 days ago, and hidden again
+// WHEN 7 days are kept and a query runs, and the panel is shown again
+// THEN its first frame has no command of 20 days ago
+#[gpui_kit::test]
+fn a_hidden_panel_comes_back_without_removed_commands(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let local = Local::at(opening.data.path());
+    opening.remember_old_and_new(cx);
+    opening.with(cx, |window, cx| window.click("toggle-history", cx));
+
+    let days = Some(Value::Number(7));
+    local
+        .update(|state| state.settings.set(Setting::KeepHistory, days))
+        .unwrap();
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| window.input("select 'first' as a", cx));
+    opening.press("secondary-enter", cx);
+    opening.wait_for("result", cx, |window| {
+        window.try_find("copy-output").is_some()
+    });
+    cx.run_until_parked();
+
+    opening.with_no_pause(cx, |window, cx| {
+        window.click("toggle-history", cx);
+        window.render_frame(cx);
+        assert!(window.find_all_by_label("select 'old'").is_empty());
+        assert!(!window.find_all_by_label("select 'new'").is_empty());
+    });
+}
+
+// A failed read leaves no rows, and its error goes once the history is read again.
+// GIVEN the history panel with a command of 20 days ago, and a local.json that cannot be read
+// WHEN a search is typed
+// THEN there is an error and no command
+// AND once the file is repaired to keep 7 days, the read that Ctrl+Shift+P sets off brings
+// back the later commands alone, without the error
+#[gpui_kit::test]
+fn a_repaired_history_loses_its_error(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let local = Local::at(opening.data.path());
+    let file = opening.data.path().join("local.json");
+    opening.remember_old_and_new(cx);
+    let kept = fs::read(&file).unwrap();
+    fs::write(&file, "{").unwrap();
+    opening.type_into("Search history", "select", cx);
+    opening.wait_for("error", cx, |window| {
+        window.try_find("history-message").is_some()
+    });
+    assert!(!opening.sees("select 'old'", cx));
+
+    fs::write(&file, kept).unwrap();
+    let days = Some(Value::Number(7));
+    local
+        .update(|state| state.settings.set(Setting::KeepHistory, days))
+        .unwrap();
+    opening.press("secondary-shift-p", cx);
+
+    opening.wait_for("repaired history", cx, |window| {
+        window.try_find("history-message").is_none()
+            && window.find_all_by_label("select 'old'").is_empty()
+            && !window.find_all_by_label("select 'new'").is_empty()
+    });
 }
 
 // Another unidb may have saved a longer time than this one knows of.
