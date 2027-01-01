@@ -170,10 +170,15 @@ async fn read_only_refuses_every_way_to_write() {
 async fn rows_past_the_limit_take_no_room_for_long_values() {
     let session = open(&server(ADDRESS), Access::ReadOnly).await;
 
-    for float in ["", ", cast(1 as float)"] {
+    for float in ["", ", cast(16777216 as float)"] {
         let row = format!("select repeat('x', 200000){float}");
         let rows = format!("{row} union all {row} union all {row}");
         let two = format!("select repeat('x', 200000), repeat('y', 200000){float}");
+        // A plain statement would print six digits of it, as 16777200
+        if !float.is_empty() {
+            let seen = all(&session, &rows).await;
+            assert_eq!(seen.rows[0][1], Cell::Number("16777216".into()));
+        }
         only_kept_rows_take_room(&session, &rows, &two, None).await;
     }
 }
