@@ -96,6 +96,15 @@ impl Options {
             overrides_identity: false,
         }
     }
+
+    // A value with one of these is quoted, and a quoted NULL text would read as that value
+    pub fn check(&self) -> Result<()> {
+        if self.format == Format::Csv && self.null_text.contains(['"', ',', '\r', '\n']) {
+            bail!("The NULL text cannot hold a comma, a quote or a line break");
+        }
+
+        Ok(())
+    }
 }
 
 pub struct Progress {
@@ -318,6 +327,7 @@ impl<W: Write + Send> Writer<W> {
         columns: &[&Column],
         folder: &Path,
     ) -> Result<Self> {
+        options.check()?;
         let names = match options.format {
             Format::Json | Format::JsonLines | Format::Sql => {
                 // Two names that differ in case are one column for MySQL and SQLite
