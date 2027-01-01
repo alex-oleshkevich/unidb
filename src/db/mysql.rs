@@ -214,29 +214,32 @@ impl MySql {
         matches!(timeout(PING_TIMEOUT, self.conn.ping()).await, Ok(Ok(())))
     }
 
+    fn is_mariadb(&self) -> bool {
+        self.conn.server_version().0 >= 10
+    }
+
     pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
-        let is_mariadb = self.conn.server_version().0 >= 10;
         let mut prepared = Prepared::default();
         let mut result = self.statement(sql, &mut prepared, sink).await;
         let may_send = sink.settle().await;
         // A statement killed at the limit warns only about being killed
         let was_killed = sink.stopped() && (self.access == Access::ReadOnly || only_reads(sql));
-        let warned = self.conn.get_warnings();
         if may_send && result.is_ok() && !was_killed {
-            // SHOW WARNINGS would change what the next statement sees, as in ROW_COUNT()
-            let later = if warned == 0 {
-                Vec::new()
-            } else if sink.is_closed() {
-                let noun = if warned == 1 { "warning" } else { "warnings" };
-                vec![format!(
-                    "{warned} {noun}, not read: another statement follows"
-                )]
-            } else {
-                self.warnings().await
-            };
+            let warned = usize::from(self.conn.get_warnings());
             let mut messages = prepared.warnings;
-            messages.retain(|message| !later.contains(message));
-            messages.extend(later);
+            if sink.is_closed() {
+                // SHOW WARNINGS would change what the next statement sees, as in ROW_COUNT()
+                let total = messages.len() + warned;
+                let noun = if total == 1 { "warning" } else { "warnings" };
+                messages.clear();
+                if total > 0 {
+                    messages.push(format!(
+                        "{total} {noun}, not read: another statement follows"
+                    ));
+                }
+            } else if warned > 0 {
+                messages.extend(self.warnings().await);
+            }
             sink.messages(messages).await;
         }
         // Without an answer to a cancel the session ends here anyway
@@ -245,7 +248,7 @@ impl MySql {
         }
         if let Err(error) = &mut result {
             error.connection_lost |=
-                !is_mariadb && error.code.as_deref() == Some(MYSQL_IDLE_TOO_LONG);
+                !self.is_mariadb() && error.code.as_deref() == Some(MYSQL_IDLE_TOO_LONG);
         }
 
         result
@@ -343,8 +346,9 @@ impl MySql {
             });
         }
 
-        // MySQL does not repeat them when the prepared statement runs
-        if is_exact {
+        // MySQL does not repeat them when the prepared statement runs. MariaDB does, and after a
+        // prepare without a warning it still tells those of the statement before
+        if is_exact && !self.is_mariadb() {
             let mut messages = Messages::default();
             self.read_warnings(0, &mut messages)
                 .await
@@ -358,10 +362,18 @@ impl MySql {
 
     // With completion_type=1 a plain ROLLBACK opens the next transaction, one that can write
     async fn forbid_writes(&mut self) -> Result<(), DbError> {
-        self.conn
-            .query_drop("ROLLBACK AND NO CHAIN NO RELEASE; SET SESSION TRANSACTION READ ONLY")
-            .await
-            .map_err(|error| db_error(error, ""))
+        // Not in one text: a KILL QUERY between the two takes away the answer to the second
+        for sql in [
+            "ROLLBACK AND NO CHAIN NO RELEASE",
+            "SET SESSION TRANSACTION READ ONLY",
+        ] {
+            self.conn
+                .query_drop(sql)
+                .await
+                .map_err(|error| db_error(error, ""))?;
+        }
+
+        Ok(())
     }
 }
 
