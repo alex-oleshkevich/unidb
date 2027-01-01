@@ -140,7 +140,7 @@ async fn a_late_cancel_spares_the_next_statement_of_postgres() {
 async fn a_late_cancel_spares_the_next_statement_of_mysql() {
     let address = server(MYSQL);
     let sleeps = "select sleep(60) from information_schema.tables";
-    let rows = "select 1 from information_schema.collations a, \
+    let rows = "select repeat('x', 1000) from information_schema.collations a, \
                 information_schema.collations b, information_schema.collations c";
     for (address, sql, ends) in [
         (
