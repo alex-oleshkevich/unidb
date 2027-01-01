@@ -41,8 +41,9 @@ pub struct Ssh {
 pub enum SshNameError {
     #[error("{0:?} is not an SSH host")]
     Host(String),
-    #[error("{0:?} is not an SSH user")]
-    User(String),
+    // Without the text: in ann:secret@bastion it holds a password
+    #[error("the SSH user can hold only letters, digits and . _ - + @")]
+    User,
     #[error("{0:?} is not a port")]
     Port(String),
     #[error("the path of the SSH key can not hold quotes, dollar signs and line breaks")]
@@ -210,7 +211,7 @@ fn checked_host(host: &str) -> Result<String, SshNameError> {
 fn checked_user(user: &str) -> Result<String, SshNameError> {
     is_plain(user, "._-+@")
         .then(|| user.to_string())
-        .ok_or_else(|| SshNameError::User(shown(user)))
+        .ok_or(SshNameError::User)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
