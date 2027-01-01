@@ -18,5 +18,5 @@ for dir in "$HOME/.cargo" "$HOME/.rustup" "$PWD"; do
 done
 exec docker run --rm --init --network host --user "$(id -u):$(id -g)" \
     "${mounts[@]}" -w "$PWD" -e HOME -e "PATH=$HOME/.cargo/bin:/usr/bin:/bin" \
-    -e UNIDB_TEST_POSTGRES -e UNIDB_TEST_MYSQL -e UNIDB_TEST_CERTS -e UNIDB_TEST_SSH -e SSL_CERT_FILE \
+    -e UNIDB_TEST_POSTGRES -e UNIDB_TEST_MYSQL -e UNIDB_TEST_MYSQL_NAME -e UNIDB_TEST_CERTS -e UNIDB_TEST_SSH -e SSL_CERT_FILE \
     "$image" cargo "$@"
