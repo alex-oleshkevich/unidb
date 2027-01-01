@@ -60,6 +60,15 @@ pub struct Column {
     pub type_name: String,
 }
 
+// Behind the type of a column whose numbers the server rounds as it prints them
+pub(super) const ROUNDED: &str = " (rounded)";
+
+impl Column {
+    pub fn is_rounded(&self) -> bool {
+        self.type_name.ends_with(ROUNDED)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cell {
     Null,

@@ -32,6 +32,7 @@ const MIN_WIDTH: f32 = 72.;
 const MAX_WIDTH: f32 = 320.;
 const ICON_WIDTH: f32 = 17.;
 const ARROW_WIDTH: f32 = 14.;
+const ROUNDED_WIDTH: f32 = 58.;
 const HEADER_HEIGHT: f32 = 28.;
 const MEASURED_ROWS: usize = 100;
 const TYPE_CHARS: usize = 200;
@@ -244,7 +245,14 @@ impl Grid {
         let icon = if has_icon { ICON_WIDTH } else { 0. };
         let arrow = if self.is_table { ARROW_WIDTH } else { 0. };
 
-        (width(column.name.chars().count(), self.style.code_size) + icon + arrow).min(MAX_WIDTH)
+        let sign = if column.is_rounded() {
+            ROUNDED_WIDTH
+        } else {
+            0.
+        };
+
+        (width(column.name.chars().count(), self.style.code_size) + icon + arrow + sign)
+            .min(MAX_WIDTH)
     }
 
     // Every column with its name and whether it is shown
@@ -551,6 +559,9 @@ impl Grid {
     fn header(&self, shown_column: usize, palette: Palette) -> Option<impl IntoElement + use<>> {
         let name = self.column_name(shown_column)?;
         let icon = self.headers.get(name).and_then(|header| header.icon);
+        let is_rounded = self
+            .data_column(shown_column)
+            .is_some_and(|index| self.columns[index].is_rounded());
         let arrow = self
             .sorted
             .iter()
@@ -568,6 +579,15 @@ impl Grid {
                         .text_color(palette.faint)
                 }))
                 .child(div().min_w_0().truncate().child(short(name)))
+                .when(is_rounded, |header| {
+                    header.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(palette.muted)
+                            .child("rounded"),
+                    )
+                })
                 .children(arrow.map(|arrow| {
                     div()
                         .flex_none()

@@ -8,6 +8,7 @@ use crate::browse::identity;
 use crate::catalog::{Catalog, ForeignKey, Table, TableColumn};
 use crate::completion::quoted;
 use crate::db::{Cell, Column, Engine, MAX_VALUE_BYTES};
+use crate::text::shortest;
 
 const INDENT: usize = 2;
 // A list or an object of plain values up to this long stays on its line
@@ -15,6 +16,7 @@ const INLINE_CHARS: usize = 60;
 // Indents grow with the depth, so a small hostile text could take all the memory
 const MAX_PRETTY_BYTES: usize = 4 * MAX_VALUE_BYTES;
 pub const HEX_ROW_BYTES: usize = 8;
+const MAX_DECIMAL_DIGITS: usize = 65;
 
 pub fn pretty(text: &str) -> Option<String> {
     pretty_json(text).or_else(|| pretty_xml(text))
@@ -276,7 +278,8 @@ fn number_literal(text: &str, engine: Engine) -> String {
         }
         // 0.1 is a numeric there, and no real equals it; between quotes it takes the type it meets
         Engine::Postgres => is_plain_number(text) && !text.contains('.'),
-        Engine::MySql => is_plain_number(text),
+        // It cuts a longer one to this length
+        Engine::MySql => is_plain_number(text) && text.len() <= MAX_DECIMAL_DIGITS,
     };
 
     if is_bare {
@@ -301,6 +304,22 @@ pub(crate) fn literal(cell: &Cell, engine: Engine) -> Option<String> {
         Cell::Text(text) => Some(text_literal(text, engine)),
         Cell::Bytes { head, len } if head.len() == *len => Some(bytes_literal(head, engine)),
         Cell::Null | Cell::CutText { .. } | Cell::Bytes { .. } => None,
+    }
+}
+
+// What finds the value in its column. MySQL compares a FLOAT as a DOUBLE, where 0.1 is another
+// number than the one the FLOAT holds
+fn sought(cell: &Cell, type_name: &str, engine: Engine) -> Option<String> {
+    let float = match cell {
+        Cell::Number(text) if engine == Engine::MySql && type_name.starts_with("float") => {
+            text.parse::<f32>().ok()
+        }
+        _ => None,
+    };
+
+    match float {
+        Some(float) => Some(number_literal(&shortest(f64::from(float)), engine)),
+        None => literal(cell, engine),
     }
 }
 
@@ -427,6 +446,10 @@ pub fn value_sql(
     place: usize,
 ) -> Option<String> {
     let identity = identity(table, engine);
+    let key = table.key();
+    let types = key
+        .iter()
+        .map(|name| column_of(table, name).map_or("", |column| column.type_name.as_str()));
     let conditions: Vec<String> = if !identity.is_empty() {
         if hidden.len() != identity.len() {
             return None;
@@ -434,7 +457,10 @@ pub fn value_sql(
         identity
             .iter()
             .zip(hidden)
-            .map(|(name, cell)| Some(format!("{name} = {}", literal(cell, engine)?)))
+            .zip(types.chain(std::iter::repeat("")))
+            .map(|((name, cell), type_name)| {
+                Some(format!("{name} = {}", sought(cell, type_name, engine)?))
+            })
             .collect::<Option<_>>()?
     } else {
         columns
@@ -511,6 +537,7 @@ pub struct Link {
 struct LinkColumn {
     ours: String,
     theirs: String,
+    their_type: String,
     is_alike: bool,
     has_collation: bool,
 }
@@ -568,6 +595,7 @@ pub fn links(catalog: &Catalog, table: &Table, engine: Engine) -> Vec<Link> {
                 Some(LinkColumn {
                     ours: ours.name.clone(),
                     theirs: theirs.name.clone(),
+                    their_type: theirs.type_name.clone(),
                     // What ANY does depends on whether its table is STRICT
                     is_alike: affinity(&ours.type_name) == affinity(&theirs.type_name)
                         && ours.type_name != "any"
@@ -626,7 +654,11 @@ pub fn relations<'a>(
         let Some(cells) = cells else {
             continue;
         };
-        let values: Option<Vec<String>> = cells.iter().map(|cell| literal(cell, engine)).collect();
+        let values: Option<Vec<String>> = cells
+            .iter()
+            .zip(&link.columns)
+            .map(|(cell, column)| sought(cell, &column.their_type, engine))
+            .collect();
         let Some(values) = values else {
             continue;
         };
