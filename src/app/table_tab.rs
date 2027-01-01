@@ -834,6 +834,7 @@ impl TableTab {
             let result = read(reader, runtime, connection, login, run, answered).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(read) => {
+                    this.recheck(Heard::Answer, window, cx);
                     this.show(page, read, catalog, since.elapsed().as_millis(), window, cx);
                 }
                 Err(error) => {

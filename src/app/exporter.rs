@@ -67,7 +67,7 @@ pub struct Asked {
     pub scope: Scope,
 }
 
-// The server has given every row of a table
+// The server has taken the session of an export
 pub struct Answered;
 
 pub enum Wanted {
@@ -298,8 +298,12 @@ impl Exporter {
             Place::Clipboard => "copied",
         };
         let claim = matches!(place, Place::Clipboard).then(|| Claim::new(cx));
-        let is_read = matches!(job.wanted, Wanted::Table { .. });
-        let work = work(place, job, progress.clone(), cx);
+        // Told at once: the rest can be stopped or fail
+        let (exporter, mut told) = (cx.weak_entity(), cx.to_async());
+        let opened = move || {
+            exporter.update(&mut told, |_, cx| cx.emit(Answered)).ok();
+        };
+        let work = work(place, job, progress.clone(), opened, cx);
         let task = cx.spawn({
             let progress = progress.clone();
             async move |this, cx| {
@@ -308,9 +312,6 @@ impl Exporter {
                     this.running = None;
                     match result {
                         Ok(text) => {
-                            if is_read {
-                                cx.emit(Answered);
-                            }
                             let is_there = match claim.zip(text) {
                                 Some((claim, text)) => claim.fulfil(text, cx),
                                 None => true,
@@ -546,12 +547,13 @@ impl Exporter {
     }
 }
 
-fn work(
+fn work<O: FnOnce()>(
     place: Place,
     job: Job,
     progress: Arc<Progress>,
+    opened: O,
     cx: &App,
-) -> impl Future<Output = Result<Option<String>>> + use<> {
+) -> impl Future<Output = Result<Option<String>>> + use<O> {
     let runtime = cx.global::<Runtime>().clone();
     let guard = StopOnDrop(progress.clone());
 
@@ -566,6 +568,7 @@ fn work(
             } => {
                 let runtime = runtime.clone();
                 let session = open(runtime, *connection, login, Access::ReadOnly, None).await?;
+                opened();
                 Source::Table { session, sql }
             }
         };

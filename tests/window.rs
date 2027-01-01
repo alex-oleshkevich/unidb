@@ -2404,9 +2404,9 @@ fn a_page_that_begins_ends_offline(cx: &mut TestAppContext) {
     assert!(opening.is_online(cx));
 }
 
-// An export of every row reads the server too.
+// An export reads the server too, also one that then fails.
 // GIVEN a table and a connection that is offline
-// WHEN the rows of the filter are saved to a file
+// WHEN the rows of the filter are saved into a folder that is not there
 // THEN the connection is not offline any more
 #[gpui_kit::test]
 fn an_export_ends_offline(cx: &mut TestAppContext) {
@@ -2415,11 +2415,13 @@ fn an_export_ends_offline(cx: &mut TestAppContext) {
     opening.with(cx, |window, cx| window.click("export-button", cx));
     opening.with(cx, |window, cx| window.click("export-save", cx));
     opening.with(cx, |_, _| {});
-    let path = opening.root.path().join("items.csv");
+    let path = opening.root.path().join("gone/items.csv");
     cx.simulate_new_path_selection(|_| Some(path.clone()));
 
-    opening.wait_for("file", cx, |_| path.exists());
-    wait_until("still offline", || opening.is_online(cx));
+    wait_until("still offline", || {
+        opening.with(cx, |_, _| {});
+        opening.is_online(cx)
+    });
 }
 
 // A database of its own on the test server, with ORDERS in it
@@ -2668,6 +2670,52 @@ fn a_later_answer_of_a_script_ends_offline(cx: &mut TestAppContext) {
         served.sleepers() == 0
     });
     assert!(opening.is_online(cx));
+}
+
+// The last statement of a script is heard, also when an earlier one could not bring the tree back.
+// GIVEN a connection that is offline, and a server that still takes no new session
+// WHEN "select 1" answers, the server takes sessions again, and the last statement ends
+// THEN the connection is not offline any more
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn the_last_statement_of_a_script_ends_offline(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_last", cx);
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| window.input("select 0", cx));
+    opening.press("secondary-enter", cx);
+    wait_until("the tab has no session", || {
+        opening.with(cx, |_, _| {});
+        outcomes(&served.history).len() == 1
+    });
+    // The session of the tab is the newest one
+    served.go_away(
+        "backend_start < (select max(backend_start) from pg_stat_activity \
+         where datname = 'ended_last')",
+    );
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+
+    opening.press("secondary-a", cx);
+    opening.paste("select 1; do 'begin perform pg_sleep(8); end'", cx);
+    opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
+    wait_until("the first statement did not answer", || {
+        opening.with(cx, |_, _| {});
+        served.history.list("").unwrap().len() == 2
+    });
+    // The look that this answer started is refused
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(2) {
+        opening.with(cx, |_, _| {});
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(opening.sees("Reconnect", cx));
+    served.accept(true);
+
+    wait_until("still offline", || {
+        opening.with(cx, |_, _| {});
+        outcomes(&served.history).len() == 3 && opening.is_online(cx)
+    });
+    assert_eq!(outcomes(&served.history), [Outcome::Done; 3]);
 }
 
 // A refused login is not "offline", and the page it kept back is read all the same.
