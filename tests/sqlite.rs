@@ -416,3 +416,37 @@ async fn a_pipe_is_no_database() {
     let error = opened.err().unwrap();
     assert!(error.message.contains("is not a file"), "{}", error.message);
 }
+
+// A runtime that closes does not wait for a query it took the watcher of.
+// GIVEN a query without end, of rows that nobody reads or of one count
+// WHEN its runtime closes while it runs
+// THEN the runtime is closed within twenty seconds
+#[test]
+fn a_closed_runtime_ends_the_query_it_runs() {
+    for sql in [
+        ENDLESS,
+        &ENDLESS.replace("select i from n", "select count(*) from n"),
+    ] {
+        let (closed, wait_closed) = std::sync::mpsc::channel();
+        let sql = sql.to_string();
+        // On its own thread: a runtime that hangs must fail this test, not stop the run
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let (dir, session) = shop(Access::ReadOnly).await;
+                let run = session.run(sql, usize::MAX);
+                // Held by a task, as a stopped export holds what it still waits for
+                tokio::spawn(async move {
+                    let _held = (dir, session, run);
+                    std::future::pending::<()>().await;
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            });
+            drop(runtime);
+            closed.send(()).unwrap();
+        });
+
+        let waited = wait_closed.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(waited.is_ok(), "the runtime did not close");
+    }
+}
