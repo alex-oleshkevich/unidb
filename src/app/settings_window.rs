@@ -12,8 +12,8 @@ use gpui_kit::component::{ActiveTheme as _, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
-    FontWeight, Global, Hsla, InteractiveElement as _, IntoElement, Keystroke, KeystrokeEvent,
-    MouseDownEvent, ParentElement as _, PathPromptOptions, Render, SharedString,
+    Focusable as _, FontWeight, Global, Hsla, InteractiveElement as _, IntoElement, Keystroke,
+    KeystrokeEvent, MouseDownEvent, ParentElement as _, PathPromptOptions, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window,
     WindowBounds, div, px, size,
 };
@@ -97,6 +97,10 @@ pub struct SettingsWindow {
     search: Entity<InputState>,
     fields: HashMap<&'static str, Field>,
     mistake: Option<(Setting, String)>,
+    // Typed into a field and not saved
+    typed: Vec<Setting>,
+    // Closing was refused once, to say what would be dropped
+    is_held: bool,
     error: Option<SharedString>,
     recording: Option<Recording>,
     // The key of a command that was not taken, and why
@@ -141,6 +145,31 @@ pub fn open(project: Option<OpenProject>, cx: &mut App) {
         view
     })
     .detach();
+}
+
+// The settings stay, and are shown, when closing would drop a typed value they have not said so of.
+// `closes` is whose project window closes, None for the whole program
+pub fn hold(closes: Option<&Entity<Settings>>, cx: &mut App) -> bool {
+    let Some((window, view)) = cx.default_global::<Slot>().0.clone() else {
+        return false;
+    };
+
+    window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.save_fields(window, cx);
+                // Another project window keeps the settings open, and only loses its own side
+                let is_dropped = closes.is_none_or(|closes| {
+                    let project = view.project.as_ref();
+                    view.scope == Scope::Project
+                        && project.is_some_and(|project| project.settings == *closes)
+                });
+
+                is_dropped && view.hold(window, cx)
+            })
+            .unwrap_or(false)
+        })
+        .unwrap_or(false)
 }
 
 // The caret can still be in a field when another window closes or the program quits
@@ -198,9 +227,9 @@ impl SettingsWindow {
         .detach();
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            view.update(cx, |view, cx| view.save_fields(window, cx))
-                .ok();
-            true
+            !view
+                .update(cx, |view, cx| view.hold(window, cx))
+                .unwrap_or(false)
         });
 
         let mut this = Self {
@@ -210,6 +239,8 @@ impl SettingsWindow {
             search,
             fields: HashMap::new(),
             mistake: None,
+            typed: Vec::new(),
+            is_held: false,
             error: cx.global::<Preferences>().error.clone(),
             recording: None,
             refused: None,
@@ -235,6 +266,9 @@ impl SettingsWindow {
         self.project = project;
         // What one side refused must not be saved on the other
         self.mistake = None;
+        if self.scope == Scope::Project {
+            self.forget_typed_of_a_project();
+        }
         if self.project.is_none() {
             self.scope = Scope::User;
         }
@@ -265,10 +299,13 @@ impl SettingsWindow {
                     self._fields.push(cx.subscribe_in(
                         &state,
                         window,
-                        move |this, _, event, window, cx| {
-                            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                                this.save_field(setting, window, cx);
+                        move |this, _, event, window, cx| match event {
+                            InputEvent::Change => this.note_typed(setting, cx),
+                            InputEvent::Blur => this.save_field(setting, false, window, cx),
+                            InputEvent::PressEnter { .. } => {
+                                this.save_field(setting, true, window, cx);
                             }
+                            InputEvent::Focus => {}
                         },
                     ));
                     Field::Text(state)
@@ -321,11 +358,8 @@ impl SettingsWindow {
             };
             match self.fields.get(spec.name) {
                 Some(Field::Text(state)) => {
-                    let is_wrong = self
-                        .mistake
-                        .as_ref()
-                        .is_some_and(|(setting, _)| *setting == spec.setting);
-                    if !is_wrong && state.read(cx).value() != text {
+                    let is_typed = self.typed.contains(&spec.setting);
+                    if !is_typed && state.read(cx).value() != text {
                         state.update(cx, |state, cx| state.set_value(text, window, cx));
                     }
                 }
@@ -348,27 +382,86 @@ impl SettingsWindow {
     // A window can close with the caret still in a field
     fn save_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for spec in &SPECS {
-            self.save_field(spec.setting, window, cx);
+            self.save_field(spec.setting, false, window, cx);
         }
     }
 
-    fn save_field(&mut self, setting: Setting, window: &mut Window, cx: &mut Context<Self>) {
+    // What the field says, if the setting could be that
+    fn typed_value(&self, setting: Setting, cx: &App) -> Option<Value> {
         let Some(Field::Text(state)) = self.fields.get(setting.spec().name) else {
-            return;
+            return None;
         };
+        let text = state.read(cx).value().trim().to_string();
+
+        match setting.spec().control {
+            Control::Number { .. } => text.parse().ok().map(Value::Number),
+            _ => Some(Value::Text(text)),
+        }
+    }
+
+    fn note_typed(&mut self, setting: Setting, cx: &mut Context<Self>) {
+        let in_force = self.settings(cx).find(setting).0;
+        let is_new = self.typed_value(setting, cx) != Some(in_force);
+        self.forget_typed(setting);
+        if is_new {
+            self.typed.push(setting);
+        }
+        self.is_held = false;
+        cx.notify();
+    }
+
+    fn forget_typed(&mut self, setting: Setting) {
+        self.typed.retain(|typed| *typed != setting);
+    }
+
+    fn forget_typed_of_a_project(&mut self) {
+        self.typed.retain(|setting| !setting.is_for_project());
+    }
+
+    // True the first time a typed value would be dropped: it is put in front of the user instead
+    fn hold(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.save_fields(window, cx);
+        let Some(&setting) = self.typed.first() else {
+            return false;
+        };
+        if self.is_held {
+            return false;
+        }
+
+        if !self.is_in_scope(setting.spec()) {
+            self.choose_scope(Scope::User, window, cx);
+        }
+        self.show_page(setting.spec().page, cx);
+        self.search
+            .update(cx, |search, cx| search.set_value("", window, cx));
+        if let Some(Field::Text(state)) = self.fields.get(setting.spec().name) {
+            state.focus_handle(cx).focus(window, cx);
+        }
+        self.is_held = true;
+        window.activate_window();
+
+        true
+    }
+
+    fn save_field(
+        &mut self,
+        setting: Setting,
+        is_enter: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.fields.get(setting.spec().name), Some(Field::Text(_))) {
+            return;
+        }
         if self.scope == Scope::Project && !setting.is_for_project() {
             return;
         }
-        // A shorter time deletes for good, and a look at another window leaves the number half typed
-        if setting == Setting::KeepHistory && !window.is_window_active() {
+
+        let value = self.typed_value(setting, cx);
+        // A shorter time deletes for good, and only Enter says that the number is whole
+        if !is_enter && self.is_shorter_history(setting, value.as_ref(), cx) {
             return;
         }
-
-        let text = state.read(cx).value().trim().to_string();
-        let value = match setting.spec().control {
-            Control::Number { .. } => text.parse().ok().map(Value::Number),
-            _ => Some(Value::Text(text)),
-        };
         let settings = self.settings(cx);
         let accepted = value.filter(|value| {
             setting.accepts(value)
@@ -383,6 +476,7 @@ impl SettingsWindow {
                     self.mistake = None;
                     cx.notify();
                 }
+                self.forget_typed(setting);
                 if settings.find(setting).0 != value {
                     self.set(setting, Some(value), cx);
                     self.show_values(window, cx);
@@ -405,6 +499,11 @@ impl SettingsWindow {
                 cx.notify();
             }
         }
+    }
+
+    fn is_shorter_history(&self, setting: Setting, value: Option<&Value>, cx: &App) -> bool {
+        setting == Setting::KeepHistory
+            && matches!(value, Some(Value::Number(days)) if *days < self.settings(cx).number(setting))
     }
 
     fn set(&mut self, setting: Setting, value: Option<Value>, cx: &mut Context<Self>) {
@@ -442,6 +541,7 @@ impl SettingsWindow {
                         match folder.filter(|folder| setting.accepts(folder)) {
                             Some(folder) => {
                                 this.mistake = None;
+                                this.forget_typed(setting);
                                 preferences::set(setting, Some(folder), cx);
                             }
                             None => {
@@ -461,6 +561,7 @@ impl SettingsWindow {
 
     fn reset(&mut self, setting: Setting, cx: &mut Context<Self>) {
         self.mistake = None;
+        self.forget_typed(setting);
         self.set(setting, None, cx);
     }
 
@@ -746,6 +847,9 @@ impl SettingsWindow {
     fn choose_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         self.save_fields(window, cx);
         self.mistake = None;
+        if self.scope != scope {
+            self.forget_typed_of_a_project();
+        }
         self.scope = scope;
         if !self.pages().contains(&self.page) {
             self.show_page(self.pages()[0], cx);
@@ -794,6 +898,26 @@ impl SettingsWindow {
         }
     }
 
+    // Any other field is saved as it is left, so it is spoken of only when closing was refused
+    fn unsaved(&self, setting: Setting, cx: &App) -> Option<&'static str> {
+        if !self.typed.contains(&setting) {
+            return None;
+        }
+        if self.is_held {
+            return Some("Not saved. Close again to discard it");
+        }
+        if setting != Setting::KeepHistory {
+            return None;
+        }
+
+        let value = self.typed_value(setting, cx);
+        Some(if self.is_shorter_history(setting, value.as_ref(), cx) {
+            "Not saved. Enter saves it and deletes older history"
+        } else {
+            "Not saved yet"
+        })
+    }
+
     fn row(&self, spec: &'static Spec, settings: &Settings, cx: &mut Context<Self>) -> AnyElement {
         let palette = *cx.global::<Palette>();
         let setting = spec.setting;
@@ -807,6 +931,7 @@ impl SettingsWindow {
             .as_ref()
             .filter(|(wrong, _)| *wrong == setting)
             .map(|(_, message)| message.clone());
+        let unsaved = self.unsaved(setting, cx);
 
         h_flex()
             .id(spec.name)
@@ -833,6 +958,12 @@ impl SettingsWindow {
                             .text_size(SMALL_TEXT)
                             .text_color(palette.error)
                             .child(message)
+                    }))
+                    .children(unsaved.map(|unsaved| {
+                        div()
+                            .id(SharedString::from(format!("unsaved {}", spec.name)))
+                            .text_size(SMALL_TEXT)
+                            .child(unsaved)
                     })),
             )
             .when(is_own, |row| {
@@ -1090,8 +1221,9 @@ impl Render for SettingsWindow {
             .text_base()
             .font_family(cx.theme().font_family.clone())
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
-                this.save_fields(window, cx);
-                window.remove_window();
+                if !this.hold(window, cx) {
+                    window.remove_window();
+                }
             }))
             .child(
                 title_bar(cx).child(

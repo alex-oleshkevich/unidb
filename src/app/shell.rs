@@ -2344,7 +2344,10 @@ impl Shell {
             return false;
         }
 
-        settings_window::save_fields(cx);
+        let closes = (!windows::is_last(cx)).then_some(&self.settings);
+        if settings_window::hold(closes, cx) {
+            return false;
+        }
         let waiters = [self.saves.wait(), cx.global::<Preferences>().saves.wait()];
         let tabs = self.tabs.clone();
         let scratchpad = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
