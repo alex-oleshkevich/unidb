@@ -16,8 +16,7 @@ use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     Action, AnyWindowHandle, App, AppContext as _, ClipboardItem, ElementId, InputEvent as _,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, Window, point, px,
-    size,
+    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, Window, point, px, size,
 };
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
@@ -4769,10 +4768,10 @@ fn the_keyed_menu_opens_at_its_cell(cx: &mut TestAppContext) {
     });
     opening.with(cx, |window, cx| {
         let position = window.find_by_label("note 5").bounds().center();
-        let scroll = ScrollWheelEvent {
+        let scroll = ScrollEvent {
             position,
             delta: ScrollDelta::Pixels(point(px(0.), px(-3000.))),
-            ..ScrollWheelEvent::default()
+            ..ScrollEvent::default()
         };
         window.dispatch_event(scroll.to_platform_input(), cx);
     });
