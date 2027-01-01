@@ -99,10 +99,13 @@ impl SshQuestion {
     // A key that answers nothing is still a key, and the pause starts after it
     fn before_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
-        if matches!(stroke.key.as_str(), "enter" | "space")
-            && (event.is_held || stroke.modifiers.modified())
-            && self.secret.read(cx).value().is_empty()
-        {
+        // Shift+Space types a space, so its own change restarts the pause or keeps the text
+        let answers_nothing = match stroke.key.as_str() {
+            "enter" => event.is_held || stroke.modifiers.modified(),
+            "space" => event.is_held,
+            _ => false,
+        };
+        if answers_nothing && self.secret.read(cx).value().is_empty() {
             self.quiet_since = Instant::now();
         }
         ignore_held(event, window, cx);
