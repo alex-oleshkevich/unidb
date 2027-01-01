@@ -301,7 +301,7 @@ struct Job {
 }
 
 enum Request {
-    Run(Job),
+    Run(Box<Job>),
     Check(oneshot::Sender<()>),
 }
 
@@ -364,7 +364,7 @@ impl Session {
             let mut last_used = Instant::now();
             while let Some(request) = queue.recv().await {
                 let job = match request {
-                    Request::Run(job) => job,
+                    Request::Run(job) => *job,
                     Request::Check(alive) => {
                         if !db.is_alive(last_used.elapsed()).await {
                             return;
@@ -447,7 +447,7 @@ impl Session {
             cancelled,
         };
         // A failed send drops the sink, and the run ends with a lost connection
-        let _ = self.requests.send(Request::Run(job));
+        let _ = self.requests.send(Request::Run(Box::new(job)));
 
         run
     }
