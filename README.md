@@ -8,7 +8,7 @@ Projects are folders. Each project keeps its connections, SQL files and query ta
 
 ![unidb showing the orders table with its database tree and filter](assets/screenshot.png)
 
-The screenshot is the design mockup in `docs/mockups/index.html`, not a running build. The app is early: version 0.1.0 covers the project window and table browsing. Filters and the value panel are on `master`. The rest is planned in [docs/features.md](docs/features.md).
+The screenshot is the design mockup in `docs/mockups/index.html`, not a running build. The current version and what changed in it are on the [releases page](https://github.com/alex-oleshkevich/unidb/releases); the version itself is in `Cargo.toml`. What is planned next is in [docs/features.md](docs/features.md).
 
 ## Features
 
@@ -21,11 +21,10 @@ The screenshot is the design mockup in `docs/mockups/index.html`, not a running 
 - SSH tunnels through your own `ssh`: its config, agent, known hosts and jump hosts.
 - SQLite files on a server: read live through its `python3`, or downloaded as a copy.
 
-Next: export, query history and settings.
 
 ## Requirements
 
-- Linux with Wayland. X11 is not supported.
+- Linux with Wayland. X11 is not supported. Release archives also exist for macOS on Apple silicon (aarch64): they are built and tested on each release, but not yet run live.
 - Rust 1.100.0, installed by `rustup` from `rust-toolchain.toml`.
 - [`just`](https://github.com/casey/just) to run the project recipes.
 - OpenSSH 8.5 or later for connections through SSH.
