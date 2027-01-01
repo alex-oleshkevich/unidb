@@ -211,44 +211,57 @@ fn is_same(key: &Keystroke, other: &Keystroke) -> bool {
     key.modifiers == other.modifiers && key.key == other.key
 }
 
-// Every command's keys: a saved one that another key is in the way of gives way to the own ones
+// Every command's keys. A saved one that is not used is held by another command in this answer
 fn resolve(chosen: &ChosenKeys, cx: &App) -> Vec<Vec<Keystroke>> {
     let defaults: Vec<_> = COMMANDS.iter().map(|it| it.own_keys(cx)).collect();
-    let mut saved: Vec<Option<Keystroke>> = COMMANDS
+    let wanted: Vec<Option<Keystroke>> = COMMANDS
         .iter()
         .map(|it| {
             it.saved(chosen, cx)
                 .filter(|key| refused_by_bindings(it, key, cx).is_none())
         })
         .collect();
+    let held = |saved: &[Option<Keystroke>], place: usize, key: &Keystroke| {
+        let keys = match &saved[place] {
+            Some(saved) => std::slice::from_ref(saved),
+            None => &defaults[place],
+        };
+        keys.iter().any(|taken| is_same(taken, key))
+    };
+    let rivals = |place: usize| {
+        (0..COMMANDS.len())
+            .filter(move |other| *other != place && COMMANDS[*other].meets(&COMMANDS[place]))
+    };
 
+    // A default holds against a saved key, and of two saved ones the earlier holds
+    let mut saved = wanted.clone();
     loop {
-        // Against the keys of a command that has its own, or against an earlier saved one
-        let clashes = |place: usize, with_saved: bool| {
-            let Some(key) = &saved[place] else {
-                return false;
-            };
-            COMMANDS.iter().enumerate().any(|(other, command)| {
-                let taken = match &saved[other] {
-                    Some(taken) if with_saved && other < place => std::slice::from_ref(taken),
-                    None if !with_saved => &defaults[other],
-                    _ => return false,
-                };
-
-                other != place
-                    && command.meets(&COMMANDS[place])
-                    && taken.iter().any(|taken| is_same(taken, key))
+        let lost = |with_saved: bool| {
+            (0..COMMANDS.len()).find(|place| {
+                saved[*place].as_ref().is_some_and(|key| {
+                    rivals(*place).any(|other| {
+                        let counts = match saved[other] {
+                            Some(_) => with_saved && other < *place,
+                            None => !with_saved,
+                        };
+                        counts && held(&saved, other, key)
+                    })
+                })
             })
         };
-        let places = 0..COMMANDS.len();
-        let lost = places
-            .clone()
-            .find(|place| clashes(*place, false))
-            .or_else(|| places.rev().find(|place| clashes(*place, true)));
-        let Some(lost) = lost else {
+        let Some(lost) = lost(false).or_else(|| lost(true)) else {
             break;
         };
         saved[lost] = None;
+    }
+
+    // What lost to a command that has since lost itself gets its key after all
+    while let Some((place, key)) = wanted.iter().enumerate().find_map(|(place, key)| {
+        let key = key.as_ref().filter(|_| saved[place].is_none())?;
+        let is_free = !rivals(place).any(|other| held(&saved, other, key));
+        is_free.then(|| (place, key.clone()))
+    }) {
+        saved[place] = Some(key);
     }
 
     saved
@@ -270,14 +283,37 @@ fn refused_by_bindings(command: &Command, key: &Keystroke, cx: &App) -> Option<S
 
     let bound = cx.try_global::<BoundKeys>()?;
     let action = (command.action)();
-    bound
+    let taken: Vec<&KeyBinding> = bound
         .kit
         .iter()
         .chain(&bound.fixed)
         // NoAction only holds a key back from a field, and a binding of the same action is no rival
         .filter(|it| !it.action().partial_eq(&NoAction) && !it.action().partial_eq(action.as_ref()))
-        .find(|it| matches!(it.keystrokes(), [taken, ..] if is_same(taken.inner(), key)))
-        .map(|it| taken_by(&words(it.action().name())))
+        .filter(|it| matches!(it.keystrokes(), [taken, ..] if is_same(taken.inner(), key)))
+        .collect();
+
+    taken.first().map(|first| taken_by(&label(first, &taken)))
+}
+
+// A clipboard key goes by its name, another key of the editor by the editor's
+fn label(first: &KeyBinding, taken: &[&KeyBinding]) -> String {
+    const EDITS: [&str; 6] = ["Copy", "Cut", "Paste", "Select all", "Undo", "Redo"];
+    let input = KeyBindingContextPredicate::Identifier("Input".into());
+
+    let edit = taken
+        .iter()
+        .map(|it| words(it.action().name()))
+        .find(|it| EDITS.contains(&it.as_str()));
+    match edit {
+        Some(edit) => edit,
+        None if taken
+            .iter()
+            .any(|it| it.predicate().as_deref() == Some(&input)) =>
+        {
+            "The text editor".to_string()
+        }
+        None => words(first.action().name()),
+    }
 }
 
 // "input::SelectAll" reads "Select all"
@@ -307,14 +343,23 @@ pub fn problem(
     chosen: &ChosenKeys,
     cx: &App,
 ) -> Option<String> {
-    refused_by_bindings(command, key, cx).or_else(|| {
+    // Who has it now, and who would still have it once it is saved
+    let holder = |chosen: &ChosenKeys| {
         COMMANDS
             .iter()
             .zip(resolve(chosen, cx))
             .filter(|(other, _)| other.name != command.name && other.meets(command))
             .find(|(_, keys)| keys.iter().any(|taken| is_same(taken, key)))
             .map(|(other, _)| taken_by(other.label))
-    })
+    };
+
+    refused_by_bindings(command, key, cx)
+        .or_else(|| holder(chosen))
+        .or_else(|| {
+            let mut with = chosen.clone();
+            with.insert(command.name.to_string(), written(key, cx));
+            holder(&with)
+        })
 }
 
 // Why the command does not have the key that is saved for it

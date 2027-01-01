@@ -131,7 +131,7 @@ fn a_saved_key_that_is_taken_gives_way(cx: &mut TestAppContext) {
             );
         }
         assert_eq!(command("history").keys(&chosen, cx).len(), 1);
-        assert!(reason("run").ends_with("Indent has this key"));
+        assert!(reason("run").ends_with("The text editor has this key"));
         assert!(reason("stop").ends_with("Move column up has this key"));
         assert!(reason("value").ends_with("History has this key"));
         assert_eq!(keys::ignored(command("history"), &chosen, cx), None);
@@ -155,5 +155,64 @@ fn a_freed_key_can_be_taken(cx: &mut TestAppContext) {
 
             assert_eq!(command.keys(&chosen, cx), vec![key], "{name}");
         }
+    });
+}
+
+// A saved key that is not used always has a holder to name, also among three commands where the
+// first and the last do not meet.
+// GIVEN a file that gives any three commands F9
+// WHEN the keys are read
+// THEN each of the three has F9, or Settings says why not
+// AND the window refuses F9 for a command exactly when saving it would not give it
+#[gpui_kit::test]
+fn every_unused_saved_key_says_why(cx: &mut TestAppContext) {
+    bound(cx, |cx| {
+        let f9 = Keystroke::parse_with_os("f9", cx.platform_info().os).unwrap();
+        let file = |places: &[usize]| -> ChosenKeys {
+            places
+                .iter()
+                .map(|place| (COMMANDS[*place].name.to_string(), "f9".to_string()))
+                .collect()
+        };
+        let has =
+            |place: usize, chosen: &ChosenKeys| COMMANDS[place].keys(chosen, cx) == [f9.clone()];
+
+        for first in 0..COMMANDS.len() {
+            for second in first + 1..COMMANDS.len() {
+                let two = file(&[first, second]);
+                for third in 0..COMMANDS.len() {
+                    if third == first || third == second {
+                        continue;
+                    }
+
+                    let chosen = file(&[first, second, third]);
+                    for place in [first, second, third] {
+                        let reason = keys::ignored(&COMMANDS[place], &chosen, cx);
+                        assert_eq!(has(place, &chosen), reason.is_none(), "{chosen:?}");
+                    }
+                    if problem(&COMMANDS[third], &f9, &two, cx).is_none() {
+                        assert!(has(third, &chosen), "{chosen:?}");
+                    }
+                }
+            }
+        }
+    });
+}
+
+// Run all can not take the editor's Ctrl+Enter, also after Run left it.
+// GIVEN a file that moves Run to F8
+// WHEN Run all asks for Ctrl+Enter
+// THEN it is refused
+#[gpui_kit::test]
+fn a_left_key_of_the_editor_stays_taken(cx: &mut TestAppContext) {
+    bound(cx, |cx| {
+        let chosen = ChosenKeys::from([("run".to_string(), "f8".to_string())]);
+        let run_all = COMMANDS.iter().find(|it| it.name == "run_all").unwrap();
+        let key = Keystroke::parse_with_os("secondary-enter", cx.platform_info().os).unwrap();
+
+        assert_eq!(
+            problem(run_all, &key, &chosen, cx).as_deref(),
+            Some("The text editor has this key")
+        );
     });
 }
