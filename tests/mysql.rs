@@ -633,14 +633,17 @@ async fn says_that_a_float_is_rounded() {
 // GIVEN a read-only connection
 // WHEN a select warns when it is read, when it runs or both, alone and with a FLOAT beside it,
 //      as the last statement of a run and before another one
-// THEN both runs tell the same warnings
+// THEN both runs tell the same warnings, or how many came before another statement
 // AND a FLOAT without a warning after them tells none
+// AND on MariaDB a person who asks for the warnings in the next statement gets them
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn a_float_keeps_the_warnings() {
     let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    let version = all(&session, "select version()").await;
+    let is_mariadb = version.texts()[0][0].contains("MariaDB");
     // More than are kept
-    let many = format!("select 1{} as ' a'", " && 1".repeat(250));
+    let many = format!("select 1{}", ", 1 as ' a'".repeat(250));
     for sql in [
         "select 1 && 1, cast('x' as signed)",
         "select round(1.5e0, '1x')",
@@ -650,14 +653,26 @@ async fn a_float_keeps_the_warnings() {
         &many,
     ] {
         let float = format!("{sql}, cast(0.1 as float)");
-        for limits in [Limits::of(10), Limits::of(10).closed()] {
-            let mut alone = finish(&mut session.run_page(sql, limits)).await.messages;
-            let mut beside = finish(&mut session.run_page(&float, limits)).await.messages;
+        let mut told = Vec::new();
+        for (sql, limits) in [
+            (sql, Limits::of(10)),
+            (sql, Limits::of(10).closed()),
+            (float.as_str(), Limits::of(10)),
+            (float.as_str(), Limits::of(10).closed()),
+        ] {
+            let mut messages = finish(&mut session.run_page(sql, limits)).await.messages;
+            messages.sort();
+            told.push(messages);
+        }
+        assert!(!told[0].is_empty(), "{sql}");
+        assert_eq!(told[2], told[0], "{sql}");
+        assert!(told[3] == told[0] || told[3] == told[1], "{sql}: {told:?}");
 
-            alone.sort();
-            beside.sort();
-            assert!(!alone.is_empty(), "{sql}");
-            assert_eq!(beside, alone, "{sql}");
+        // MySQL drops its list at the ROLLBACK before each statement
+        if is_mariadb {
+            finish(&mut session.run_page(sql, Limits::of(10).closed())).await;
+            let asked = all(&session, "show warnings").await;
+            assert!(!asked.rows.is_empty(), "{sql}");
         }
 
         all(&session, sql).await;
