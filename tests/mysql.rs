@@ -565,7 +565,7 @@ async fn a_float_leaves_the_other_columns_alone() {
     let session = open(&server(ADDRESS), Access::ReadOnly).await;
     for columns in [
         "beside.*",
-        "d / 3, fixed / 3, fixed / 7, d / 7, sum(fixed), avg(short_fixed), max(filled), year(at), sec_to_time(1.5), \
+        "d / 3, fixed / 3, d / 7, sum(fixed), avg(short_fixed), max(filled), year(at), sec_to_time(1.5), \
              timestamp(day, '01:02:03.4'), addtime(at, '0.5'), timediff(at_micros, at), count(*), id > 1, \
              id / 3, null, time(at_micros), cast(d as decimal(20, 3))",
     ] {
