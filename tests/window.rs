@@ -249,6 +249,14 @@ impl Opening {
         self.with(cx, |window, cx| window.click("save", cx));
     }
 
+    fn remove_first_connection(&self, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| click(window, 79., MouseButton::Right, cx));
+        for key in ["up", "enter", "enter"] {
+            self.press(key, cx);
+        }
+        cx.run_until_parked();
+    }
+
     fn is_online(&self, cx: &mut TestAppContext) -> bool {
         !self.sees("Reconnect", cx) && !self.sees("Connecting…", cx)
     }
@@ -2110,6 +2118,48 @@ fn forgets_a_password(cx: &mut TestAppContext) {
     settings.click("Passwords", cx);
     settings.click(format!("forget {account}"), cx);
 
+    assert_eq!(opening.keyring.accounts().unwrap(), Vec::<String>::new());
+}
+
+// A password shared by two connections stays until the last of them is removed.
+// GIVEN "a" and "b" here, and "c" in another project, all with one target and its password
+// WHEN "a" and then "b" are removed
+// THEN the keyring still has the password
+// AND removing "c" there as well takes it away
+#[gpui_kit::test]
+fn a_shared_password_goes_with_its_last_connection(cx: &mut TestAppContext) {
+    let named = |name: &str| {
+        format!(
+            "[[connections]]
+id = {name:?}
+name = {name:?}
+engine = \"postgres\"
+host = \"127.0.0.1\"
+port = 1
+user = \"ann\"
+tls = \"off\"
+"
+        )
+    };
+    let mut opening = open(&format!("{}{}", named("a"), named("b")), cx);
+    let other = tempfile::tempdir().unwrap();
+    fs::write(other.path().join("unidb.toml"), named("c")).unwrap();
+    Local::at(opening.data.path()).opened(other.path()).unwrap();
+    let connection = Project::open(opening.root.path()).unwrap().connections()[0].clone();
+    let account = connection.keyring_account(None);
+    opening
+        .keyring
+        .set(&account, &Password::from("secret".to_string()))
+        .unwrap();
+
+    opening.remove_first_connection(cx);
+    opening.remove_first_connection(cx);
+    assert_eq!(opening.keyring.accounts().unwrap(), vec![account]);
+
+    fs::write(other.path().join("unidb.toml"), "").unwrap();
+    fs::write(opening.root.path().join("unidb.toml"), named("c")).unwrap();
+    opening.restart(cx);
+    opening.remove_first_connection(cx);
     assert_eq!(opening.keyring.accounts().unwrap(), Vec::<String>::new());
 }
 

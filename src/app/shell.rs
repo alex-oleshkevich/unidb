@@ -1752,6 +1752,7 @@ impl Shell {
         let runtime = cx.global::<Runtime>().clone();
         let connection = entry.connection.clone();
         let approval = entry.approval.clone();
+        let local = home.local.clone();
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Remove {}?", connection.name),
@@ -1776,18 +1777,19 @@ impl Shell {
                         .remove_connection(&removed_id)
                 })
                 .await;
-            // `ssh` and the keyring can be slow, and neither the row nor another save waits for them
+            // Other projects, `ssh` and the keyring can be slow, and the row does not wait for them
             if removed.is_ok() {
                 cx.background_spawn(async move {
-                    let to = secrets::destination(
-                        &connection,
-                        approval.as_ref(),
-                        &runtime.ssh,
-                        &runtime.tokio,
-                    );
-                    if let Ok(to) = to {
-                        let account = connection.keyring_account(to.as_ref());
-                        runtime.keyring.delete(&account).ok();
+                    // Without the list of projects nobody can say who else uses the password
+                    if let Ok(state) = local.read() {
+                        secrets::release(
+                            &connection,
+                            approval.as_ref(),
+                            &state,
+                            &*runtime.keyring,
+                            &runtime.ssh,
+                            &runtime.tokio,
+                        );
                     }
                 })
                 .detach();
