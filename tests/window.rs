@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::slow::{Loses, SlowWay};
 use common::ssh::{self, Lab};
 use gpui_kit::component::Theme;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -2577,6 +2578,55 @@ fn a_query_tab_does_not_reconnect_by_itself(cx: &mut TestAppContext) {
     assert!(opening.is_in_doubt(cx));
     run(&[Outcome::Done, Outcome::Lost, Outcome::Done], cx);
     assert!(!opening.is_in_doubt(cx));
+}
+
+// A session that had to be closed after Stop is not replaced without a word.
+// GIVEN a way to PostgreSQL that loses every cancel, and a statement of two seconds
+// WHEN Stop is clicked
+// THEN the statement is done, as the server says, and the tab says that the connection was closed
+// AND the next run opens another one
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_stop_without_an_answer_tells_of_the_closed_session(cx: &mut TestAppContext) {
+    let runtime = Runtime::new().unwrap();
+    let address = common::server("UNIDB_TEST_POSTGRES");
+    let way = runtime.block_on(SlowWay::that(&address, Loses::Cancels));
+    let data = tempfile::tempdir().unwrap();
+    let history = History::new(Local::at(data.path()), "test");
+    let mut opened = Opened::quick(&way.address, None).unwrap();
+    opened.scratchpad = data.path().join("scratchpad.sql");
+    opened.history = history.clone();
+    let root = tempfile::tempdir().unwrap();
+    let opening = show(opened, root, data, runtime, cx);
+    wait_until("offline", || opening.is_online(cx));
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| window.input("select pg_sleep(2)", cx));
+    opening.press("secondary-enter", cx);
+    wait_until("no way to stop", || opening.sees("Stop", cx));
+    wait_until("the statement is not sent", || {
+        opening.with(cx, |_, _| {});
+        way.sleeps() > 0
+    });
+
+    opening.with(cx, |window, cx| window.click("stop", cx));
+
+    let is_told = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| window.try_find("session-closed").is_some())
+    };
+    let stopped = Instant::now();
+    while !is_told(cx) {
+        assert!(stopped.elapsed() < 2 * PATIENCE, "nothing is told");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(outcomes(&history), [Outcome::Done]);
+    assert!(!opening.is_in_doubt(cx));
+
+    opening.press("secondary-enter", cx);
+    wait_until("the query did not run again", || {
+        opening.with(cx, |_, _| {});
+        outcomes(&history) == [Outcome::Done, Outcome::Done]
+    });
+    assert!(!is_told(cx));
 }
 
 // A wrong address is corrected from the tab that could not use it.
