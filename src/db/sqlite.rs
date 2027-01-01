@@ -132,7 +132,7 @@ fn cell(value: ValueRef<'_>, sink: &mut Sink) -> Cell {
         ValueRef::Text(value) => match str::from_utf8(value) {
             Ok(text) => Cell::text(text, sink.cap(text.len())),
             // Letters put in for the broken ones would pass for the value
-            Err(_) => Cell::bytes(value, sink.cap(value.len())),
+            Err(_) => Cell::broken_text(value, sink.cap(value.len())),
         },
         ValueRef::Blob(value) => Cell::bytes(value, sink.cap(value.len())),
     }

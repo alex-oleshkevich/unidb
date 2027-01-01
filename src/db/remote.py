@@ -326,13 +326,13 @@ class Server:
                             keep = max_cell
                         else:
                             room -= keep
-                    is_text = isinstance(value, Text)
-                    if is_text and keep < size:
+                    kind = b"t" if isinstance(value, Text) else b"b"
+                    if kind == b"t" and keep < size:
                         try:
                             value.decode("utf-8")
                         except UnicodeDecodeError:
-                            is_text = False
-                    parts.append(struct.pack(">cQI", b"t" if is_text else b"b", size, keep))
+                            kind = b"x"
+                    parts.append(struct.pack(">cQI", kind, size, keep))
                     parts.append(value[:keep])
             out.write(b"".join(parts))
             now = monotonic()

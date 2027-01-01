@@ -268,7 +268,7 @@ impl ValuePanel {
                 self.show(cell, pretty, len, window, cx);
                 return;
             }
-            Cell::Bytes { head, len } if head.len() == *len => {
+            Cell::Bytes { head, len, .. } if head.len() == *len => {
                 let len = *len;
                 self.show(cell, None, len, window, cx);
                 return;
