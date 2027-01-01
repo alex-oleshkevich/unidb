@@ -4361,3 +4361,49 @@ fn closing_other_tabs_keeps_an_export(cx: &mut TestAppContext) {
     opening.go_to("orders", cx);
     wait_for_export(&opening, cx);
 }
+
+// Removing a connection says that its export stops, and asks nothing more.
+// GIVEN an export of an endless view of the connection "till" into rows.csv
+// WHEN the user removes the connection and confirms
+// THEN the tab is gone with no second question
+#[gpui_kit::test]
+fn removing_a_connection_stops_its_export(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute_batch(ENDLESS_ORDERS)
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("orders", cx);
+    opening.press("enter", cx);
+    let _out = start_export(&opening, cx);
+
+    opening.remove_first_connection(cx);
+
+    assert!(!opening.is_asked(cx));
+    assert!(!opening.sees("Stop export", cx));
+}
+
+// A file the disk is still taking after the user agreed to close is no second question so soon.
+// GIVEN an export into rows.csv, and another save of a file with that name that does not end
+// WHEN the user closes the window and picks Close
+// THEN nothing more is asked after 4 seconds
+// AND after a minute more the window asks, because it still waits
+#[gpui_kit::test]
+fn a_slow_exported_file_is_not_asked_about_at_once(cx: &mut TestAppContext) {
+    let opening = open_endless(cx);
+    let _out = start_export(&opening, cx);
+    let _slow = cx.update(|cx| cx.global::<Preferences>().saves.start("rows.csv"));
+
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    assert!(opening.is_asked(cx));
+    opening.press("enter", cx);
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(4));
+
+    assert!(!opening.is_asked(cx));
+    cx.executor().advance_clock(Duration::from_secs(61));
+    assert!(opening.is_asked(cx));
+}

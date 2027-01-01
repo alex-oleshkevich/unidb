@@ -1797,6 +1797,11 @@ impl Shell {
             if answer.await != Ok(0) {
                 return;
             }
+            if is_exporting {
+                let connection_id = connection.connection_id.clone();
+                this.update(cx, |this, cx| this.agree_to_stop(&connection_id, cx))
+                    .ok();
+            }
 
             let save = saves.start(connection.name.clone());
             let _turn = turn.lock().await;
@@ -2938,8 +2943,12 @@ impl Shell {
     }
 
     fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        // A new wish to close asks about the export again
-        if let Some(tab) = self.tabs.get(index) {
+        // A new wish to close asks about the export again, a repeated one does not
+        let waits = |tab: &&OpenTab| {
+            tab.query()
+                .is_some_and(|query| query.read(cx).waits_to_close())
+        };
+        if let Some(tab) = self.tabs.get(index).filter(|tab| !waits(tab)) {
             tab.exporter(cx)
                 .update(cx, |exporter, _| exporter.set_agreed(false));
         }
@@ -3158,7 +3167,11 @@ impl Shell {
     fn close_tables(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.tabs.get(self.active).cloned();
         self.tabs.retain(|tab| match tab {
-            OpenTab::Table(tab) => tab.read(cx).connection.connection_id != connection_id,
+            OpenTab::Table(tab) => {
+                let tab = tab.read(cx);
+                tab.connection.connection_id != connection_id
+                    || tab.exporter.read(cx).unagreed().is_some()
+            }
             OpenTab::Query(_) => true,
         });
         let place = self
@@ -3167,6 +3180,24 @@ impl Shell {
             .position(|tab| Some(tab) == active.as_ref());
         let last = self.tabs.len().saturating_sub(1);
         self.uncover(place.unwrap_or(self.active.min(last)), window, cx);
+
+        // An export that began after the question still asks
+        let left = self.tabs.iter().position(|tab| {
+            matches!(tab, OpenTab::Table(_)) && tab.connection(cx).connection_id == connection_id
+        });
+        if let Some(index) = left {
+            self.remove_tab(index, window, cx);
+        }
+    }
+
+    fn agree_to_stop(&self, connection_id: &str, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            if matches!(tab, OpenTab::Table(_)) && tab.connection(cx).connection_id == connection_id
+            {
+                tab.exporter(cx)
+                    .update(cx, |exporter, _| exporter.set_agreed(true));
+            }
+        }
     }
 
     // A tab with unsaved text stays: closing many at once must not lose any
