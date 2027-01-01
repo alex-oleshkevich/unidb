@@ -137,6 +137,10 @@ impl Traffic {
             if bytes.starts_with(b"Q") && text.contains("sleep") {
                 self.sleeps.fetch_add(1, Ordering::SeqCst);
             }
+            // COM_QUERY of MySQL: a KILL QUERY between two commands of a text takes away an answer
+            if bytes.get(3..5).is_some_and(|head| head == [0, 3]) && text.contains(';') {
+                self.overlap("several commands in one text", &text);
+            }
             if self.watched.iter().any(|watched| text.contains(watched)) {
                 self.unanswered_watched.store(true, Ordering::SeqCst);
                 if self.unanswered_cancels.load(Ordering::SeqCst) > 0 {

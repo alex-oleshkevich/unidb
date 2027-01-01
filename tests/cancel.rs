@@ -135,6 +135,7 @@ async fn a_late_cancel_spares_the_next_statement_of_postgres() {
 // AND 20 more stop a statement with a warning when it is about to end
 // THEN every next statement runs to its end, and the warnings are read
 // AND neither of them is sent while a cancel has no answer
+// AND no text carries two commands, for a cancel between them leaves the session waiting
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn a_late_cancel_spares_the_next_statement_of_mysql() {
@@ -160,7 +161,8 @@ async fn a_late_cancel_spares_the_next_statement_of_mysql() {
         (
             address.clone(),
             "select cast(1 as float), sleep(2), cast('x' as signed)",
-            Ends::Stop(Duration::ZERO),
+            // Six round trips come before it on a read-only connection
+            Ends::Stop(Duration::from_millis(4_200)),
         ),
         (
             address.clone(),

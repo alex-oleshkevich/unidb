@@ -629,23 +629,34 @@ async fn says_that_a_float_is_rounded() {
     assert!(seen.columns[2].is_rounded());
 }
 
-// Reading a FLOAT whole loses no warning.
+// Reading a FLOAT whole changes no warning.
 // GIVEN a read-only connection
-// WHEN a select warns when it is read and when it runs, alone and with a FLOAT beside it
-// THEN both runs tell the same warnings, each once
+// WHEN a select warns when it is read, when it runs or both, alone and with a FLOAT beside it,
+//      as the last statement of a run and before another one
+// THEN both runs tell the same warnings
+// AND a FLOAT without a warning after them tells none
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn a_float_keeps_the_warnings() {
     let session = open(&server(ADDRESS), Access::ReadOnly).await;
-    let sql = "select 1 && 1, cast('x' as signed)";
+    for sql in [
+        "select 1 && 1, cast('x' as signed)",
+        "select round(1.5e0, '1x')",
+        "select 1 as ' a'",
+    ] {
+        let float = format!("{sql}, cast(0.1 as float)");
+        for limits in [Limits::of(10), Limits::of(10).closed()] {
+            let mut alone = finish(&mut session.run_page(sql, limits)).await.messages;
+            let mut beside = finish(&mut session.run_page(&float, limits)).await.messages;
 
-    let mut alone = all(&session, sql).await.messages;
-    let mut beside = all(&session, &format!("{sql}, cast(0.1 as float)"))
-        .await
-        .messages;
+            alone.sort();
+            beside.sort();
+            assert!(!alone.is_empty(), "{sql}");
+            assert_eq!(beside, alone, "{sql}");
+        }
 
-    alone.sort();
-    beside.sort();
-    assert!(!alone.is_empty());
-    assert_eq!(beside, alone);
+        all(&session, sql).await;
+        let after = all(&session, "select cast(0.1 as float)").await;
+        assert!(after.messages.is_empty(), "{sql}: {after:?}");
+    }
 }
