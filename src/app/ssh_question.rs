@@ -96,6 +96,18 @@ impl SshQuestion {
         is_too_soon
     }
 
+    // A key that answers nothing is still a key, and the pause starts after it
+    fn before_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        if matches!(stroke.key.as_str(), "enter" | "space")
+            && (event.is_held || stroke.modifiers.modified())
+            && self.secret.read(cx).value().is_empty()
+        {
+            self.quiet_since = Instant::now();
+        }
+        ignore_held(event, window, cx);
+    }
+
     // The buttons answer Enter themselves
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if is_enter(event) && self.secret.focus_handle(cx).is_focused(window) {
@@ -141,7 +153,7 @@ impl Render for SshQuestion {
 
         dialog_frame(560., cx)
             .key_context("ConnectionForm Guarded")
-            .capture_key_down(ignore_held)
+            .capture_key_down(cx.listener(Self::before_key))
             .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(None)))
             .child(

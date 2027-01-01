@@ -3553,7 +3553,7 @@ fn a_held_enter_answers_no_host_key(cx: &mut TestAppContext) {
 
 // The same for the field of a passphrase.
 // GIVEN a server whose key file has a passphrase
-// WHEN Enter repeats in the field after its first moment
+// WHEN Enter repeats in the field after its first moment, and typing goes on right after it
 // THEN nothing is sent, and the question stays
 #[gpui_kit::test]
 #[ignore = "needs a server"]
@@ -3574,6 +3574,16 @@ fn a_held_enter_sends_no_passphrase(cx: &mut TestAppContext) {
     thread::sleep(Duration::from_millis(600));
 
     opening.hold("enter", cx);
+
+    assert!(opening.sees("SSH answer", cx));
+
+    // The key stays down past the pause, and typing goes on right after it is released
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(300));
+        opening.hold("enter", cx);
+    }
+    opening.with(cx, |window, cx| window.input("select", cx));
+    opening.press("enter", cx);
 
     assert!(opening.sees("SSH answer", cx));
 }
