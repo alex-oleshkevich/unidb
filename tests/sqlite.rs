@@ -42,7 +42,8 @@ async fn tells_null_empty_and_bytes_apart() {
                 Cell::Null,
                 Cell::Bytes {
                     head: vec![0, 255],
-                    len: 2
+                    len: 2,
+                    is_text: false,
                 }
             ],
             vec![Cell::Text(String::new()), Cell::Null],
@@ -372,6 +373,7 @@ async fn keeps_the_bytes_of_a_broken_text() {
     let bytes = Cell::Bytes {
         head: b"caf\xe9".to_vec(),
         len: 4,
+        is_text: true,
     };
     assert_eq!(seen.rows, [vec![bytes]]);
 }

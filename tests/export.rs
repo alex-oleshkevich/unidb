@@ -111,6 +111,7 @@ async fn no_format_loses_a_row() {
     let empty = Cell::Bytes {
         head: Vec::new(),
         len: 0,
+        is_text: false,
     };
     let quiet = [
         Cell::Null,

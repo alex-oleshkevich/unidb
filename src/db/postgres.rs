@@ -497,7 +497,11 @@ fn cell(value: &str, kind: Kind, sink: &mut Sink) -> Cell {
     // The other form of bytea_output writes a backslash twice, so it never begins like this
     let Some(digits) = value.strip_prefix("\\x") else {
         let (head, len) = unescaped(value, cap);
-        return Cell::Bytes { head, len };
+        return Cell::Bytes {
+            head,
+            len,
+            is_text: false,
+        };
     };
 
     let end = digits.len().min(cap * 2);
@@ -508,6 +512,7 @@ fn cell(value: &str, kind: Kind, sink: &mut Sink) -> Cell {
         Some(head) => Cell::Bytes {
             head,
             len: digits.len() / 2,
+            is_text: false,
         },
         None => Cell::text(value, cap),
     }

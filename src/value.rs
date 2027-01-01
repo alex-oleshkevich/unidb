@@ -297,12 +297,53 @@ fn bytes_literal(bytes: &[u8], engine: Engine) -> String {
     }
 }
 
+// The UTF-16 units of a text with half of a surrogate pair, which is how SQLite reads one out of a
+// database in UTF-16. None for any other bytes
+fn surrogate_units(bytes: &[u8]) -> Option<Vec<u16>> {
+    let mut units = Vec::new();
+    let mut rest = bytes;
+    while let Err(error) = str::from_utf8(rest) {
+        let (valid, broken) = rest.split_at(error.valid_up_to());
+        let [0xed, high @ 0xa0..=0xbf, low @ 0x80..=0xbf, after @ ..] = broken else {
+            return None;
+        };
+        units.extend(str::from_utf8(valid).ok()?.encode_utf16());
+        units.push(0xd000 | u16::from(high & 0x3f) << 6 | u16::from(low & 0x3f));
+        rest = after;
+    }
+    units.extend(str::from_utf8(rest).ok()?.encode_utf16());
+
+    Some(units)
+}
+
+// A text of SQLite that is not UTF-8. A cast reads the bytes in the encoding of the database
+fn broken_text_literal(bytes: &[u8]) -> String {
+    let cast = |bytes: &[u8]| format!("cast(x'{}' as text)", hex::encode(bytes));
+    let Some(units) = surrogate_units(bytes) else {
+        return cast(bytes);
+    };
+    let little: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    let big: Vec<u8> = units.iter().flat_map(|unit| unit.to_be_bytes()).collect();
+
+    format!(
+        "case (select encoding from pragma_encoding) when 'UTF-16le' then {} \
+         when 'UTF-16be' then {} else {} end",
+        cast(&little),
+        cast(&big),
+        cast(bytes)
+    )
+}
+
 // None for a value that was cut, and for NULL, which nothing equals
 pub(crate) fn literal(cell: &Cell, engine: Engine) -> Option<String> {
     match cell {
         Cell::Number(text) => Some(number_literal(text, engine)),
         Cell::Text(text) => Some(text_literal(text, engine)),
-        Cell::Bytes { head, len } if head.len() == *len => Some(bytes_literal(head, engine)),
+        Cell::Bytes { head, len, is_text } if head.len() == *len => Some(if *is_text {
+            broken_text_literal(head)
+        } else {
+            bytes_literal(head, engine)
+        }),
         Cell::Null | Cell::CutText { .. } | Cell::Bytes { .. } => None,
     }
 }
@@ -402,18 +443,23 @@ fn looks_same(column: &Column, cell: &Cell, engine: Engine) -> Option<String> {
             let start = head_of(&name, head.chars().count(), false, engine);
             Some(format!("{start} = {}", text_literal(head, engine)))
         }
-        Cell::Bytes { head, len } => {
+        Cell::Bytes { head, len, is_text } => {
             let is_shape = engine == Engine::MySql
                 && !["bit", "binary", "varbinary"].contains(&type_name)
                 && !type_name.ends_with("blob");
-            let value = bytes_literal(head, engine);
             if is_shape {
                 None
             } else if head.len() == *len {
-                Some(format!("{name} = {value}"))
+                Some(format!("{name} = {}", literal(cell, engine)?))
             } else {
+                // The head of a text is counted in letters, and its bytes are wanted
+                let name = if *is_text {
+                    format!("cast({name} as blob)")
+                } else {
+                    name
+                };
                 let start = head_of(&name, head.len(), true, engine);
-                Some(format!("{start} = {value}"))
+                Some(format!("{start} = {}", bytes_literal(head, engine)))
             }
         }
         Cell::Number(text) | Cell::Text(text) if engine == Engine::Postgres => {
@@ -634,7 +680,8 @@ fn is_compared_by_parent(link: &Link, cells: &[&Cell], engine: Engine) -> bool {
     engine == Engine::Sqlite
         && !link.is_target
         && link.columns.iter().zip(cells).any(|(column, cell)| {
-            !column.is_alike || column.has_collation && matches!(cell, Cell::Text(_))
+            let is_text = matches!(cell, Cell::Text(_) | Cell::Bytes { is_text: true, .. });
+            !column.is_alike || column.has_collation && is_text
         })
 }
 

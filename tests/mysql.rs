@@ -33,7 +33,8 @@ async fn shows_any_type_as_text() {
             Cell::Text("é".into()),
             Cell::Bytes {
                 head: vec![0, 255],
-                len: 2
+                len: 2,
+                is_text: false,
             },
             Cell::Null,
         ]]
@@ -381,7 +382,7 @@ async fn a_query_keeps_long_values() {
 
     let seen = finish(&mut session.run(sql, 10)).await;
 
-    let [Cell::Text(text), Cell::Bytes { head, len }] = &seen.rows[0][..] else {
+    let [Cell::Text(text), Cell::Bytes { head, len, .. }] = &seen.rows[0][..] else {
         panic!("{:?}", seen.end);
     };
     assert_eq!((text.len(), head.len(), *len), (200_000, 200_000, 200_000));

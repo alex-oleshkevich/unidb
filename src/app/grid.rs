@@ -830,7 +830,7 @@ pub fn whole(cell: &Cell) -> Option<String> {
     match cell {
         Cell::Null => Some(String::new()),
         Cell::Number(text) | Cell::Text(text) => Some(text.clone()),
-        Cell::Bytes { head, len } if head.len() == *len => Some(hex::encode(head)),
+        Cell::Bytes { head, len, .. } if head.len() == *len => Some(hex::encode(head)),
         Cell::CutText { .. } | Cell::Bytes { .. } => None,
     }
 }
