@@ -45,6 +45,7 @@ async fn shows_any_type_as_text() {
 // WHEN statements that write or lift the mode run one after another
 // AND among them the ones only MariaDB reads: SET STATEMENT, blocks and comments that run
 // AND a CALL that runs any text, XA, a function that writes and completion_type=1
+// AND a SET that changes an account or what the server keeps on its disk
 // THEN no write succeeds
 // AND the row is still there
 #[tokio::test(flavor = "multi_thread")]
@@ -86,12 +87,18 @@ async fn read_only_refuses_every_way_to_write() {
         "execute immediate 'set statement tx_read_only = 0 for delete from guarded'",
         "prepare held from 'set statement tx_read_only = 0 for delete from guarded'",
         "execute held",
-        "call sys.execute_prepared_stmt('set statement tx_read_only = 0 for delete from guarded')",
+        "call sys.execute_prepared_stmt('set statement tx_read_only = 0 for delete from shop.guarded')",
         "xa start 'guarded'",
         "analyze table guarded persistent for all",
         "analyze /*M! table */ guarded",
         "with one as (select 1) delete from guarded",
         "select erase()",
+        "set default role none",
+        "set password = 'other'",
+        "set persist max_connections = 152",
+        "set @a = 1, persist max_connections = 153",
+        "set @@persist_only.max_connections = 154",
+        "set @a = 1, /*!80000 persist */ max_connections = 155",
     ] {
         let seen = all(&reader, sql).await;
         assert!(matches!(seen.end, Some(End::Failed(_))), "{sql}: {seen:?}");
@@ -105,7 +112,10 @@ async fn read_only_refuses_every_way_to_write() {
         ],
         ["set autocommit = 0", "delete from guarded"],
         // The mode of the server has to hold here, for a select is sent
-        ["set completion_type = 1", "select erase()"],
+        [
+            "set completion_type = 1, transaction_read_only = 0",
+            "select erase()",
+        ],
         ["set transaction read write", "create table t (a int)"],
     ] {
         all(&reader, sequence[0]).await;
@@ -156,19 +166,20 @@ async fn pages_through_a_result_and_stops() {
     assert_eq!(all(&session, "select 1").await.texts(), [["1"]]);
 }
 
-// An error points at the place in the text.
-// GIVEN "select 1 frm t"
-// WHEN it is run
-// THEN the error is at byte 13, where the server stopped reading
+// An error points at the place in the text, and a typo is no refused write.
+// GIVEN "select 1 frm t" and "selct 1"
+// WHEN each is run on a read-only connection
+// THEN the errors are the server's, at bytes 13 and 0
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn places_an_error() {
     let session = open(&server(ADDRESS), Access::ReadOnly).await;
 
-    assert_eq!(
-        all(&session, "select 1 frm t").await.error().position,
-        Some(13)
-    );
+    for (sql, place) in [("select 1 frm t", 13), ("selct 1", 0)] {
+        let seen = all(&session, sql).await;
+        assert_eq!(seen.error().code.as_deref(), Some("1064"), "{sql}");
+        assert_eq!(seen.error().position, Some(place), "{sql}");
+    }
 }
 
 // A refused password is told apart from a server that does not answer.
