@@ -181,7 +181,7 @@ impl Postgres {
         let answer = |affected| Answer {
             affected,
             may_have_written,
-            hides_stop: false,
+            is_cut: false,
         };
         if may_have_written {
             return self.statement(sql, sink).await.map(answer);

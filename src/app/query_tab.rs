@@ -222,10 +222,10 @@ impl QueryTab {
             }
         })
         .detach();
-        cx.on_release(|this, cx| this.record_running(cx)).detach();
+        cx.on_release(|this, cx| this.record_let_go(cx)).detach();
         // The system can end the program without closing its windows first
         cx.on_app_quit(|this, cx| {
-            this.record_running(cx);
+            this.record_let_go(cx);
             let history = this.history.read(cx).history().clone();
             let work = cx.background_spawn(async move { history.flush() });
             async move {
@@ -620,23 +620,25 @@ impl QueryTab {
     }
 
     fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.record_running(cx);
+        self.record_let_go(cx);
         self.exporter.update(cx, Exporter::close);
         self.session = None;
         // Dropping the task stops its query, and a connection still opening is never stored
         self._run = None;
         self._fix = None;
         self.results.retain_mut(|pane| {
+            let is_unknown = pane.let_go() == Some(Outcome::Unknown);
+            pane.may_have_written |= is_unknown;
             pane.control = None;
             pane.offer = None;
             let millis = elapsed(&pane.state);
             pane.state = match pane.state {
                 RunState::Waiting => return false,
-                RunState::Running { .. } => RunState::Finished {
+                RunState::Running { .. } if !is_unknown => RunState::Finished {
                     end: End::Cancelled,
                     millis,
                 },
-                RunState::AtLimit { .. } => RunState::Closed {
+                RunState::Running { .. } | RunState::AtLimit { .. } => RunState::Closed {
                     why: Closed::Disconnected,
                     millis,
                 },
@@ -974,6 +976,8 @@ impl QueryTab {
             });
         }
 
+        // The one that waits at the row limit gives its place up
+        self.record_let_go(cx);
         let count = queue.len();
         self.dropped = 0;
         self.total = count;
@@ -1133,7 +1137,8 @@ impl QueryTab {
         cx: &mut Context<Self>,
     ) -> ResultPane {
         let style = CellStyle::of(self.settings.read(cx));
-        let pane = ResultPane::new(statement, window, cx);
+        let only_reads = self.access == Access::ReadOnly || only_reads(&statement.sql);
+        let pane = ResultPane::new(statement, only_reads, window, cx);
         pane.grid
             .update(cx, |grid, _| grid.delegate_mut().set_style(style));
 
@@ -1153,15 +1158,11 @@ impl QueryTab {
     }
 
     // For a tab that lets go of its query: the end of it is never told
-    fn record_running(&mut self, cx: &mut App) {
-        let sent = self.results.iter().find_map(|pane| match pane.state {
-            RunState::Running { .. } => Some((Outcome::Stopped, elapsed(&pane.state))),
-            // A write that waited there: a short one is saved and a long one is not
-            RunState::AtLimit { millis } => Some((Outcome::Lost, millis)),
-            _ => None,
-        });
-        let (outcome, millis) = sent.unwrap_or((Outcome::Stopped, 0));
-        self.record(outcome, millis, cx);
+    fn record_let_go(&mut self, cx: &mut App) {
+        let let_go = |pane: &ResultPane| Some((pane.let_go()?, elapsed(&pane.state)));
+        if let Some((outcome, millis)) = self.results.iter().find_map(let_go) {
+            self.record(outcome, millis, cx);
+        }
     }
 
     fn begin(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1213,8 +1214,8 @@ impl QueryTab {
             Event::LimitReached => {
                 let millis = elapsed(&pane.state);
                 pane.state = RunState::AtLimit { millis };
-                // Nobody knows yet whether a write will be saved
-                if self.access == Access::ReadOnly || only_reads(&pane.statement.sql) {
+                // Nobody knows yet whether a write will be saved, and a select can write too
+                if self.access == Access::ReadOnly {
                     self.record(Outcome::Done, millis, cx);
                 }
                 self.refresh_output(window, cx);
@@ -1781,7 +1782,7 @@ impl QueryTab {
                 .border_color(palette.line)
                 .bg(palette.panel)
                 .child(
-                    "The connection was lost before the server answered. \
+                    "The connection ended before the server answered. \
                      The statement may have been carried out",
                 )
         });

@@ -7,6 +7,7 @@ use super::grid::{Grid, grid_state};
 use super::query_tab::QueryTab;
 use crate::completion::TableFix;
 use crate::db::{Control, End, LongValues};
+use crate::history::Outcome;
 pub use crate::text::grouped;
 
 const LABEL_CHARS: usize = 120;
@@ -50,7 +51,8 @@ pub struct ResultPane {
     pub control: Option<Control>,
     pub messages: Vec<String>,
     pub offer: Option<Offer>,
-    // Lost with the connection after it was sent, on a connection that may write
+    pub only_reads: bool,
+    // Its connection ended after it was sent and before its end was heard
     pub may_have_written: bool,
     // How long its run lets it wait at the row limit
     pub hold: Duration,
@@ -59,7 +61,24 @@ pub struct ResultPane {
 }
 
 impl ResultPane {
-    pub fn new(statement: Statement, window: &mut Window, cx: &mut Context<QueryTab>) -> Self {
+    // For a statement that nobody listens to any more; None when its end was heard
+    pub fn let_go(&self) -> Option<Outcome> {
+        match self.state {
+            RunState::Waiting | RunState::Closed { .. } | RunState::Finished { .. } => None,
+            RunState::AtLimit { .. } if self.only_reads => Some(Outcome::Done),
+            RunState::Running { .. } if self.only_reads || self.control.is_none() => {
+                Some(Outcome::Stopped)
+            }
+            RunState::Running { .. } | RunState::AtLimit { .. } => Some(Outcome::Unknown),
+        }
+    }
+
+    pub fn new(
+        statement: Statement,
+        only_reads: bool,
+        window: &mut Window,
+        cx: &mut Context<QueryTab>,
+    ) -> Self {
         let grid = cx.new(|cx| grid_state(Grid::default(), window, cx));
         cx.subscribe_in(&grid, window, QueryTab::on_grid_event)
             .detach();
@@ -80,6 +99,7 @@ impl ResultPane {
             _long: None,
             messages: Vec::new(),
             offer: None,
+            only_reads,
             may_have_written: false,
             hold: Duration::ZERO,
         }
@@ -91,6 +111,9 @@ impl ResultPane {
             RunState::Waiting => String::new(),
             RunState::Running { since, .. } => {
                 format!("{:.1} s", since.elapsed().as_secs_f32())
+            }
+            RunState::Closed { millis, .. } if !self.grid.read(cx).delegate().has_columns() => {
+                duration(*millis)
             }
             RunState::AtLimit { millis } | RunState::Closed { millis, .. } => {
                 format!("first {}, {}", count(rows), duration(*millis))

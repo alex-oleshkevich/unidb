@@ -3454,18 +3454,29 @@ fn the_history_waits_for_the_end_of_a_write(cx: &mut TestAppContext) {
     assert_eq!(rows, 0);
 }
 
-// A write that waits at the row limit when its tab closes is not called done or stopped.
+// A write that is let go at the row limit is in the history, and as nobody knows its end.
 // GIVEN an insert that waits at the row limit
-// WHEN its tab is closed
-// THEN the history says that its end is not known
+// WHEN the user runs it again, and then closes the tab and its text
+// THEN the history has both, each with an end that is not known
 #[gpui_kit::test]
-fn a_write_in_a_closed_tab_has_no_known_end(cx: &mut TestAppContext) {
+fn a_write_that_was_let_go_has_no_known_end(cx: &mut TestAppContext) {
     let opening = open_at_limit(cx);
 
-    opening.press("secondary-w", cx);
-
-    wait_until("no history", || {
+    opening.press("secondary-enter", cx);
+    wait_until("the first is not in the history", || {
         opening.with(cx, |_, _| {});
-        opening.outcomes() == [Outcome::Lost]
+        opening.outcomes() == [Outcome::Unknown]
+    });
+    opening.wait_for("the limit", cx, |window| {
+        !window.find_all_by_label("Load 1,000 more").is_empty()
+    });
+    opening.press("secondary-w", cx);
+    opening.with(cx, |window, cx| {
+        window.click(ElementId::from(("prompt-answer", 1usize)), cx);
+    });
+
+    wait_until("the second is not in the history", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes() == [Outcome::Unknown, Outcome::Unknown]
     });
 }

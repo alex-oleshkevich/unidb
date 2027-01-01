@@ -101,7 +101,7 @@ impl Sqlite {
             Ok(Answer {
                 affected: (width == 0 && writes).then(|| self.conn.changes()),
                 may_have_written: writes,
-                hides_stop: false,
+                is_cut: false,
             })
         })
     }

@@ -49,6 +49,8 @@ pub enum Outcome {
     Failed,
     // With the connection, so nobody knows what the server did
     Lost,
+    // Let go before its end was heard
+    Unknown,
 }
 
 impl Outcome {
@@ -58,6 +60,7 @@ impl Outcome {
             Self::Stopped => "stopped",
             Self::Failed => "failed",
             Self::Lost => "lost",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -66,6 +69,7 @@ impl Outcome {
             "done" => Self::Done,
             "stopped" => Self::Stopped,
             "lost" => Self::Lost,
+            "unknown" => Self::Unknown,
             _ => Self::Failed,
         }
     }

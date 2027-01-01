@@ -161,15 +161,10 @@ impl MySql {
                 !is_mariadb && error.code.as_deref() == Some(MYSQL_IDLE_TOO_LONG);
         }
 
-        result.map(|affected| Answer {
-            affected,
-            may_have_written: self.access == Access::Write,
-            // KILL QUERY only cuts sleep() or benchmark() short when the statement reads no table
-            hides_stop: only_reads(sql) || first_word(sql) == "do",
-        })
+        result
     }
 
-    async fn statement(&mut self, sql: &str, sink: &mut Sink) -> Result<Option<u64>, DbError> {
+    async fn statement(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
         if self.access == Access::ReadOnly {
             self.guard(sql).await?;
         }
@@ -181,6 +176,14 @@ impl MySql {
             .query_iter(sql)
             .await
             .map_err(|error| db_error(error, sql))?;
+        let has_rows = !result.columns_ref().is_empty();
+        let answer = Answer {
+            affected: (!has_rows).then(|| result.affected_rows()),
+            may_have_written: self.access == Access::Write,
+            // Without a table to read, KILL QUERY only cuts sleep() short, and no error tells it
+            is_cut: *sink.stop_asked.borrow()
+                && (self.access == Access::ReadOnly || may_hide_stop(sql, has_rows)),
+        };
         let columns: Vec<Column> = result
             .columns_ref()
             .iter()
@@ -195,12 +198,11 @@ impl MySql {
             .map(|column| kind(column.column_type(), column.character_set()))
             .collect();
         if columns.is_empty() {
-            let affected = result.affected_rows();
             result
                 .drop_result()
                 .await
                 .map_err(|error| db_error(error, sql))?;
-            return Ok(Some(affected));
+            return Ok(answer);
         }
         sink.columns(columns).await;
 
@@ -234,7 +236,7 @@ impl MySql {
             .await
             .map_err(|error| db_error(error, sql))?;
 
-        Ok(None)
+        Ok(answer)
     }
 
     // Read once the rows of a run's last statement are through; the statement is not sent again
@@ -298,6 +300,15 @@ impl MySql {
         }
 
         Ok(())
+    }
+}
+
+// A write is not among them: MySQL saves what it had, and says so
+fn may_hide_stop(sql: &str, has_rows: bool) -> bool {
+    match first_word(sql).as_str() {
+        "do" | "set" | "explain" | "desc" | "describe" => true,
+        "with" => has_rows,
+        _ => only_reads(sql),
     }
 }
 

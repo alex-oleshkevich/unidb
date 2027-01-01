@@ -470,6 +470,7 @@ async fn perform(db: &mut Db, job: Job, way: &Way) {
     let deadline = sink.start();
     let canceller = db.canceller();
     let mut signal = cancelled.clone();
+    let stop_asked = sink.stop_asked.clone();
     let cancel_sent = sink.cancel_sent.clone();
     let (done, mut finished) = oneshot::channel::<()>();
     let busy = Busy::new();
@@ -484,6 +485,7 @@ async fn perform(db: &mut Db, job: Job, way: &Way) {
             () = run::passed(deadline) => true,
         };
 
+        stop_asked.send_replace(true);
         let started = Instant::now();
         let mut pause = CANCEL_AGAIN;
         loop {
@@ -513,7 +515,7 @@ async fn perform(db: &mut Db, job: Job, way: &Way) {
 
     // The server tells how the statement ended, and the request to stop it only why
     let is_broken_off = match &result {
-        Ok(answer) => answer.hides_stop && !sink.stopped() && (was_cancelled || timed_out),
+        Ok(answer) => answer.is_cut,
         Err(error) => error.is_interrupted(),
     };
     let end = match result {
@@ -553,7 +555,8 @@ pub fn only_reads(sql: &str) -> bool {
 fn first_word(sql: &str) -> String {
     let mut rest = sql.trim_start();
     loop {
-        if let Some(comment) = rest.strip_prefix("--") {
+        // Only MySQL has the second one, and no statement of the others begins so
+        if let Some(comment) = rest.strip_prefix("--").or(rest.strip_prefix('#')) {
             rest = comment.split_once('\n').map_or("", |(_, rest)| rest);
         } else if let Some(comment) = rest.strip_prefix("/*") {
             rest = comment.split_once("*/").map_or("", |(_, rest)| rest);

@@ -323,9 +323,9 @@ async fn a_timeout_stops_the_statement() {
 }
 
 // MySQL ends a broken off sleep with a value and no error, and it is not taken for a result.
-// GIVEN "select sleep(60)" and "do sleep(60)"
+// GIVEN a sleep of 60 seconds in a select, behind a comment, in a with, a do, a set and an explain
 // WHEN each is stopped, and then each runs with a statement timeout of one second
-// THEN the first two end as cancelled, and the others say that the timeout stopped them
+// THEN each ends as cancelled first, and then says that the timeout stopped it
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn a_stopped_sleep_is_no_result() {
@@ -334,7 +334,14 @@ async fn a_stopped_sleep_is_no_result() {
         timeout: Some(Duration::from_secs(1)),
         ..Limits::of(10)
     };
-    for sql in ["select sleep(60)", "do sleep(60)"] {
+    for sql in [
+        "select sleep(60)",
+        "# a note\nselect sleep(60)",
+        "with x as (select 1) select sleep(60)",
+        "do sleep(60)",
+        "set @x = sleep(60)",
+        "explain analyze select sleep(60)",
+    ] {
         let mut run = session.run(sql, 10);
         tokio::time::sleep(Duration::from_millis(500)).await;
         run.cancel();

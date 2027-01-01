@@ -523,7 +523,7 @@ impl Remote {
         let answer = |affected, writes| Answer {
             affected,
             may_have_written: writes,
-            hides_stop: false,
+            is_cut: false,
         };
         loop {
             match self.helper.tag().await? {

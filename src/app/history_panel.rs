@@ -404,6 +404,7 @@ fn shown(index: usize, row: &Row, marks: Option<Marks>, has_focus: bool, cx: &Ap
         Outcome::Stopped => "stopped".to_string(),
         Outcome::Failed => "failed".to_string(),
         Outcome::Lost => "connection lost".to_string(),
+        Outcome::Unknown => "end not known".to_string(),
     };
     let first = match marks {
         Some(marks) => div()
