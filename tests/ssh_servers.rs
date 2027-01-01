@@ -16,7 +16,8 @@ use unidb::secrets::{Keyring, SecretError, ssh_account};
 use unidb::ssh::{Asks, Question, QuestionKind, SignIn, Ssh, SshError, Step, Tunnel};
 
 const POSTGRES: &str = "postgres://postgres:test@postgres:5432/postgres?sslmode=require";
-const MYSQL: &str = "mysql://root:test@mysql:3306/shop?ssl-mode=REQUIRED";
+// "mysql" or "mariadb"
+const MYSQL_NAME: &str = "UNIDB_TEST_MYSQL_NAME";
 const PATIENCE: Duration = Duration::from_secs(10);
 
 async fn session(tunnel: &Tunnel, address: &str) -> Result<Session, DbError> {
@@ -68,6 +69,12 @@ impl Keyring for OneEntry {
     }
 }
 
+fn mysql() -> String {
+    let name = server(MYSQL_NAME);
+
+    format!("mysql://root:test@{name}:3306/shop?ssl-mode=REQUIRED")
+}
+
 fn refused(result: Result<Tunnel, SshError>) -> SshError {
     result.err().expect("it connected")
 }
@@ -90,7 +97,7 @@ async fn signs_in_each_way() {
             let link = lab.link(host, sign_in.clone(), secret, None);
             let tunnel = lab.open(&link).await.unwrap();
             assert_eq!(tunnel.host_key(), Some("ED25519"));
-            for address in [POSTGRES, MYSQL] {
+            for address in [POSTGRES, &mysql()] {
                 let session = session(&tunnel, address).await.unwrap();
                 let seen = all(&session, "select 1").await;
                 assert_eq!(seen.texts(), [["1"]], "{host} {sign_in:?} {address}");
@@ -419,6 +426,8 @@ async fn checks_the_certificate_by_the_server_name() {
     let ca = PathBuf::from(server("UNIDB_TEST_CERTS")).join("ca.pem");
     let link = lab.link(&lab.bastion, SignIn::Agent, None, None);
     let tunnel = lab.open(&link).await.unwrap();
+    let name = server(MYSQL_NAME);
+    let (host, other) = (format!("{name}:3306"), format!("{name}-database:3306"));
     for (scheme, user, host, other, database) in [
         (
             "postgres",
@@ -427,7 +436,7 @@ async fn checks_the_certificate_by_the_server_name() {
             "database:5432",
             "postgres",
         ),
-        ("mysql", "root", "mysql:3306", "mysql-database:3306", "shop"),
+        ("mysql", "root", &host, &other, "shop"),
     ] {
         let address = |host| {
             let ca = ca.display();
@@ -455,7 +464,7 @@ async fn cancels_through_the_tunnel() {
     let tunnel = lab.open(&link).await.unwrap();
     for (address, sleep) in [
         (POSTGRES, "select pg_sleep(60)"),
-        (MYSQL, "select sleep(60) from information_schema.tables"),
+        (&mysql(), "select sleep(60) from information_schema.tables"),
     ] {
         let session = session(&tunnel, address).await.unwrap();
         let mut run = session.run(sleep, 10);
@@ -481,7 +490,7 @@ async fn the_bridge_turns_strangers_away() {
     let lab = Lab::new();
     let link = lab.link(&lab.bastion, SignIn::Agent, None, None);
     let tunnel = lab.open(&link).await.unwrap();
-    let session = session(&tunnel, MYSQL).await.unwrap();
+    let session = session(&tunnel, &mysql()).await.unwrap();
 
     let ports = listening();
     assert!(!ports.is_empty());

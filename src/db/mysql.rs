@@ -12,9 +12,10 @@ use super::MAX_MESSAGE_CHARS;
 use super::bridge::Bridge;
 use super::run::{Answer, Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
 use super::{
-    Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, PING_TIMEOUT, Password, Server, Tls,
+    Access, CANCEL_TIMEOUT, DbError, Engine, KEEPALIVE_AFTER, PING_TIMEOUT, Password, Server, Tls,
     first_word, only_reads, tls,
 };
+use crate::split::{Scan, Token};
 
 const BINARY_CHARSET: u16 = 63;
 
@@ -35,6 +36,14 @@ pub struct Canceller {
 const ENDS_SESSION: [u16; 3] = [1053, 1927, 3169];
 // MariaDB gives the same number to a missing trigger
 const MYSQL_IDLE_TOO_LONG: &str = "4031";
+// What the server answers to a write in a read-only transaction
+const READ_ONLY_REFUSED: &str = "1792";
+// All that a read-only connection sends. A list of what to refuse does not hold: MariaDB has
+// many statements that turn the mode off or slip past it, as SET STATEMENT, CALL and XA do
+const READING: [&str; 14] = [
+    "analyze", "checksum", "desc", "describe", "do", "explain", "help", "select", "set", "show",
+    "table", "use", "values", "with",
+];
 
 // Never print these options: the driver puts the bytes of the key in their debug form
 fn ssl_opts(server: &Server) -> Result<Option<SslOpts>, DbError> {
@@ -280,8 +289,17 @@ impl MySql {
     }
 
     async fn guard(&mut self, sql: &str) -> Result<(), DbError> {
-        // The driver always allows several statements in one text; a prepare on the server does not,
-        // and it refuses START TRANSACTION, which would override the session's mode
+        if !is_reading(sql) {
+            return Err(DbError {
+                code: Some(READ_ONLY_REFUSED.into()),
+                ..DbError::new(
+                    "Not run: a read-only connection takes only statements that read, as select, \
+                     show, explain and set do, and no /*! ... */ comment in their first words",
+                )
+            });
+        }
+
+        // The driver always allows several statements in one text; a prepare on the server does not
         let statement = self
             .conn
             .prep(sql)
@@ -292,7 +310,11 @@ impl MySql {
             .await
             .map_err(|error| db_error(error, sql))?;
 
-        for step in ["ROLLBACK", "SET SESSION TRANSACTION READ ONLY"] {
+        // With completion_type=1 a plain ROLLBACK opens the next transaction, one that can write
+        for step in [
+            "ROLLBACK AND NO CHAIN NO RELEASE",
+            "SET SESSION TRANSACTION READ ONLY",
+        ] {
             self.conn
                 .query_drop(step)
                 .await
@@ -309,6 +331,39 @@ fn may_hide_stop(sql: &str, has_rows: bool) -> bool {
         "do" | "set" | "explain" | "desc" | "describe" => true,
         "with" => has_rows,
         _ => only_reads(sql),
+    }
+}
+
+// The first words decide. A comment the server runs, "/*! ... */", is no word and is refused
+fn is_reading(sql: &str) -> bool {
+    let mut scan = Scan::new(sql, Engine::MySql);
+    let mut first = scan.next();
+    while first == Some(Token::Symbol('(')) {
+        first = scan.next();
+    }
+    let Some(Token::Word(first)) = first else {
+        // Nothing but comments: the server says that the query is empty
+        return first.is_none();
+    };
+    let first = first.to_ascii_lowercase();
+    if !READING.contains(&first.as_str()) {
+        return false;
+    }
+
+    match first.as_str() {
+        // SET STATEMENT runs another statement with the mode lifted
+        "set" => match scan.next() {
+            Some(Token::Word(next)) => !next.eq_ignore_ascii_case("statement"),
+            next => matches!(next, Some(Token::Name | Token::Symbol('@'))),
+        },
+        // ANALYZE TABLE writes statistics, on MariaDB also under the read-only mode
+        "analyze" => match scan.next() {
+            Some(Token::Word(next)) => !["table", "tables", "local", "no_write_to_binlog"]
+                .iter()
+                .any(|maintenance| next.eq_ignore_ascii_case(maintenance)),
+            next => next == Some(Token::Symbol('(')),
+        },
+        _ => true,
     }
 }
 

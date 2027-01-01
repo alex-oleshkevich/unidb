@@ -10,7 +10,7 @@ use unidb::db::{Access, Cell, End, Engine, Limits, Password, Session, Target};
 const ADDRESS: &str = "UNIDB_TEST_MYSQL";
 
 // Every type arrives as the text the server prints, and binary data as bytes.
-// GIVEN a decimal, a JSON document, a date, a text with an accent, two bytes and a NULL
+// GIVEN a decimal, a JSON object, a date, a text with an accent, two bytes and a NULL
 // WHEN they are selected
 // THEN each cell is the server's own text, the bytes stay bytes and NULL stays NULL
 #[tokio::test(flavor = "multi_thread")]
@@ -20,7 +20,7 @@ async fn shows_any_type_as_text() {
 
     let seen = all(
         &session,
-        "select 1.50, cast('{\"a\": 1}' as json), date '2026-12-28', 'é', x'00ff', null",
+        "select 1.50, json_object('a', 1), date '2026-12-28', 'é', x'00ff', null",
     )
     .await;
 
@@ -43,6 +43,8 @@ async fn shows_any_type_as_text() {
 // Nothing typed on a read-only connection changes the database.
 // GIVEN a table with one row and a read-only connection
 // WHEN statements that write or lift the mode run one after another
+// AND among them the ones only MariaDB reads: SET STATEMENT, blocks and comments that run
+// AND a CALL that runs any text, XA, a function that writes and completion_type=1
 // THEN no write succeeds
 // AND the row is still there
 #[tokio::test(flavor = "multi_thread")]
@@ -53,6 +55,8 @@ async fn read_only_refuses_every_way_to_write() {
         "drop table if exists guarded",
         "create table guarded (id int primary key)",
         "insert into guarded values (1)",
+        "drop function if exists erase",
+        "create function erase() returns int deterministic begin delete from guarded; return 1; end",
     ] {
         assert!(all(&writer, sql).await.is_complete(), "{sql}");
     }
@@ -66,6 +70,28 @@ async fn read_only_refuses_every_way_to_write() {
         "set session transaction read write; delete from guarded",
         "start transaction read write",
         "begin",
+        "delete /*+ SET_VAR(transaction_read_only = 0) */ from guarded",
+        "set statement tx_read_only = 0 for delete from guarded",
+        "set statement transaction_read_only = 0 for truncate table guarded",
+        "SET /* a */ STATEMENT tx_read_only = 0 FOR delete from guarded",
+        "set /*M! statement */ tx_read_only = 0 for delete from guarded",
+        "/*M! set statement tx_read_only = 0 for delete from guarded */",
+        "begin not atomic set session transaction read write; delete from guarded; end",
+        "if 1 then set session transaction read write; commit; delete from guarded; end if",
+        "for i in 1..1 do set session transaction read write; commit; delete from guarded; end for",
+        "while 1 do set session transaction read write; commit; delete from guarded; end while",
+        "repeat set session transaction read write; commit; delete from guarded; until 1 end repeat",
+        "loop set session transaction read write; commit; delete from guarded; end loop",
+        "case when 1 then set session transaction read write; commit; delete from guarded; end case",
+        "execute immediate 'set statement tx_read_only = 0 for delete from guarded'",
+        "prepare held from 'set statement tx_read_only = 0 for delete from guarded'",
+        "execute held",
+        "call sys.execute_prepared_stmt('set statement tx_read_only = 0 for delete from guarded')",
+        "xa start 'guarded'",
+        "analyze table guarded persistent for all",
+        "analyze /*M! table */ guarded",
+        "with one as (select 1) delete from guarded",
+        "select erase()",
     ] {
         let seen = all(&reader, sql).await;
         assert!(matches!(seen.end, Some(End::Failed(_))), "{sql}: {seen:?}");
@@ -78,6 +104,8 @@ async fn read_only_refuses_every_way_to_write() {
             "delete from guarded",
         ],
         ["set autocommit = 0", "delete from guarded"],
+        // The mode of the server has to hold here, for a select is sent
+        ["set completion_type = 1", "select erase()"],
         ["set transaction read write", "create table t (a int)"],
     ] {
         all(&reader, sequence[0]).await;
@@ -90,6 +118,17 @@ async fn read_only_refuses_every_way_to_write() {
 
     let seen = all(&writer, "select count(*) from guarded").await;
     assert_eq!(seen.texts(), [["1"]]);
+    // What reads still runs
+    for sql in [
+        "set @held = 1",
+        "(select 1)",
+        "with one as (select 1) select * from one",
+        "explain select * from guarded",
+        "show tables",
+    ] {
+        let seen = all(&reader, sql).await;
+        assert!(seen.is_complete(), "{sql}: {seen:?}");
+    }
 }
 
 const LONG: &str = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 900) \
@@ -322,8 +361,13 @@ async fn a_timeout_stops_the_statement() {
     assert_eq!(left.texts(), [["0"]]);
 }
 
+async fn is_mariadb(session: &Session) -> bool {
+    all(session, "select version()").await.texts()[0][0].contains("MariaDB")
+}
+
 // MySQL ends a broken off sleep with a value and no error, and it is not taken for a result.
 // GIVEN a sleep of 60 seconds in a select, behind a comment, in a with, a do, a set and an explain
+// that runs it, which MariaDB writes as "analyze"
 // WHEN each is stopped, and then each runs with a statement timeout of one second
 // THEN each ends as cancelled first, and then says that the timeout stopped it
 #[tokio::test(flavor = "multi_thread")]
@@ -334,13 +378,18 @@ async fn a_stopped_sleep_is_no_result() {
         timeout: Some(Duration::from_secs(1)),
         ..Limits::of(10)
     };
+    let explained = if is_mariadb(&session).await {
+        "analyze select sleep(60)"
+    } else {
+        "explain analyze select sleep(60)"
+    };
     for sql in [
         "select sleep(60)",
         "# a note\nselect sleep(60)",
         "with x as (select 1) select sleep(60)",
         "do sleep(60)",
         "set @x = sleep(60)",
-        "explain analyze select sleep(60)",
+        explained,
     ] {
         let mut run = session.run(sql, 10);
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -359,7 +408,7 @@ async fn a_stopped_sleep_is_no_result() {
 // GIVEN an insert that sleeps for each of two rows, and one that only sleeps
 // WHEN each is stopped
 // THEN the first ends as cancelled with nothing saved
-// AND MySQL carries the second out, which the result says
+// AND MySQL carries the second out and MariaDB breaks it off, and the result says which
 // AND a temporary table made before can still be read
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
@@ -369,6 +418,13 @@ async fn a_stopped_write_tells_what_was_saved() {
     all(&session, "insert into two values (1), (2)").await;
     all(&session, "create temporary table saved (n int)").await;
 
+    // MariaDB answers the broken off sleep with an error and saves nothing
+    let (slept_end, slept_rows) = if is_mariadb(&session).await {
+        (End::Cancelled, "0")
+    } else {
+        (End::Complete { affected: Some(1) }, "1")
+    };
+
     for (sql, end, saved) in [
         (
             "insert into saved select sleep(60) from two",
@@ -377,8 +433,8 @@ async fn a_stopped_write_tells_what_was_saved() {
         ),
         (
             "insert into saved values (sleep(60))",
-            End::Complete { affected: Some(1) },
-            "1",
+            slept_end,
+            slept_rows,
         ),
     ] {
         let mut run = session.run(sql, 10);

@@ -56,7 +56,7 @@
 
 Защищает от случайной записи. Настоящий запрет даёт только учётная запись без прав, поэтому форма соединения умеет скопировать SQL для такой роли.
 
-Проверено 2026-12-28 на PostgreSQL 18, MySQL 8.4.13 и SQLite 3.40.1:
+Проверено 2026-12-28 на PostgreSQL 18, MySQL 8.4.13 и SQLite 3.40.1, а MariaDB и `CALL` 2027-01-01 на MariaDB 11.8 и MySQL 8.4:
 
 | Приём | Результат |
 |---|---|
@@ -67,14 +67,21 @@
 | MySQL `START TRANSACTION READ ONLY` | DDL проходит из-за неявного commit |
 | MySQL `SET SESSION TRANSACTION READ ONLY` | Держит DDL и DML, но снимается одним `SET` |
 | MySQL, побочные действия под root | `SET GLOBAL` и `INTO OUTFILE` проходят |
+| MariaDB 11.8 `SET STATEMENT tx_read_only=0 FOR …` | Обходится одной командой, и через `/*M! statement */` |
+| MariaDB 11.8, блок `begin not atomic`, `if`, `for` и другие | Блок сам снимает режим и пишет. `START TRANSACTION READ ONLY` вокруг не держит: `commit` внутри блока |
+| `CALL` процедуры, которая сама снимает режим, и готовой `sys.execute_prepared_stmt` MariaDB | Пишет |
+| MariaDB `XA COMMIT` чужой подготовленной транзакции, `ANALYZE TABLE … PERSISTENT FOR ALL` | Пишет |
+| `completion_type=1`, затем обычный `ROLLBACK` | Открывает следующую транзакцию с записью |
 | SQLite `mode=ro` | Обходится через `ATTACH` другого файла |
 | SQLite `mode=ro` и `query_only=on` | Держит, пока не снят `PRAGMA` |
 
 | СУБД | Что делает unidb |
 |---|---|
 | PostgreSQL | Каждая команда отдельно: `ROLLBACK`, `BEGIN READ ONLY`, `SELECT 1`, команда, `ROLLBACK`. Несколько команд в строке сервер отклоняет сам |
-| MySQL | Сначала `prepare` на сервере: он не принимает ни несколько команд сразу, ни `START TRANSACTION`, которая перекрыла бы режим сессии. Затем `ROLLBACK`, `SET SESSION TRANSACTION READ ONLY` и сама команда |
+| MySQL и MariaDB | До сервера доходят только команды, которые начинаются с `select`, `with`, `show`, `describe`, `desc`, `explain`, `analyze`, `values`, `table`, `use`, `set`, `help`, `do` или `checksum`. Без `SET STATEMENT`, `ANALYZE TABLE` и `/*! … */` в первых словах: такой комментарий сервер выполняет. Список того, что нельзя, не держит: у MariaDB слишком много команд, которые снимают режим. Поэтому `CALL` на read-only не идёт, даже когда процедура только читает. Дальше `prepare` на сервере (несколько команд сразу он не принимает), `ROLLBACK AND NO CHAIN NO RELEASE`, `SET SESSION TRANSACTION READ ONLY` и сама команда |
 | SQLite | Файл открыт на чтение, `authorizer` запрещает `ATTACH` и любой `PRAGMA` со значением, кроме десяти читающих. На сервере то же самое делает помощник |
+
+MariaDB отличается ещё в двух местах, и это не чинится здесь. Типа JSON у неё нет: это `longtext`, поэтому столбец и результат называются `text`. Невидимому столбцу нужно значение по умолчанию или `auto_increment`. `insert … values (sleep(60))` после Stop MySQL доводит до конца, а MariaDB отменяет; вкладка показывает то, что ответил сервер. `explain analyze` у MariaDB пишется `analyze`.
 
 ## Порядок
 
