@@ -2353,7 +2353,7 @@ impl Shell {
             };
 
             Landed {
-                failure: waiters.iter().find_map(Waiter::failure),
+                failure: waiters.iter().find_map(Waiter::failure).filter(|it| it.is_empty()),
                 has_scratchpad,
                 has_layout,
             }
@@ -2375,8 +2375,8 @@ impl Shell {
                         // Another window would read what is not written yet, and write before it
                         let claim = windows::claim(window.window_handle().window_id(), cx);
                         cx.spawn(async move |_, _| {
-                            landing.await;
                             drop(claim);
+                            landing.await;
                         })
                         .detach();
                         window.remove_window();

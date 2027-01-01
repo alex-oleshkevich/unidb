@@ -187,7 +187,7 @@ impl Local {
         let mut state = self.read()?;
         let result = change(&mut state);
         let text = serde_json::to_string_pretty(&state)?;
-        files::check_size(text.len(), MAX_MEGABYTES)
+        files::check_size(text.len(), 1024)
             .with_context(|| format!("cannot save {FILE}"))?;
         replace_file(&self.dir.join(FILE), &text)?;
 
