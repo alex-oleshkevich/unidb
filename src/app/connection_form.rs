@@ -12,16 +12,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions,
+    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    Window, div, px,
 };
 use rever_ui::{Palette, icon_button};
 use secrecy::ExposeSecret as _;
 
 use super::clipboard::copy as copy_text;
 use super::controls::{form_row, menu_item, normal, segments, small, text_input};
-use super::dialogs::{dialog_foot, dialog_frame, dialog_head};
+use super::dialogs::{dialog_foot, dialog_frame, dialog_head, is_enter};
 use super::exporter::save_folder;
 use super::query_tab::{CLOCK, abandonable, file_title, open, ssh_lost, tunnel};
 use super::remote_files::{FilesEvent, RemoteFiles};
@@ -135,6 +136,12 @@ struct Inputs {
 impl Inputs {
     fn files(&self) -> [&Entity<InputState>; 3] {
         [&self.ca, &self.cert, &self.key]
+    }
+
+    fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        std::iter::once(&self.name)
+            .chain(self.of_target())
+            .any(|input| input.focus_handle(cx).is_focused(window))
     }
 
     // Everything but the name
@@ -266,9 +273,7 @@ impl ConnectionForm {
             .detach();
         }
 
-        // The other page hides the field in focus, and a running test turns its button off
-        cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx))
-            .detach();
+        cx.on_focus_lost(window, Self::restore_focus).detach();
 
         let tool = cx.global::<Runtime>().ssh.clone();
         let hosts = cx.background_spawn(async move { tool.hosts() });
@@ -345,6 +350,21 @@ impl ConnectionForm {
         }
 
         this
+    }
+
+    // A field can leave the screen with the caret in it, and a running test turns its button off
+    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = match self.page {
+            Page::Connection => Some(&self.inputs.name),
+            Page::Ssh => self.is_through_ssh.then_some(&self.inputs.ssh_host),
+        };
+        // After a button, another field would take an Enter that was meant for it and save
+        match field.filter(|_| self.inputs.is_focused(window, cx)) {
+            Some(field) => field.update(cx, |field, cx| field.focus(window, cx)),
+            None => self.focus.focus(window, cx),
+        }
+        // GPUI draws no frame for focus moved here, and a field takes no text without one
+        window.defer(cx, |window, _| window.refresh());
     }
 
     fn fill_ssh(
@@ -909,6 +929,21 @@ impl ConnectionForm {
         }));
     }
 
+    // The buttons answer Enter themselves. A held one saves nothing
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if is_enter(event) && self.inputs.is_focused(window, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !event.is_held && self.can_save() {
+                self.save(cx);
+            }
+        }
+    }
+
+    fn can_save(&self) -> bool {
+        !self.is_copy_only && !matches!(self.check, Check::Copying(_))
+    }
+
     pub fn focus_password(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.inputs
             .password
@@ -1387,8 +1422,7 @@ impl Render for ConnectionForm {
             Check::Failed(message) => (message.clone(), palette.error),
             Check::Copying(progress) => (copied(*progress), palette.muted),
         };
-        let is_copying = matches!(self.check, Check::Copying(_));
-        let is_running = is_copying || matches!(self.check, Check::Running);
+        let is_running = matches!(self.check, Check::Copying(_) | Check::Running);
         let fields = if self.page == Page::Ssh {
             self.ssh_fields(cx)
         } else {
@@ -1419,8 +1453,9 @@ impl Render for ConnectionForm {
 
         let dialog = dialog_frame(WIDTH, cx)
             .max_h_full()
-            .key_context("ConnectionForm")
+            .key_context("ConnectionForm Guarded")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(FormEvent::Closed)))
             .child(
                 dialog_head(palette)
@@ -1474,7 +1509,7 @@ impl Render for ConnectionForm {
                         normal(Button::new("save"))
                             .primary()
                             .label("Save and connect")
-                            .disabled(self.is_copy_only || is_copying)
+                            .disabled(!self.can_save())
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),
             );
