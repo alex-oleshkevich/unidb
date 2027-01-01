@@ -4407,3 +4407,83 @@ fn a_slow_exported_file_is_not_asked_about_at_once(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(61));
     assert!(opening.is_asked(cx));
 }
+
+// Saves the shown table, with the path still to be picked in the dialog of the system
+fn ask_for_path(opening: &Opening, cx: &mut TestAppContext) {
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("row").is_empty()
+    });
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    opening.with(cx, |window, cx| window.click("export-save", cx));
+    opening.with(cx, |_, _| {});
+}
+
+// The answer to a question covers only the exports it names.
+// GIVEN an export of an endless view into rows.csv, and another view waiting for its path
+// WHEN the user closes the window, then picks the path late.csv, then picks Close
+// THEN the window asks again, about the export that began later
+// AND after Close it is gone, with both folders empty
+#[gpui_kit::test]
+fn an_export_begun_during_the_question_is_asked_about(cx: &mut TestAppContext) {
+    let opening = open_endless(cx);
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute_batch("create view payments as select * from orders")
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    let out = start_export(&opening, cx);
+    opening.wait_for_table("payments", cx);
+    opening.press("enter", cx);
+    ask_for_path(&opening, cx);
+    let late = tempfile::tempdir().unwrap();
+
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    assert!(opening.is_asked(cx));
+    let path = late.path().join("late.csv");
+    cx.simulate_new_path_selection(|_| Some(path));
+    wait_for_export(&opening, cx);
+    opening.press("enter", cx);
+
+    assert!(opening.is_asked(cx));
+    opening.press("enter", cx);
+    wait_for_no_window(cx);
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(late.path()).unwrap().count(), 0);
+}
+
+// An export that begins while "Remove" is asked about still asks for itself.
+// GIVEN a table of the connection "till" waiting for the path of its export
+// WHEN the user asks to remove the connection, picks the path, and confirms
+// THEN the window asks about the export
+#[gpui_kit::test]
+fn an_export_begun_during_a_removal_is_asked_about(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    rusqlite::Connection::open(opening.root.path().join("till.db"))
+        .unwrap()
+        .execute_batch(ENDLESS_ORDERS)
+        .unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    opening.wait_for_table("orders", cx);
+    opening.press("enter", cx);
+    ask_for_path(&opening, cx);
+    let out = tempfile::tempdir().unwrap();
+
+    opening.with(cx, |window, cx| click(window, 79., MouseButton::Right, cx));
+    for key in ["up", "enter"] {
+        opening.press(key, cx);
+    }
+    assert!(opening.is_asked(cx));
+    let path = out.path().join("rows.csv");
+    cx.simulate_new_path_selection(|_| Some(path));
+    wait_for_export(&opening, cx);
+    opening.press("enter", cx);
+
+    wait_until("no question about the export", || {
+        cx.run_until_parked();
+        opening.is_asked(cx)
+    });
+    opening.press("enter", cx);
+    assert!(!opening.sees("Stop export", cx));
+}

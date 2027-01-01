@@ -3199,16 +3199,6 @@ impl Shell {
         }
     }
 
-    fn agree_to_stop(&self, connection_id: &str, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            if matches!(tab, OpenTab::Table(_)) && tab.connection(cx).connection_id == connection_id
-            {
-                tab.exporter(cx)
-                    .update(cx, |exporter, _| exporter.set_agreed(true));
-            }
-        }
-    }
-
     // A tab with unsaved text stays: closing many at once must not lose any
     fn keep_tabs(
         &mut self,
