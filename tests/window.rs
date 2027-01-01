@@ -1040,6 +1040,34 @@ fn a_stuck_save_does_not_lock_the_window(cx: &mut TestAppContext) {
     assert!(cx.windows().is_empty());
 }
 
+// A project closed during a save opens again only after it: the older text could land last.
+// GIVEN two projects, and a save of the settings that does not end
+// WHEN the user closes the first window and picks Close
+// THEN the window is gone, and nobody gets its scratchpad until the save ends
+#[gpui_kit::test]
+fn a_project_stays_taken_until_its_saves_end(cx: &mut TestAppContext) {
+    let opening = open(SQLITE_FILE, cx);
+    let scratchpads = opening.data.path().join("scratchpads");
+    let lock = fs::read_dir(&scratchpads).unwrap().next().unwrap().unwrap();
+    let scratchpad = lock.path().with_extension("sql");
+    let _other = opening.open_other(cx);
+    let stuck = cx.update(|cx| cx.global::<Preferences>().saves.start("settings"));
+
+    opening.with(cx, |window, cx| {
+        window.dispatch_action(Box::new(CloseWindow), cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(4));
+    opening.press("enter", cx);
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert!(Claim::new(&scratchpad).is_err());
+
+    drop(stuck);
+    cx.run_until_parked();
+    assert!(Claim::new(&scratchpad).is_ok());
+}
+
 // A setting still in its field is saved before the window goes, and a refusal is seen.
 // GIVEN a folder typed into the settings, the caret still in it, and a local.json nobody can write
 // WHEN the project window closes

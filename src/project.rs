@@ -379,11 +379,13 @@ impl Project {
             // Another program can take the name at any moment, so the system decides who is first
             match file.persist_noclobber(&path) {
                 Ok(_) => Ok(()),
-                Err(refused) if refused.error.kind() == ErrorKind::AlreadyExists => {
-                    Err(refused.error)
-                }
-                // Some file systems, exFAT for one, can not do both in one step
-                Err(_) => write_new(&path, text),
+                Err(refused) => match refused.error.kind() {
+                    // Some file systems, exFAT for one, can not do both in one step
+                    ErrorKind::Unsupported
+                    | ErrorKind::InvalidInput
+                    | ErrorKind::PermissionDenied => write_new(&path, text),
+                    _ => Err(refused.error),
+                },
             }
         };
         match save() {
@@ -503,7 +505,6 @@ impl Project {
     }
 }
 
-// What is read up to a limit is written up to it, or the file could not be opened again
 fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
     let mut file = File::create_new(path)?;
     let written = file
@@ -516,6 +517,7 @@ fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
     written
 }
 
+// What is read up to a limit is written up to it, or the file could not be opened again
 fn check_capped(path: &Path, text: &str, max_megabytes: u64) -> Result<()> {
     files::check_size(text.len(), max_megabytes)
         .with_context(|| format!("cannot save {}", path.display()))

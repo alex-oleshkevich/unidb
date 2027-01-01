@@ -2370,7 +2370,21 @@ impl Shell {
                     _ => false,
                 };
                 landed = (&mut landing).now_or_never();
-                // What is on its way goes on, with the window or without it
+                if closes && landed.is_none() {
+                    this.update_in(cx, |_, window, cx| {
+                        // Another window would read what is not written yet, and write before it
+                        let claim = windows::claim(window.window_handle().window_id(), cx);
+                        cx.spawn(async move |_, _| {
+                            landing.await;
+                            drop(claim);
+                        })
+                        .detach();
+                        window.remove_window();
+                    })
+                    .ok();
+                    return;
+                }
+
                 landing.detach();
                 if !closes {
                     this.update_in(cx, |this, window, cx| {
@@ -2385,7 +2399,6 @@ impl Shell {
             this.update_in(cx, |this, window, cx| {
                 this.is_closing = false;
                 let Some(landed) = landed else {
-                    window.remove_window();
                     return;
                 };
                 // The user took it for saved, so the window stays and says that it is not
@@ -2805,13 +2818,13 @@ impl Shell {
             }
             if query.read(cx).needs_write() {
                 query.update(cx, |query, cx| query.save(true, window, cx));
-                self.wait_to_close(query, window, cx);
+                self.wait_to_close(&query, window, cx);
                 return;
             }
             // What the user has asked to save is saved before the question about the rest
             if query.read(cx).is_saving() {
                 query.update(cx, |query, _| query.close_after_saves(true));
-                self.wait_to_close(query, window, cx);
+                self.wait_to_close(&query, window, cx);
                 return;
             }
         }
@@ -2844,7 +2857,7 @@ impl Shell {
                             return;
                         };
                         if query.update(cx, |query, cx| query.save(true, window, cx)) {
-                            this.wait_to_close(query, window, cx);
+                            this.wait_to_close(&query, window, cx);
                         } else {
                             this.name_query(query, true, window, cx);
                         }
@@ -2859,20 +2872,36 @@ impl Shell {
     }
 
     // The tab closes itself after its save; this asks when the save takes too long
-    fn wait_to_close(&self, query: Entity<QueryTab>, window: &Window, cx: &mut Context<Self>) {
+    pub fn wait_to_close(&self, query: &Entity<QueryTab>, window: &Window, cx: &mut Context<Self>) {
         // A closed tab ends its session now, not when the time is up
         let query = query.downgrade();
         cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(CLOSE_PATIENCE).await;
-            let asked = this.update_in(cx, |_, window, cx| {
-                let query = query.upgrade()?;
-                let tab = query.read(cx);
-                let waits = tab.waits_to_close() && tab.is_saving() && !window.has_active_prompt();
-                let title = tab.title.clone();
-                waits.then(|| ask_still_saving(&title, window, cx))
-            });
-            let Ok(Some(answer)) = asked else {
-                return;
+            let answer = loop {
+                cx.background_executor().timer(CLOSE_PATIENCE).await;
+                let asked = this.update_in(cx, |this, window, cx| {
+                    let query = query.upgrade()?;
+                    let tab = query.read(cx);
+                    if !tab.waits_to_close() || !tab.is_saving() {
+                        return None;
+                    }
+                    // A new tab would write the same file, and the older text could land last
+                    if tab.is_scratchpad() {
+                        query.update(cx, |query, _| query.close_after_saves(false));
+                        this.show("The scratchpad is still being saved", cx);
+                        return None;
+                    }
+
+                    let title = tab.title.clone();
+                    Some(
+                        (!window.has_active_prompt()).then(|| ask_still_saving(&title, window, cx)),
+                    )
+                });
+                match asked {
+                    Ok(Some(Some(answer))) => break answer,
+                    // Another question is on the screen
+                    Ok(Some(None)) => {}
+                    _ => return,
+                }
             };
             let closes = answer.await == Some(0);
             this.update_in(cx, |this, window, cx| {
@@ -2977,7 +3006,7 @@ impl Shell {
         // Each closes once its text is on the disk
         for tab in writes.iter().filter_map(OpenTab::query) {
             tab.update(cx, |tab, cx| tab.save(true, window, cx));
-            self.wait_to_close(tab.clone(), window, cx);
+            self.wait_to_close(tab, window, cx);
         }
     }
 

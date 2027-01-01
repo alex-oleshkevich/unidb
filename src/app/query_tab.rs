@@ -399,6 +399,10 @@ impl QueryTab {
         self.in_flight > 0
     }
 
+    pub fn is_scratchpad(&self) -> bool {
+        matches!(self.source, Source::Scratchpad(_))
+    }
+
     pub fn waits_to_close(&self) -> bool {
         self.closes
     }
@@ -538,6 +542,12 @@ impl QueryTab {
                 (Ok(0), disk) => {
                     this.closes = closes;
                     this.write(Some(disk), this.editor.read(cx).value(), window, cx);
+                    if closes {
+                        let tab = cx.entity();
+                        this.shell
+                            .update(cx, |shell, cx| shell.wait_to_close(&tab, window, cx))
+                            .ok();
+                    }
                 }
                 (Ok(answer), OnDisk::Text(_)) if answer != cancel => this.reload(window, cx),
                 _ => {}

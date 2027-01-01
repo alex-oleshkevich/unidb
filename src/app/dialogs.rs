@@ -98,6 +98,8 @@ impl Render for ValueDialog {
 
 pub struct SaveAs {
     name: Entity<InputState>,
+    // A second Enter would find the file of the first one
+    is_saving: bool,
     error: Option<SharedString>,
 }
 
@@ -117,15 +119,24 @@ impl SaveAs {
         })
         .detach();
 
-        Self { name, error: None }
+        Self {
+            name,
+            is_saving: false,
+            error: None,
+        }
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.is_saving, true) {
+            return;
+        }
+
         let name = self.name.read(cx).value();
         cx.emit(DialogEvent::Done(name));
     }
 
     pub fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        self.is_saving = false;
         self.error = Some(message.into());
         cx.notify();
     }
