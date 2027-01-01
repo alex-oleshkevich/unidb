@@ -3,7 +3,9 @@
 pub mod slow;
 pub mod ssh;
 
-use unidb::db::{Access, Cell, Column, DbError, End, Event, Row, Run, Session, Target};
+use unidb::db::{
+    Access, Cell, Column, DbError, End, Event, Limits, LongValues, Row, Run, Session, Target,
+};
 
 #[derive(Debug, Default)]
 pub struct Seen {
@@ -71,6 +73,50 @@ pub async fn to_limit(run: &mut Run) -> usize {
             Some(Event::Columns(_)) => {}
             event => panic!("expected the limit, got {event:?}"),
         }
+    }
+}
+
+// `rows` gives three rows with a text of 200,000 characters, `two` one row with two such texts
+pub async fn only_kept_rows_take_room(
+    session: &Session,
+    rows: &str,
+    two: &str,
+    write: Option<&str>,
+) {
+    let long = LongValues::new(500_000);
+    let whole = |seen: &Seen| {
+        let cells = seen.rows[0].iter();
+        cells.filter(|cell| matches!(cell, Cell::Text(_))).count()
+    };
+    // None ends at a limit of one row; a number waits there, loads as often and then stops
+    let mut cases = vec![(rows, None), (rows, Some(0)), (rows, Some(1))];
+    cases.extend(write.map(|sql| (sql, None)));
+
+    for (sql, loads) in cases {
+        let part = long.part();
+        let limits = Limits::of(1);
+        let limits = if loads.is_some() {
+            limits
+        } else {
+            limits.closed()
+        };
+        let mut run = session.run_within(sql, limits, &part);
+        if let Some(loads) = loads {
+            assert_eq!(to_limit(&mut run).await, 1, "{sql}");
+            for _ in 0..loads {
+                run.more(1);
+                assert_eq!(to_limit(&mut run).await, 1, "{sql}");
+            }
+            run.cancel();
+        }
+        finish(&mut run).await;
+
+        // The rows it keeps still count
+        let beside = finish(&mut session.run_within(two, limits.closed(), &long.part())).await;
+        assert_eq!(whole(&beside), 1 - loads.unwrap_or(0), "{sql} {loads:?}");
+        drop((run, part));
+        let after = finish(&mut session.run_within(two, limits.closed(), &long.part())).await;
+        assert_eq!(whole(&after), 2, "{sql} {loads:?}");
     }
 }
 
