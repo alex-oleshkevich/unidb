@@ -10,7 +10,7 @@ use futures_util::FutureExt as _;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Copy, Cut, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -29,7 +29,7 @@ use rever_ui::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use super::clipboard::{copy as copy_text, watch_kit_copy};
+use super::clipboard::{copy as copy_text, watch_kit_copies};
 use super::column_order::ColumnOrder;
 use super::connection_form::{ConnectionForm, FormEvent};
 use super::controls::{SMALL_TEXT, heading, menu_item, normal, small, text_input};
@@ -3936,13 +3936,11 @@ impl Render for Shell {
                 Overlay::Finder(view) => (view.clone().into(), false),
             });
 
-        v_flex()
+        watch_kit_copies(v_flex())
             .size_full()
             .relative()
             .track_focus(&self.focus)
             .key_context("Shell")
-            .capture_action(|_: &Copy, window, cx| watch_kit_copy(false, window, cx))
-            .capture_action(|_: &Cut, window, cx| watch_kit_copy(true, window, cx))
             .bg(palette.bg)
             .text_color(palette.text)
             .font_family(cx.theme().font_family.clone())
