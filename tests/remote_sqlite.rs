@@ -834,10 +834,10 @@ async fn does_not_lock_out_the_owner() {
 
 // A database that a group shares stays writable for all of it.
 // GIVEN a WAL database that the group "shop" writes, with "deploy" and "fish" in it, once owned by
-// each, in a folder that gives new files the group of whoever makes them
+// each, and one that the group only reads, in a folder that gives new files the group of whoever makes them
 // WHEN "deploy" opens it, read-only and with writes allowed
 // THEN it is refused, and nothing is left beside the database
-// AND when the folder gives new files its own group, it opens, and "fish" can write meanwhile
+// AND when the folder gives new files its own group, it opens, and "fish" can write meanwhile if it could
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn does_not_lock_out_the_group() {
@@ -847,11 +847,15 @@ async fn does_not_lock_out_the_group() {
     let tunnel = reach(&lab, host).await;
     let script = format!("pragma journal_mode = wal; {SHOP}");
     let shop = fs::read(made(&script).1).unwrap();
-    for owner in [host, &fish] {
+    for (owner, mode) in [(host, "664"), (&fish, "664"), (host, "640")] {
         let dir = folder(&lab, host);
         let path = format!("{dir}/shop.db");
         put(&lab, owner, &path, &shop);
-        lab.there(owner, &format!("chgrp shop {path}; chmod 664 {path}"), b"");
+        lab.there(
+            owner,
+            &format!("chgrp shop {path}; chmod {mode} {path}"),
+            b"",
+        );
         for access in [Access::ReadOnly, Access::Write] {
             let error = refused(open(&tunnel, &path, access).await);
             assert!(error.is_copy_only(), "{owner}: {error:?}");
@@ -863,7 +867,12 @@ async fn does_not_lock_out_the_group() {
             let session = open(&tunnel, &path, access).await.unwrap();
             let seen = all(&session, "select count(*) from orders").await;
             assert_eq!(seen.texts(), [["2"]], "{seen:?}");
-            assert!(can_write(&lab, &fish, &path), "{owner}, {access:?}");
+            let may_write = mode == "664";
+            assert_eq!(
+                can_write(&lab, &fish, &path),
+                may_write,
+                "{owner}, {access:?}"
+            );
         }
     }
 }

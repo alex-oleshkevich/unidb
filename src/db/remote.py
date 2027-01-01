@@ -96,7 +96,7 @@ def home(path):
 
 
 # Opening a WAL database makes the files beside it when they are not there, and then they are ours.
-# Whoever writes the database has to be able to write them too
+# Whoever uses the database has to be able to use them too
 def refuse_to_lock_out(path):
     path = os.path.realpath(home(path).encode("utf-8", "surrogateescape"))
     try:
@@ -112,13 +112,14 @@ def refuse_to_lock_out(path):
         return
     is_of_folder = folder.st_mode & stat.S_ISGID or not sys.platform.startswith("linux")
     group = folder.st_gid if is_of_folder else os.getegid()
-    is_shared = database.st_mode & stat.S_IWGRP
     is_same_group = group == database.st_gid
     is_owner_in = database.st_uid == os.geteuid() or (
-        is_shared and is_in_group(database.st_uid, database.st_gid)
+        database.st_mode & stat.S_IWGRP and is_in_group(database.st_uid, database.st_gid)
     )
-    if not is_owner_in or (is_shared and not is_same_group):
-        raise Refused("Opening this file here would lock out another user who writes to it")
+    # Who only reads the database reads those files too
+    only_group = (database.st_mode >> 3) & ~database.st_mode & 0o6
+    if not is_owner_in or (only_group and not is_same_group):
+        raise Refused("Opening this file here would lock out another user of it")
 
 
 def is_in_group(user, group):
