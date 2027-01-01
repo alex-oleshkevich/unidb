@@ -180,7 +180,7 @@ fn every_unused_saved_key_says_why(cx: &mut TestAppContext) {
         for first in 0..COMMANDS.len() {
             for second in first + 1..COMMANDS.len() {
                 let two = file(&[first, second]);
-                for third in 0..COMMANDS.len() {
+                for (third, command) in COMMANDS.iter().enumerate() {
                     if third == first || third == second {
                         continue;
                     }
@@ -190,7 +190,7 @@ fn every_unused_saved_key_says_why(cx: &mut TestAppContext) {
                         let reason = keys::ignored(&COMMANDS[place], &chosen, cx);
                         assert_eq!(has(place, &chosen), reason.is_none(), "{chosen:?}");
                     }
-                    if problem(&COMMANDS[third], &f9, &two, cx).is_none() {
+                    if problem(command, &f9, &two, cx).is_none() {
                         assert!(has(third, &chosen), "{chosen:?}");
                     }
                 }
