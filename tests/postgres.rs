@@ -436,7 +436,7 @@ async fn a_query_keeps_long_values() {
 
     let seen = finish(&mut session.run(sql, 10)).await;
 
-    let [Cell::Text(text), Cell::Bytes { head, len }] = &seen.rows[0][..] else {
+    let [Cell::Text(text), Cell::Bytes { head, len, .. }] = &seen.rows[0][..] else {
         panic!("{:?}", seen.end);
     };
     assert_eq!((text.len(), head.len(), *len), (200_000, 200_000, 200_000));

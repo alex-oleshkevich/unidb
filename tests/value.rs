@@ -329,7 +329,7 @@ async fn cut_values_of(
         for (place, cell) in row.iter().enumerate() {
             let is_cut = match cell {
                 Cell::CutText { .. } => true,
-                Cell::Bytes { head, len } => head.len() < *len,
+                Cell::Bytes { head, len, .. } => head.len() < *len,
                 _ => false,
             };
             if !is_cut {
@@ -355,7 +355,7 @@ async fn check(session: &Session, engine: Engine, name: &str) {
     for (cut, found) in cut_values(session, engine, name).await {
         let (head, len) = match &cut {
             Cell::CutText { head, len } => (head.as_bytes(), *len),
-            Cell::Bytes { head, len } => (head.as_slice(), *len),
+            Cell::Bytes { head, len, .. } => (head.as_slice(), *len),
             other => panic!("{other:?}"),
         };
         let [row] = found.as_slice() else {
@@ -364,7 +364,7 @@ async fn check(session: &Session, engine: Engine, name: &str) {
         let (shown, own_len) = match &row[0] {
             Cell::Text(text) => (text.as_bytes(), text.len()),
             Cell::CutText { head, len } => (head.as_bytes(), *len),
-            Cell::Bytes { head, len } => (head.as_slice(), *len),
+            Cell::Bytes { head, len, .. } => (head.as_slice(), *len),
             other => panic!("{name}: {other:?}"),
         };
         assert!(shown.starts_with(head), "{name}");
@@ -568,6 +568,7 @@ async fn reads_escaped_bytes() {
     let bytes = Cell::Bytes {
         head: vec![0, b'\\', b'A', 255],
         len: 4,
+        is_text: false,
     };
     assert_eq!(seen.rows, [[bytes]]);
 }
@@ -727,5 +728,94 @@ fn lays_out_xml() {
     );
     for text in ["", "a < b", "<a>", "<a></b>", "<a/><b/>", "<a/> tail", "<"] {
         assert_eq!(pretty_xml(text), None, "{text}");
+    }
+}
+
+// A row is found by a text that is not UTF-8, in a database of either encoding.
+// GIVEN a key that is such a text, a row that points to it and a long value beside it
+// WHEN the related rows are asked for, and the cut value is read
+// THEN the one row that points there and the one pointed to are found
+// AND the value comes whole, from the table and from a view without a key
+// AND so does a long text that is not UTF-8 itself
+#[tokio::test(flavor = "multi_thread")]
+async fn finds_rows_by_a_broken_text() {
+    for (encoding, key) in [("UTF-8", "636166e9"), ("UTF-16le", "610000d8")] {
+        let (_dir, session) = sqlite(&format!(
+            "pragma encoding = '{encoding}';
+             create table p (code text primary key collate nocase, body text) without rowid;
+             create table c (code text references p);
+             insert into p values (cast(x'{key}' as text), printf('%.100000c', 'x')), ('a', 'b');
+             insert into c values (cast(x'{key}' as text)), ('a');
+             create view v as select code, body from p"
+        ))
+        .await;
+        let catalog = Catalog::load(&session, Engine::Sqlite).await.unwrap();
+
+        for (from, to) in [("p", "c"), ("c", "p")] {
+            let table = catalog.table(Engine::Sqlite, "main", from).unwrap();
+            let sql = format!("select code from {from} where length(code) > 1 or code <> 'a'");
+            let first = all(&session, &sql).await;
+            assert!(matches!(
+                first.rows[0][0],
+                Cell::Bytes { is_text: true, .. }
+            ));
+            let links = links(&catalog, table, Engine::Sqlite);
+            let found = relations(&links, Engine::Sqlite, |_| Some(&first.rows[0][0]));
+            let [related] = [found.targets, found.sources].concat().try_into().unwrap();
+            let page = Page {
+                filter: related.filter,
+                ..Page::default()
+            };
+            let table = catalog.table(Engine::Sqlite, "main", to).unwrap();
+            let sql = PageSql::new(table, Engine::Sqlite, &page).unwrap().text;
+            let seen = all(&session, &sql).await;
+            assert!(seen.is_complete(), "{sql}: {:?}", seen.end);
+            assert_eq!(seen.rows.len(), 1, "{encoding}: {sql}");
+        }
+
+        for name in ["p", "v"] {
+            let values = cut_values(&session, Engine::Sqlite, name).await;
+            let [(_, rows)] = values.as_slice() else {
+                panic!("{encoding} {name}: {} cut values", values.len());
+            };
+            let [row] = rows.as_slice() else {
+                panic!("{encoding} {name}: {} rows", rows.len());
+            };
+            assert!(matches!(&row[0], Cell::Text(text) if text.len() == 100_000));
+        }
+    }
+
+    // The cut of the second and third goes through a letter, and the last unit is half a pair
+    let long = [
+        ("UTF-8", format!("ff{}", "78".repeat(100_000)), 100_001),
+        (
+            "UTF-16le",
+            format!("6100{}00d8", "e900".repeat(50_000)),
+            100_004,
+        ),
+        (
+            "UTF-16be",
+            format!("0061{}d800", "00e9".repeat(50_000)),
+            100_004,
+        ),
+    ];
+    for (encoding, text, length) in long {
+        let (_dir, session) = sqlite(&format!(
+            "pragma encoding = '{encoding}';
+             create table long (body text);
+             insert into long values (cast(x'{text}' as text));
+             create view v as select body from long"
+        ))
+        .await;
+        for name in ["long", "v"] {
+            let values = cut_values(&session, Engine::Sqlite, name).await;
+            let [(_, rows)] = values.as_slice() else {
+                panic!("{encoding} {name}: {} cut values", values.len());
+            };
+            assert!(
+                matches!(&rows[0][0], Cell::Bytes { len, head, is_text: true } if *len == length && head.len() == length),
+                "{encoding} {name}"
+            );
+        }
     }
 }
