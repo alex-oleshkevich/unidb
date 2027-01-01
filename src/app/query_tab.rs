@@ -1328,9 +1328,7 @@ impl QueryTab {
     }
 
     // The next answer is news again
-    pub fn marked_offline(&mut self) {
-        self.is_answer_told = false;
-    }
+    pub fn marked_offline(&mut self) {}
 
     fn open_on_offer(&self, error: &DbError, cx: &App) -> Option<Offer> {
         if self.access != Access::ReadOnly || !refuses_writes(error) {
