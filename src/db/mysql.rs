@@ -12,9 +12,10 @@ use super::MAX_MESSAGE_CHARS;
 use super::bridge::Bridge;
 use super::run::{Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
 use super::{
-    Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, PING_TIMEOUT, Password, Server, Tls,
+    Access, CANCEL_TIMEOUT, DbError, Engine, KEEPALIVE_AFTER, PING_TIMEOUT, Password, Server, Tls,
     only_reads, tls,
 };
+use crate::split::{Scan, Token};
 
 const BINARY_CHARSET: u16 = 63;
 
@@ -37,6 +38,12 @@ const ENDS_SESSION: [u16; 3] = [1053, 1927, 3169];
 const MYSQL_IDLE_TOO_LONG: &str = "4031";
 // What a statement stopped by KILL QUERY answers
 const QUERY_INTERRUPTED: u16 = 1317;
+// What the server answers to a write in a read-only transaction
+const READ_ONLY_REFUSED: &str = "1792";
+// A block of MariaDB can set the mode itself, and prepared text would carry one past the check
+const OPENS_BLOCK_OR_PREPARED: [&str; 10] = [
+    "begin", "case", "declare", "execute", "for", "if", "loop", "prepare", "repeat", "while",
+];
 
 // Never print these options: the driver puts the bytes of the key in their debug form
 fn ssl_opts(server: &Server) -> Result<Option<SslOpts>, DbError> {
@@ -282,6 +289,16 @@ impl MySql {
     }
 
     async fn guard(&mut self, sql: &str) -> Result<(), DbError> {
+        if lifts_read_only(sql) {
+            return Err(DbError {
+                code: Some(READ_ONLY_REFUSED.into()),
+                ..DbError::new(
+                    "Not run: a read-only connection takes no SET STATEMENT, block of statements \
+                     or prepared statement, because each can turn the mode off",
+                )
+            });
+        }
+
         // The driver always allows several statements in one text; a prepare on the server does not,
         // and it refuses START TRANSACTION, which would override the session's mode
         let statement = self
@@ -302,6 +319,33 @@ impl MySql {
         }
 
         Ok(())
+    }
+}
+
+// The server can not refuse these: the statement itself changes the mode it would be checked by.
+// What does not start as a plain statement is refused too, as "/*M! ... */" is run by the server
+fn lifts_read_only(sql: &str) -> bool {
+    let mut scan = Scan::new(sql, Engine::MySql);
+    let mut first = scan.next();
+    while first == Some(Token::Symbol('(')) {
+        first = scan.next();
+    }
+
+    match first {
+        None => false,
+        Some(Token::Word(word)) if word.eq_ignore_ascii_case("set") => match scan.next() {
+            Some(Token::Word(next)) => next.eq_ignore_ascii_case("statement"),
+            Some(Token::Name | Token::Symbol('@')) => false,
+            _ => true,
+        },
+        Some(Token::Word(word)) => {
+            OPENS_BLOCK_OR_PREPARED
+                .iter()
+                .any(|opener| word.eq_ignore_ascii_case(opener))
+                // A label before a block
+                || scan.next() == Some(Token::Symbol(':'))
+        }
+        Some(_) => true,
     }
 }
 

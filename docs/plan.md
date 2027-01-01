@@ -55,7 +55,7 @@
 
 Защищает от случайной записи. Настоящий запрет даёт только учётная запись без прав, поэтому форма соединения умеет скопировать SQL для такой роли.
 
-Проверено 2026-12-28 на PostgreSQL 18, MySQL 8.4.13 и SQLite 3.40.1:
+Проверено 2026-12-28 на PostgreSQL 18, MySQL 8.4.13 и SQLite 3.40.1, а MariaDB и `CALL` 2027-01-01 на MariaDB 11.8 и MySQL 8.4:
 
 | Приём | Результат |
 |---|---|
@@ -66,13 +66,16 @@
 | MySQL `START TRANSACTION READ ONLY` | DDL проходит из-за неявного commit |
 | MySQL `SET SESSION TRANSACTION READ ONLY` | Держит DDL и DML, но снимается одним `SET` |
 | MySQL, побочные действия под root | `SET GLOBAL` и `INTO OUTFILE` проходят |
+| MariaDB 11.8 `SET STATEMENT tx_read_only=0 FOR …` | Обходится одной командой, и через `/*M! statement */` |
+| MariaDB 11.8, блок `begin not atomic`, `if`, `for` и другие | Блок сам снимает режим и пишет. `START TRANSACTION READ ONLY` вокруг не держит: `commit` внутри блока |
+| `CALL` процедуры, которая сама снимает режим | Проходит в MySQL и MariaDB: это код сервера, его держит только роль без прав |
 | SQLite `mode=ro` | Обходится через `ATTACH` другого файла |
 | SQLite `mode=ro` и `query_only=on` | Держит, пока не снят `PRAGMA` |
 
 | СУБД | Что делает unidb |
 |---|---|
 | PostgreSQL | Каждая команда отдельно: `ROLLBACK`, `BEGIN READ ONLY`, `SELECT 1`, команда, `ROLLBACK`. Несколько команд в строке сервер отклоняет сам |
-| MySQL | Сначала `prepare` на сервере: он не принимает ни несколько команд сразу, ни `START TRANSACTION`, которая перекрыла бы режим сессии. Затем `ROLLBACK`, `SET SESSION TRANSACTION READ ONLY` и сама команда |
+| MySQL | Сначала `prepare` на сервере: он не принимает ни несколько команд сразу, ни `START TRANSACTION`, которая перекрыла бы режим сессии. Затем `ROLLBACK`, `SET SESSION TRANSACTION READ ONLY` и сама команда. Ещё до сервера отклоняются `SET STATEMENT`, блок, метка перед ним, `prepare` и `execute` и начало не со слова (так же начинается `/*M! … */`, который сервер выполняет): такая команда снимает режим сама, поэтому сервер её не остановит |
 | SQLite | Файл открыт на чтение, `authorizer` запрещает `ATTACH` и любой `PRAGMA` со значением, кроме десяти читающих. На сервере то же самое делает помощник |
 
 ## Порядок

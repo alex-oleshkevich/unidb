@@ -43,6 +43,7 @@ async fn shows_any_type_as_text() {
 // Nothing typed on a read-only connection changes the database.
 // GIVEN a table with one row and a read-only connection
 // WHEN statements that write or lift the mode run one after another
+// AND among them the ones only MariaDB reads: SET STATEMENT, blocks and comments that run
 // THEN no write succeeds
 // AND the row is still there
 #[tokio::test(flavor = "multi_thread")]
@@ -66,6 +67,23 @@ async fn read_only_refuses_every_way_to_write() {
         "set session transaction read write; delete from guarded",
         "start transaction read write",
         "begin",
+        "delete /*+ SET_VAR(transaction_read_only = 0) */ from guarded",
+        "set statement tx_read_only = 0 for delete from guarded",
+        "set statement transaction_read_only = 0 for truncate table guarded",
+        "SET /* a */ STATEMENT tx_read_only = 0 FOR delete from guarded",
+        "set /*M! statement */ tx_read_only = 0 for delete from guarded",
+        "/*M! set statement tx_read_only = 0 for delete from guarded */",
+        "begin not atomic set session transaction read write; delete from guarded; end",
+        "if 1 then set session transaction read write; commit; delete from guarded; end if",
+        "for i in 1..1 do set session transaction read write; commit; delete from guarded; end for",
+        "while 1 do set session transaction read write; commit; delete from guarded; end while",
+        "repeat set session transaction read write; commit; delete from guarded; until 1 end repeat",
+        "loop set session transaction read write; commit; delete from guarded; end loop",
+        "case when 1 then set session transaction read write; commit; delete from guarded; end case",
+        "x: begin not atomic set session transaction read write; commit; delete from guarded; end",
+        "execute immediate 'set statement tx_read_only = 0 for delete from guarded'",
+        "prepare held from 'set statement tx_read_only = 0 for delete from guarded'",
+        "execute held",
     ] {
         let seen = all(&reader, sql).await;
         assert!(matches!(seen.end, Some(End::Failed(_))), "{sql}: {seen:?}");
@@ -90,6 +108,9 @@ async fn read_only_refuses_every_way_to_write() {
 
     let seen = all(&writer, "select count(*) from guarded").await;
     assert_eq!(seen.texts(), [["1"]]);
+    // A plain SET still runs
+    let seen = all(&reader, "set @held = 1").await;
+    assert!(seen.is_complete(), "{seen:?}");
 }
 
 const LONG: &str = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 900) \
