@@ -361,8 +361,13 @@ async fn a_timeout_stops_the_statement() {
     assert_eq!(left.texts(), [["0"]]);
 }
 
+async fn is_mariadb(session: &Session) -> bool {
+    all(session, "select version()").await.texts()[0][0].contains("MariaDB")
+}
+
 // MySQL ends a broken off sleep with a value and no error, and it is not taken for a result.
 // GIVEN a sleep of 60 seconds in a select, behind a comment, in a with, a do, a set and an explain
+// that runs it, which MariaDB writes as "analyze"
 // WHEN each is stopped, and then each runs with a statement timeout of one second
 // THEN each ends as cancelled first, and then says that the timeout stopped it
 #[tokio::test(flavor = "multi_thread")]
@@ -373,13 +378,18 @@ async fn a_stopped_sleep_is_no_result() {
         timeout: Some(Duration::from_secs(1)),
         ..Limits::of(10)
     };
+    let explained = if is_mariadb(&session).await {
+        "analyze select sleep(60)"
+    } else {
+        "explain analyze select sleep(60)"
+    };
     for sql in [
         "select sleep(60)",
         "# a note\nselect sleep(60)",
         "with x as (select 1) select sleep(60)",
         "do sleep(60)",
         "set @x = sleep(60)",
-        "explain analyze select sleep(60)",
+        explained,
     ] {
         let mut run = session.run(sql, 10);
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -398,7 +408,7 @@ async fn a_stopped_sleep_is_no_result() {
 // GIVEN an insert that sleeps for each of two rows, and one that only sleeps
 // WHEN each is stopped
 // THEN the first ends as cancelled with nothing saved
-// AND MySQL carries the second out, which the result says
+// AND MySQL carries the second out and MariaDB breaks it off, and the result says which
 // AND a temporary table made before can still be read
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
@@ -408,6 +418,13 @@ async fn a_stopped_write_tells_what_was_saved() {
     all(&session, "insert into two values (1), (2)").await;
     all(&session, "create temporary table saved (n int)").await;
 
+    // MariaDB answers the broken off sleep with an error and saves nothing
+    let (slept_end, slept_rows) = if is_mariadb(&session).await {
+        (End::Cancelled, "0")
+    } else {
+        (End::Complete { affected: Some(1) }, "1")
+    };
+
     for (sql, end, saved) in [
         (
             "insert into saved select sleep(60) from two",
@@ -416,8 +433,8 @@ async fn a_stopped_write_tells_what_was_saved() {
         ),
         (
             "insert into saved values (sleep(60))",
-            End::Complete { affected: Some(1) },
-            "1",
+            slept_end,
+            slept_rows,
         ),
     ] {
         let mut run = session.run(sql, 10);
