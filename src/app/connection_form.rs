@@ -186,6 +186,8 @@ pub struct ConnectionForm {
     scroll: ScrollHandle,
     rows: Vec<FocusHandle>,
     focus: FocusHandle,
+    // The system asks where a copy goes: nothing waits for it, and a newer question replaces it
+    _place: Option<Task<()>>,
     _task: Option<Task<()>>,
 }
 
@@ -334,6 +336,7 @@ impl ConnectionForm {
             scroll: ScrollHandle::new(),
             rows,
             focus: cx.focus_handle(),
+            _place: None,
             _task: None,
         };
         set(&this.inputs.name, name, window, cx);
@@ -505,6 +508,7 @@ impl ConnectionForm {
     // A test of the old values must not answer for the new ones
     fn reset_check(&mut self) {
         self.is_copy_only = false;
+        self._place = None;
         // A copy goes on with what it has started with
         if matches!(self.check, Check::Copying(_)) {
             return;
@@ -691,6 +695,7 @@ impl ConnectionForm {
         };
 
         self.is_copy_only = false;
+        self._place = None;
         self.check = Check::Running;
         let link = connection
             .ssh
@@ -835,37 +840,38 @@ impl ConnectionForm {
         };
 
         let link = self.file_link(&ssh, cx);
-        let runtime = cx.global::<Runtime>().clone();
         let folder = save_folder(cx);
         let name = format!("{} copy", connection.name);
-        let before = std::mem::replace(&mut self.check, Check::Copying(CopyProgress::default()));
         cx.notify();
-        self._task = Some(cx.spawn(async move |this, cx| {
+        self._place = Some(cx.spawn(async move |this, cx| {
             let folder = folder.await.unwrap_or_default();
             let file = copy_name(&path);
             let answer = cx.update(|cx| cx.prompt_for_new_path(&folder, Some(&file)));
-            let to = match answer.await {
-                Ok(Ok(Some(to))) => to,
-                Ok(Err(error)) => {
-                    this.update(cx, |this, cx| this.fail(format!("{error:#}"), cx))
-                        .ok();
-                    return;
+            let answer = answer.await;
+            this.update(cx, |this, cx| {
+                this._place = None;
+                match answer {
+                    Ok(Ok(Some(to))) => this.copy_to(link, path, to, name, cx),
+                    Ok(Err(error)) => this.fail(format!("{error:#}"), cx),
+                    Ok(Ok(None)) | Err(_) => {}
                 }
-                Ok(Ok(None)) | Err(_) => {
-                    this.update(cx, |this, cx| {
-                        // It tells why the file can not be opened
-                        this.check = if this.is_copy_only {
-                            before
-                        } else {
-                            Check::None
-                        };
-                        cx.notify();
-                    })
-                    .ok();
-                    return;
-                }
-            };
+            })
+            .ok();
+        }));
+    }
 
+    fn copy_to(
+        &mut self,
+        link: Link,
+        path: PathBuf,
+        to: PathBuf,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let runtime = cx.global::<Runtime>().clone();
+        self.check = Check::Copying(CopyProgress::default());
+        cx.notify();
+        self._task = Some(cx.spawn(async move |this, cx| {
             let progress = tokio::sync::watch::Sender::new(CopyProgress::default());
             let seen = progress.subscribe();
             let place = to.clone();

@@ -208,6 +208,12 @@ impl Exporter {
         cx.notify();
     }
 
+    // The system's dialog can not be closed from here: dropping the wait discards its answer
+    fn cancel_place(&mut self, cx: &mut Context<Self>) {
+        self._place = None;
+        cx.notify();
+    }
+
     // The name of the file that is being written, as a question shows it. The server can name it
     pub fn writes(&self) -> Option<SharedString> {
         let file = self.running.as_ref()?.file.as_ref()?;
@@ -320,6 +326,7 @@ impl Exporter {
             })
             .ok();
         }));
+        cx.notify();
     }
 
     fn run(&mut self, place: Place, job: Job, cx: &mut Context<Self>) {
@@ -439,6 +446,14 @@ impl Exporter {
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
         });
 
+        let cancel = self._place.as_ref().map(|_| {
+            small(Button::new("cancel-export"))
+                .icon(IconName::Close)
+                .label("Cancel")
+                .accessibility_label("Cancel export")
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_place(cx)))
+        });
+
         h_flex()
             .flex_none()
             .gap(px(4.))
@@ -450,6 +465,7 @@ impl Exporter {
                     .child(note)
             }))
             .children(stop)
+            .children(cancel)
     }
 
     pub fn button(&self, can_export: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
