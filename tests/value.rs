@@ -675,7 +675,7 @@ async fn finds_a_row_by_a_float_on_mysql() {
             "drop table if exists float_child, float_parent",
             "create table float_parent (f float, g float(10, 2), body longtext, primary key (f, g))",
             "insert into float_parent values (0.1, 1234567.89, repeat('a', 100000)), (16777216, 0.1, repeat('b', 100000)),
-               (7.038531e-26, 0, repeat('c', 100000)), (1e20, 1, repeat('d', 100000)), (0.3, 1, repeat('e', 100000))",
+               (7.038530691851209e-26, 0, repeat('c', 100000)), (1e20, 1, repeat('d', 100000)), (0.3, 1, repeat('e', 100000))",
             "create table float_child (id int primary key, f float, g float(10, 2), foreign key (f, g) references float_parent (f, g))",
             "insert into float_child select row_number() over (order by f), f, g from float_parent",
         ],

@@ -1,3 +1,5 @@
+use std::fmt;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jiff::Timestamp;
@@ -10,6 +12,8 @@ use crate::value::is_number;
 
 const SHOWN_CHARS: usize = 300;
 const SHOWN_BYTES: usize = 32;
+// MySQL writes a number outside of them with its power of ten
+const PLAIN_POWERS: Range<i32> = -15..15;
 
 // One line, however the value is written
 pub fn line(text: &str) -> String {
@@ -114,6 +118,20 @@ fn grouped_number(text: &str) -> String {
     }
 
     format!("{sign}{}{}", grouped_digits(whole), &rest[whole.len()..])
+}
+
+// The fewest digits that read as the same number, in the form MySQL writes them
+pub fn shortest<T: fmt::Display + fmt::LowerExp>(number: T) -> String {
+    let scientific = format!("{number:e}");
+    let power = scientific
+        .split_once('e')
+        .and_then(|(_, power)| power.parse::<i32>().ok());
+
+    if power.is_some_and(|power| PLAIN_POWERS.contains(&power)) {
+        number.to_string()
+    } else {
+        scientific
+    }
 }
 
 pub fn grouped(number: usize) -> String {

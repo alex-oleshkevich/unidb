@@ -504,7 +504,7 @@ async fn shows_a_float_as_it_is_stored() {
     all(&writer, "drop table if exists floats").await;
     all(&writer, "create table floats (id int primary key, f float)").await;
     let insert = "insert into floats values (1, 16777216), (2, 0.1), (3, 3.4028234663852886e38), \
-                  (4, 1.401298464324817e-45), (5, 7.038531e-26), (6, -1234567.9), (7, null), (8, 1e15)";
+                  (4, 1.401298464324817e-45), (5, 7.038530691851209e-26), (6, -1234567.9), (7, null), (8, 1e15)";
     assert!(all(&writer, insert).await.is_complete());
 
     for access in [Access::ReadOnly, Access::Write] {
