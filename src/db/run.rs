@@ -3,6 +3,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 use super::{DbError, Leaving, MAX_MESSAGE_CHARS, MAX_VALUE_BYTES, raised};
 
@@ -283,13 +284,25 @@ impl Run {
     }
 }
 
+// How the watcher of a statement has stopped it
+#[derive(Clone, Copy, Default)]
+pub(super) struct Stopping {
+    pub timed_out: bool,
+    // One of the cancels can still come to the server
+    pub is_unanswered: bool,
+}
+
 pub(super) struct Sink {
     // By the user, the timeout or the end of the session; the server may not know yet
     pub stop_asked: watch::Sender<bool>,
     pub cancel_sent: watch::Sender<bool>,
     pub leaving: Leaving,
-    // The driver has cancelled the rest of a read at the row limit
-    pub is_dropped: bool,
+    // The rest of a read at the row limit, which the watcher cancels
+    pub rest_dropped: watch::Sender<bool>,
+    // The statement has ended, so nothing may cancel any more
+    pub over: watch::Sender<bool>,
+    pub watcher: Option<JoinHandle<Stopping>>,
+    pub stopping: Stopping,
     cell_bytes: usize,
     long: LongValues,
     events: mpsc::Sender<Event>,
@@ -330,7 +343,10 @@ pub(super) fn channel(
         stop_asked: watch::Sender::new(false),
         cancel_sent: watch::Sender::new(false),
         leaving,
-        is_dropped: false,
+        rest_dropped: watch::Sender::new(false),
+        over: watch::Sender::new(false),
+        watcher: None,
+        stopping: Stopping::default(),
         long,
         events,
         more: wait_more,
@@ -371,6 +387,26 @@ impl Sink {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    pub fn drop_rest(&self) {
+        self.rest_dropped
+            .send_if_modified(|is_dropped| !std::mem::replace(is_dropped, true));
+    }
+
+    pub fn is_rest_dropped(&self) -> bool {
+        *self.rest_dropped.borrow()
+    }
+
+    // To be called once the statement has ended and before anything else is sent: a cancel that is
+    // still on its way would hit that
+    pub async fn settle(&mut self) {
+        self.over.send_replace(true);
+        if let Some(watcher) = self.watcher.take() {
+            self.stopping = watcher.await.unwrap_or_default();
+        }
+        // Nothing is left to cancel, so what is still sent does not wait for it
+        self.cancel_sent.send_replace(true);
     }
 
     // Cancelled, and nobody is left to read the rest

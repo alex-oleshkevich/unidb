@@ -6,14 +6,15 @@ use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::MAX_MESSAGE_CHARS;
 use super::bridge::Bridge;
 use super::run::{Answer, Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
 use super::{
-    Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, PING_TIMEOUT, Password, Server, Tls,
-    first_word, only_reads, tls,
+    Access, CANCEL_TIMEOUT, Cancel, DbError, KEEPALIVE_AFTER, PING_TIMEOUT, Password, Server, Tls,
+    first_word, only_reads, tls, unless_over,
 };
 
 const BINARY_CHARSET: u16 = 63;
@@ -28,7 +29,7 @@ pub struct Canceller {
     opts: Opts,
     thread_id: u32,
     // Its port is in the options
-    _bridge: Option<Arc<Bridge>>,
+    bridge: Option<Arc<Bridge>>,
 }
 
 // The server shuts down, the session was killed (MariaDB, MySQL)
@@ -70,15 +71,25 @@ fn ssl_opts(server: &Server) -> Result<Option<SslOpts>, DbError> {
 }
 
 impl Canceller {
-    pub async fn cancel(&self) -> bool {
-        let request = async {
-            let mut conn = Conn::new(self.opts.clone()).await?;
-            conn.query_drop(format!("KILL QUERY {}", self.thread_id))
-                .await?;
-            let _ = conn.disconnect().await;
-            Ok::<_, Error>(())
+    pub async fn cancel(&self, over: &mut watch::Receiver<bool>) -> Cancel {
+        let (opts, bridge) = (self.opts.clone(), self.bridge.clone());
+        // Signs in to the end even when nobody waits for it: MySQL counts the clients that leave
+        // before that, and after a hundred in a row it lets this computer in no more
+        let sign_in = tokio::spawn(async move {
+            let _bridge = bridge;
+            timeout(CANCEL_TIMEOUT, Conn::new(opts)).await.ok()?.ok()
+        });
+        let signed_in = async { sign_in.await.ok().flatten() };
+        let Some(mut conn) = unless_over(over, signed_in).await else {
+            return Cancel::NotSent;
         };
-        matches!(timeout(CANCEL_TIMEOUT, request).await, Ok(Ok(())))
+
+        let kill = conn.query_drop(format!("KILL QUERY {}", self.thread_id));
+        match timeout(CANCEL_TIMEOUT, kill).await {
+            Ok(Ok(())) => Cancel::Landed,
+            Ok(Err(Error::Server(_))) => Cancel::NotSent,
+            Ok(Err(_)) | Err(_) => Cancel::Unanswered,
+        }
     }
 }
 
@@ -130,7 +141,7 @@ impl MySql {
         Canceller {
             opts: self.conn.opts().clone(),
             thread_id: self.conn.id(),
-            _bridge: self.bridge.clone(),
+            bridge: self.bridge.clone(),
         }
     }
 
@@ -141,6 +152,7 @@ impl MySql {
     pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
         let is_mariadb = self.conn.server_version().0 >= 10;
         let mut result = self.statement(sql, sink).await;
+        sink.settle().await;
         // A statement killed at the limit warns only about being killed
         let was_killed = sink.stopped() && (self.access == Access::ReadOnly || only_reads(sql));
         let warned = self.conn.get_warnings();
@@ -169,7 +181,6 @@ impl MySql {
             self.guard(sql).await?;
         }
 
-        let canceller = self.canceller();
         let droppable = self.access == Access::ReadOnly || only_reads(sql);
         let mut result = self
             .conn
@@ -206,7 +217,6 @@ impl MySql {
         }
         sink.columns(columns).await;
 
-        let mut canceller = Some(canceller);
         loop {
             match result.next().await {
                 Ok(Some(row)) => {
@@ -216,15 +226,8 @@ impl MySql {
                         .zip(&kinds)
                         .map(|(value, kind)| cell(value, *kind, sink))
                         .collect();
-                    let wanted = sink.row(cells).await;
-                    let is_cancelled = *sink.cancel_sent.borrow();
-                    if !wanted
-                        && droppable
-                        && !is_cancelled
-                        && let Some(canceller) = canceller.take()
-                    {
-                        sink.is_dropped = true;
-                        canceller.cancel().await;
+                    if !sink.row(cells).await && droppable {
+                        sink.drop_rest();
                     }
                 }
                 Ok(None) => break,

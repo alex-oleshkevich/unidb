@@ -1,17 +1,22 @@
+use std::fmt::Display;
+use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::task::{Context, Poll, ready};
 
 use futures_util::{StreamExt as _, stream};
 use secrecy::ExposeSecret as _;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::UnixStream;
+use socket2::{SockRef, TcpKeepalive};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::watch;
 use tokio::task::AbortHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::{ErrorPosition, Severity, SqlState};
-use tokio_postgres::tls::{MakeTlsConnect, TlsConnect, TlsStream};
+use tokio_postgres::tls::{MakeTlsConnect, TlsStream};
 use tokio_postgres::types::Type;
 use tokio_postgres::{
     AsyncMessage, CancelToken, Client, Config, Connection, Error, SimpleQueryMessage,
@@ -20,38 +25,99 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::run::{Answer, Cell, Column, Kind, Messages, Sink};
 use super::{
-    Access, CANCEL_TIMEOUT, DbError, KEEPALIVE_AFTER, KEEPALIVE_AGAIN, KEEPALIVE_TIMES, Password,
-    Server, Tls, only_reads, tls,
+    Access, CANCEL_TIMEOUT, Cancel, DbError, KEEPALIVE_AFTER, KEEPALIVE_AGAIN, KEEPALIVE_TIMES,
+    Password, Server, Tls, only_reads, tls, unless_over,
 };
 
-// The server takes a cancel without an answer, so this is the time to act on it
-const CANCEL_LANDS: Duration = Duration::from_millis(500);
+trait Wire: AsyncRead + AsyncWrite + Send + Unpin {}
 
-// The certificate is of the server, whatever the way to it is
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Wire for T {}
+
+type Line = Box<dyn Wire>;
+
+// Where the session is, for its cancels: a name can have the addresses of several servers
 #[derive(Clone)]
-struct Tunneled {
-    socket: PathBuf,
-    host: String,
+enum Place {
+    Address(SocketAddr),
+    Socket(PathBuf),
 }
 
-impl Tunneled {
-    async fn connect(
-        &self,
-        tls: &MakeRustlsConnect,
-    ) -> Result<
-        (
-            UnixStream,
-            impl TlsConnect<UnixStream, Stream: Send, Future: Send> + use<>,
-        ),
-        DbError,
-    > {
-        let tls = MakeTlsConnect::<UnixStream>::make_tls_connect(&mut tls.clone(), &self.host)
-            .map_err(|error| DbError::new(format!("TLS: {error}")))?;
-        let stream = UnixStream::connect(&self.socket)
-            .await
-            .map_err(|error| DbError::lost(format!("cannot reach the tunnel: {error}")))?;
+impl Place {
+    async fn connect(&self) -> io::Result<Line> {
+        Ok(match self {
+            Self::Address(address) => Box::new(TcpStream::connect(address).await?),
+            Self::Socket(path) => Box::new(UnixStream::connect(path).await?),
+        })
+    }
+}
 
-        Ok((stream, tls))
+async fn connect(server: &Server, tunnel: Option<&Path>) -> io::Result<(Line, Place)> {
+    let socket = match tunnel {
+        Some(socket) => Some(socket.to_path_buf()),
+        None if server.host.starts_with('/') => {
+            Some(Path::new(&server.host).join(format!(".s.PGSQL.{}", server.port)))
+        }
+        None => None,
+    };
+    if let Some(socket) = socket {
+        let place = Place::Socket(socket);
+        return Ok((place.connect().await?, place));
+    }
+
+    let stream = TcpStream::connect((server.host.as_str(), server.port)).await?;
+    stream.set_nodelay(true)?;
+    let socket = SockRef::from(&stream);
+    socket.set_tcp_keepalive(
+        &TcpKeepalive::new()
+            .with_time(KEEPALIVE_AFTER)
+            .with_interval(KEEPALIVE_AGAIN)
+            .with_retries(KEEPALIVE_TIMES),
+    )?;
+    // What was sent and never confirmed gets the same time; only Linux has it
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(KEEPALIVE_AFTER + KEEPALIVE_AGAIN * KEEPALIVE_TIMES))?;
+    let place = Place::Address(stream.peer_addr()?);
+
+    Ok((Box::new(stream), place))
+}
+
+// The line of a cancel. The server closes it once the statement has the signal, and that is its
+// only answer, so the line is shut down when the other end has closed
+struct UntilClosed(Line);
+
+impl AsyncRead for UntilClosed {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, bytes)
+    }
+}
+
+impl AsyncWrite for UntilClosed {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(Pin::new(&mut self.0).poll_flush(cx))?;
+        loop {
+            let mut bytes = [0; 64];
+            let mut read = ReadBuf::new(&mut bytes);
+            let result = ready!(Pin::new(&mut self.0).poll_read(cx, &mut read));
+            if result.is_err() || read.filled().is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+        }
     }
 }
 
@@ -59,7 +125,9 @@ pub struct Postgres {
     client: Client,
     connection: AbortHandle,
     tls: MakeRustlsConnect,
-    tunneled: Option<Tunneled>,
+    // The certificate is of the server, whatever the way to it is
+    tls_name: String,
+    place: Place,
     access: Access,
     notices: Arc<Mutex<Messages>>,
 }
@@ -67,23 +135,42 @@ pub struct Postgres {
 pub struct Canceller {
     token: CancelToken,
     tls: MakeRustlsConnect,
-    tunneled: Option<Tunneled>,
+    tls_name: String,
+    place: Place,
 }
 
 impl Canceller {
-    pub async fn cancel(&self) -> bool {
-        let request = async {
-            let Some(tunneled) = &self.tunneled else {
-                return self.token.cancel_query(self.tls.clone()).await.is_ok();
-            };
-            match tunneled.connect(&self.tls).await {
-                Ok((stream, tls)) => self.token.cancel_query_raw(stream, tls).await.is_ok(),
-                Err(_) => false,
-            }
+    pub async fn cancel(&self, over: &mut watch::Receiver<bool>) -> Cancel {
+        let connected = async {
+            let connect = timeout(CANCEL_TIMEOUT, self.place.connect());
+            connect.await.ok()?.ok()
+        };
+        let Some(line) = unless_over(over, connected).await else {
+            return Cancel::NotSent;
+        };
+        let Ok(tls) = tls_to(&self.tls, &self.tls_name) else {
+            return Cancel::NotSent;
         };
 
-        timeout(CANCEL_TIMEOUT, request).await.unwrap_or(false)
+        let request = self.token.cancel_query_raw(UntilClosed(line), tls);
+        match timeout(CANCEL_TIMEOUT, request).await {
+            Ok(Ok(())) => Cancel::Landed,
+            // Broken before all of it was out
+            Ok(Err(_)) => Cancel::NotSent,
+            Err(_) => Cancel::Unanswered,
+        }
     }
+}
+
+fn tls_to<S>(
+    tls: &MakeRustlsConnect,
+    name: &str,
+) -> Result<<MakeRustlsConnect as MakeTlsConnect<S>>::TlsConnect, DbError>
+where
+    MakeRustlsConnect: MakeTlsConnect<S, Error: Display>,
+{
+    MakeTlsConnect::<S>::make_tls_connect(&mut tls.clone(), name)
+        .map_err(|error| DbError::new(format!("TLS: {error}")))
 }
 
 impl Postgres {
@@ -96,15 +183,8 @@ impl Postgres {
     ) -> Result<Self, DbError> {
         let mut config = Config::new();
         config
-            .host(&server.host)
-            .port(server.port)
             .user(&server.user)
             .application_name("unidb")
-            .keepalives_idle(KEEPALIVE_AFTER)
-            .keepalives_interval(KEEPALIVE_AGAIN)
-            .keepalives_retries(KEEPALIVE_TIMES)
-            // What was sent and never confirmed gets the same time; only Linux has it
-            .tcp_user_timeout(KEEPALIVE_AFTER + KEEPALIVE_AGAIN * KEEPALIVE_TIMES)
             .ssl_mode(match server.tls {
                 Tls::Off => SslMode::Disable,
                 Tls::Unverified | Tls::Verified { .. } => SslMode::Require,
@@ -125,35 +205,28 @@ impl Postgres {
         }
 
         let tls = MakeRustlsConnect::new(tls::read_files(server, tls::client_config).await?);
-        let tunneled = socket.map(|socket| Tunneled {
-            socket: socket.to_path_buf(),
-            // A folder with a socket has no name to check
-            host: if server.host.starts_with('/') {
-                "localhost".to_string()
-            } else {
-                server.host.clone()
-            },
-        });
-        let notices = Arc::new(Mutex::new(Messages::default()));
-        let (client, connection) = match &tunneled {
-            None => {
-                let opened = config.connect(tls.clone()).await;
-                let (client, connection) = opened.map_err(|error| db_error(&error, ""))?;
-                (client, listen(connection, notices.clone()))
-            }
-            Some(tunneled) => {
-                let (stream, tls) = tunneled.connect(&tls).await?;
-                let opened = config.connect_raw(stream, tls).await;
-                let (client, connection) = opened.map_err(|error| db_error(&error, ""))?;
-                (client, listen(connection, notices.clone()))
-            }
+        // A folder with a socket has no name to check
+        let tls_name = if server.host.starts_with('/') {
+            "localhost".to_string()
+        } else {
+            server.host.clone()
         };
+        let (line, place) = connect(server, socket)
+            .await
+            .map_err(|error| DbError::lost(format!("error connecting to server: {error}")))?;
+        let notices = Arc::new(Mutex::new(Messages::default()));
+        let (client, connection) = config
+            .connect_raw(line, tls_to(&tls, &tls_name)?)
+            .await
+            .map_err(|error| db_error(&error, ""))?;
+        let connection = listen(connection, notices.clone());
 
         Ok(Self {
             client,
             connection,
             tls,
-            tunneled,
+            tls_name,
+            place,
             access,
             notices,
         })
@@ -163,7 +236,8 @@ impl Postgres {
         Canceller {
             token: self.client.cancel_token(),
             tls: self.tls.clone(),
-            tunneled: self.tunneled.clone(),
+            tls_name: self.tls_name.clone(),
+            place: self.place.clone(),
         }
     }
 
@@ -187,13 +261,17 @@ impl Postgres {
             return self.statement(sql, sink).await.map(answer);
         }
 
-        // The leading ROLLBACK covers a late cancel that hit the closing one.
+        // The leading ROLLBACK is for a closing one that somebody else has cancelled.
         // SELECT 1 fixes the mode: SET TRANSACTION READ WRITE is refused after it
-        self.client
+        let opened = self
+            .client
             .batch_execute("ROLLBACK; BEGIN READ ONLY; SELECT 1")
-            .await
-            .map_err(|error| db_error(&error, ""))?;
-        let result = self.statement(sql, sink).await;
+            .await;
+        let result = match opened {
+            Ok(()) => self.statement(sql, sink).await,
+            Err(error) => Err(db_error(&error, "")),
+        };
+        sink.settle().await;
         let _ = self.client.batch_execute("ROLLBACK").await;
 
         result.map(answer)
@@ -270,20 +348,14 @@ impl Postgres {
                             }
                         })
                         .collect();
-                    let was_stopped = sink.stopped();
                     let wanted = sink.row(cells).await;
                     if sink.is_left() {
-                        // Read to its end, a cancelled write that returns rows still commits
-                        if !droppable {
-                            sleep(CANCEL_LANDS).await;
-                        }
+                        // The server has the cancel by now, so a write is rolled back
                         self.hang_up();
                         return Err(DbError::lost("the connection is closed"));
                     }
-                    let is_cancelled = *sink.cancel_sent.borrow();
-                    if !wanted && !was_stopped && droppable && !is_cancelled {
-                        sink.is_dropped = true;
-                        self.canceller().cancel().await;
+                    if !wanted && droppable {
+                        sink.drop_rest();
                     }
                 }
                 Ok(SimpleQueryMessage::CommandComplete(count)) if width == 0 => {

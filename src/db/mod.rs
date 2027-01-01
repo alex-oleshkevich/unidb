@@ -24,7 +24,7 @@ pub use target::{
 pub use tls::{CertFile, ClientCert};
 
 use crate::ssh::Tunnel;
-use run::{Answer, Sink};
+use run::{Answer, Sink, Stopping};
 
 pub const MAX_CELL_BYTES: usize = 64 * 1024;
 pub const MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
@@ -224,21 +224,45 @@ impl Db {
     }
 }
 
+// What became of a request to stop a statement
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cancel {
+    // Or the server refused it
+    NotSent,
+    // The server has acted on it, so it hits nothing that is sent from now on
+    Landed,
+    // It can still come to the server at any time
+    Unanswered,
+}
+
 impl Canceller {
-    // False when the server did not take it
-    async fn cancel(&self) -> bool {
+    async fn cancel(&self, over: &mut watch::Receiver<bool>) -> Cancel {
         match self {
-            Self::Postgres(canceller) => canceller.cancel().await,
-            Self::MySql(canceller) => canceller.cancel().await,
+            Self::Postgres(canceller) => canceller.cancel(over).await,
+            Self::MySql(canceller) => canceller.cancel(over).await,
+            // Takes only what runs at this moment
             Self::Sqlite(canceller) => {
                 canceller.cancel();
-                true
+                Cancel::Landed
             }
+            // Names the statement, and the server spares any other
             Self::Remote(canceller) => {
                 canceller.cancel();
-                true
+                Cancel::Landed
             }
         }
+    }
+}
+
+// The way for a cancel, or None when the statement ended before there was one
+async fn unless_over<T>(
+    over: &mut watch::Receiver<bool>,
+    connect: impl Future<Output = Option<T>>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = over.wait_for(|is_over| *is_over) => None,
+        way = connect => way,
     }
 }
 
@@ -378,11 +402,11 @@ impl Session {
                     leaving.wait().await;
                     tokio::time::sleep(CANCEL_TIMEOUT).await;
                 };
-                let is_stuck = tokio::select! {
-                    () = perform(&mut db, job, &way) => false,
-                    () = too_long => true,
+                let is_usable = tokio::select! {
+                    is_usable = perform(&mut db, job, &way) => is_usable,
+                    () = too_long => false,
                 };
-                if is_stuck {
+                if !is_usable {
                     if let Db::Postgres(db) = &db {
                         db.hang_up();
                     }
@@ -453,7 +477,8 @@ impl Session {
     }
 }
 
-async fn perform(db: &mut Db, job: Job, way: &Way) {
+// False when the session must not be used any more
+async fn perform(db: &mut Db, job: Job, way: &Way) -> bool {
     let Job {
         sql,
         mut sink,
@@ -463,7 +488,7 @@ async fn perform(db: &mut Db, job: Job, way: &Way) {
     let leaving = sink.leaving.clone();
     if *cancelled.borrow() || cancelled.has_changed().is_err() || leaving.is_set() {
         sink.finish(End::Cancelled).await;
-        return;
+        return true;
     }
 
     let timeout = sink.timeout();
@@ -472,46 +497,51 @@ async fn perform(db: &mut Db, job: Job, way: &Way) {
     let mut signal = cancelled.clone();
     let stop_asked = sink.stop_asked.clone();
     let cancel_sent = sink.cancel_sent.clone();
-    let (done, mut finished) = oneshot::channel::<()>();
+    let mut over = sink.over.subscribe();
+    let mut rest_dropped = sink.rest_dropped.subscribe();
     let busy = Busy::new();
-    let watcher = tokio::spawn(async move {
+    sink.watcher = Some(tokio::spawn(async move {
         let _busy = busy;
         let timed_out = tokio::select! {
             biased;
-            _ = &mut finished => return false,
+            _ = over.wait_for(|is_over| *is_over) => return Stopping::default(),
             // An error means the run's owner is gone, which stops the query too
             _ = signal.wait_for(|cancelled| *cancelled) => false,
             () = leaving.wait() => false,
+            _ = rest_dropped.wait_for(|is_dropped| *is_dropped) => false,
             () = run::passed(deadline) => true,
         };
 
         stop_asked.send_replace(true);
         let started = Instant::now();
         let mut pause = CANCEL_AGAIN;
+        let mut is_unanswered = false;
         loop {
+            let cancel = canceller.cancel(&mut over).await;
+            is_unanswered |= cancel == Cancel::Unanswered;
             // A server that takes no cancel must not hold the statement for good
-            if canceller.cancel().await || started.elapsed() >= CANCEL_TIMEOUT {
+            if cancel == Cancel::Landed || started.elapsed() >= CANCEL_TIMEOUT {
                 cancel_sent.send_replace(true);
             }
             // One that came before the statement had started is lost
             tokio::select! {
                 biased;
-                _ = &mut finished => return timed_out,
+                _ = over.wait_for(|is_over| *is_over) => return Stopping { timed_out, is_unanswered },
                 () = tokio::time::sleep(pause) => {}
             }
             pause = (pause * 2).min(MAX_CANCEL_AGAIN);
         }
-    });
+    }));
 
     let result = db.run(&sql, &mut sink).await;
 
     let was_cancelled =
         *cancelled.borrow_and_update() || cancelled.has_changed().is_err() || sink.leaving.is_set();
-    let _ = done.send(());
-    // A cancel still on its way would hit the next statement
-    let timed_out = watcher.await.unwrap_or_default();
-    // Nothing is left to cancel, so what is still sent does not wait for it
-    sink.cancel_sent.send_replace(true);
+    sink.settle().await;
+    let Stopping {
+        timed_out,
+        is_unanswered,
+    } = sink.stopping;
 
     // The server tells how the statement ended, and the request to stop it only why
     let is_broken_off = match &result {
@@ -520,6 +550,10 @@ async fn perform(db: &mut Db, job: Job, way: &Way) {
     };
     let end = match result {
         Err(error) if error.connection_lost => End::Failed(way.explain(error).await.capped()),
+        _ if is_unanswered => End::Failed(DbError::lost(
+            "the server did not answer the request to stop the statement, \
+             so the connection was closed",
+        )),
         _ if is_broken_off && was_cancelled => End::Cancelled,
         _ if is_broken_off && timed_out => {
             let seconds = timeout.map_or(0, |timeout| timeout.as_secs());
@@ -530,7 +564,7 @@ async fn perform(db: &mut Db, job: Job, way: &Way) {
                 ..DbError::new(message)
             })
         }
-        Err(_) if is_broken_off && sink.is_dropped => End::Stopped,
+        Err(_) if is_broken_off && sink.is_rest_dropped() => End::Stopped,
         Err(error) => End::Failed(error.capped()),
         Ok(Answer { affected, .. }) if !sink.stopped() => End::Complete { affected },
         Ok(answer) if was_cancelled && answer.may_have_written => End::CarriedOut,
@@ -538,6 +572,8 @@ async fn perform(db: &mut Db, job: Job, way: &Way) {
         Ok(_) => End::Stopped,
     };
     sink.finish(end).await;
+
+    !is_unanswered
 }
 
 pub(crate) fn install_crypto() {
