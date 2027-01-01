@@ -2,6 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 
@@ -9,13 +10,13 @@ use futures_util::{StreamExt as _, stream};
 use secrecy::ExposeSecret as _;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::{TcpStream, UnixStream, lookup_host};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::{ErrorPosition, Severity, SqlState};
-use tokio_postgres::tls::{MakeTlsConnect, TlsStream};
+use tokio_postgres::tls::{MakeTlsConnect, TlsConnect, TlsStream};
 use tokio_postgres::types::Type;
 use tokio_postgres::{
     AsyncMessage, CancelToken, Client, Config, Connection, Error, SimpleQueryMessage,
@@ -25,7 +26,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use super::run::{Answer, Cell, Column, Kind, Messages, Sink};
 use super::{
     Access, CANCEL_TIMEOUT, Cancel, DbError, KEEPALIVE_AFTER, KEEPALIVE_AGAIN, KEEPALIVE_TIMES,
-    Password, Server, Tls, only_reads, tls, unless_over,
+    Password, Server, Tls, only_reads, tls,
 };
 
 trait Wire: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -57,42 +58,40 @@ enum Place {
 }
 
 impl Place {
-    async fn connect(&self) -> io::Result<Line> {
-        Ok(match self {
-            Self::Address(address) => Line::new(TcpStream::connect(address).await?),
-            Self::Socket(path) => Line::new(UnixStream::connect(path).await?),
-        })
-    }
-}
-
-async fn connect(server: &Server, tunnel: Option<&Path>) -> io::Result<(Line, Place)> {
-    let socket = match tunnel {
-        Some(socket) => Some(socket.to_path_buf()),
-        None if server.host.starts_with('/') => {
-            Some(Path::new(&server.host).join(format!(".s.PGSQL.{}", server.port)))
+    async fn all_of(server: &Server, tunnel: Option<&Path>) -> io::Result<Vec<Self>> {
+        if let Some(socket) = tunnel {
+            return Ok(vec![Self::Socket(socket.to_path_buf())]);
         }
-        None => None,
-    };
-    if let Some(socket) = socket {
-        let place = Place::Socket(socket);
-        return Ok((place.connect().await?, place));
+        if server.host.starts_with('/') {
+            let socket = format!(".s.PGSQL.{}", server.port);
+            return Ok(vec![Self::Socket(Path::new(&server.host).join(socket))]);
+        }
+
+        let addresses = lookup_host((server.host.as_str(), server.port)).await?;
+        Ok(addresses.map(Self::Address).collect())
     }
 
-    let stream = TcpStream::connect((server.host.as_str(), server.port)).await?;
-    stream.set_nodelay(true)?;
-    let socket = SockRef::from(&stream);
-    socket.set_tcp_keepalive(
-        &TcpKeepalive::new()
-            .with_time(KEEPALIVE_AFTER)
-            .with_interval(KEEPALIVE_AGAIN)
-            .with_retries(KEEPALIVE_TIMES),
-    )?;
-    // What was sent and never confirmed gets the same time; only Linux has it
-    #[cfg(target_os = "linux")]
-    socket.set_tcp_user_timeout(Some(KEEPALIVE_AFTER + KEEPALIVE_AGAIN * KEEPALIVE_TIMES))?;
-    let place = Place::Address(stream.peer_addr()?);
+    async fn connect(&self) -> io::Result<Line> {
+        let address = match self {
+            Self::Address(address) => address,
+            Self::Socket(path) => return Ok(Line::new(UnixStream::connect(path).await?)),
+        };
 
-    Ok((Line::new(stream), place))
+        let stream = TcpStream::connect(address).await?;
+        stream.set_nodelay(true)?;
+        let socket = SockRef::from(&stream);
+        socket.set_tcp_keepalive(
+            &TcpKeepalive::new()
+                .with_time(KEEPALIVE_AFTER)
+                .with_interval(KEEPALIVE_AGAIN)
+                .with_retries(KEEPALIVE_TIMES),
+        )?;
+        // What was sent and never confirmed gets the same time; only Linux has it
+        #[cfg(target_os = "linux")]
+        socket.set_tcp_user_timeout(Some(KEEPALIVE_AFTER + KEEPALIVE_AGAIN * KEEPALIVE_TIMES))?;
+
+        Ok(Line::new(stream))
+    }
 }
 
 impl AsyncRead for Line {
@@ -135,12 +134,35 @@ impl AsyncWrite for Line {
     }
 }
 
+type RustlsConnect = <MakeRustlsConnect as MakeTlsConnect<Line>>::TlsConnect;
+
+// The TLS of a cancel. The request goes out as soon as this is through
+struct ThenSent {
+    tls: RustlsConnect,
+    is_sent: Arc<AtomicBool>,
+}
+
+impl TlsConnect<Line> for ThenSent {
+    type Stream = <RustlsConnect as TlsConnect<Line>>::Stream;
+    type Error = <RustlsConnect as TlsConnect<Line>>::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Stream, Self::Error>> + Send>>;
+
+    fn connect(self, line: Line) -> Self::Future {
+        Box::pin(async move {
+            let stream = self.tls.connect(line).await?;
+            self.is_sent.store(true, Ordering::Relaxed);
+            Ok(stream)
+        })
+    }
+}
+
 pub struct Postgres {
     client: Client,
     connection: AbortHandle,
     tls: MakeRustlsConnect,
     // The certificate is of the server, whatever the way to it is
     tls_name: String,
+    is_encrypted: bool,
     place: Place,
     access: Access,
     notices: Arc<Mutex<Messages>>,
@@ -150,37 +172,52 @@ pub struct Canceller {
     token: CancelToken,
     tls: MakeRustlsConnect,
     tls_name: String,
+    is_encrypted: bool,
     place: Place,
 }
 
 impl Canceller {
     pub async fn cancel(&self, over: &mut watch::Receiver<bool>) -> Cancel {
-        let connected = async {
-            let connect = timeout(CANCEL_TIMEOUT, self.place.connect());
-            connect.await.ok()?.ok()
-        };
-        let Some(mut line) = unless_over(over, connected).await else {
-            return Cancel::NotSent;
-        };
         let Ok(tls) = tls_to(&self.tls, &self.tls_name) else {
             return Cancel::NotSent;
         };
+        let is_sent = Arc::new(AtomicBool::new(false));
+        let tls = ThenSent {
+            tls,
+            is_sent: is_sent.clone(),
+        };
+        let mut request = pin!(async {
+            let mut line = self.place.connect().await.ok()?;
+            line.is_for_cancel = true;
+            if !self.is_encrypted {
+                is_sent.store(true, Ordering::Relaxed);
+            }
+            self.token.cancel_query_raw(line, tls).await.ok()
+        });
 
-        line.is_for_cancel = true;
-        let request = self.token.cancel_query_raw(line, tls);
-        match timeout(CANCEL_TIMEOUT, request).await {
-            Ok(Ok(())) => Cancel::Landed,
-            // Broken before all of it was out
-            Ok(Err(_)) => Cancel::NotSent,
-            Err(_) => Cancel::Unanswered,
+        let answer = tokio::select! {
+            biased;
+            _ = over.wait_for(|is_over| *is_over) => None,
+            answer = timeout(CANCEL_TIMEOUT, &mut request) => answer.ok(),
+        };
+        let answer = match answer {
+            Some(answer) => answer,
+            None if !is_sent.load(Ordering::Relaxed) => None,
+            // What is sent can not be taken back, and has its own time to be answered
+            None => match timeout(CANCEL_TIMEOUT, request).await {
+                Ok(answer) => answer,
+                Err(_) => return Cancel::Unanswered,
+            },
+        };
+
+        match answer {
+            Some(()) => Cancel::Landed,
+            None => Cancel::NotSent,
         }
     }
 }
 
-fn tls_to(
-    tls: &MakeRustlsConnect,
-    name: &str,
-) -> Result<<MakeRustlsConnect as MakeTlsConnect<Line>>::TlsConnect, DbError> {
+fn tls_to(tls: &MakeRustlsConnect, name: &str) -> Result<RustlsConnect, DbError> {
     MakeTlsConnect::<Line>::make_tls_connect(&mut tls.clone(), name)
         .map_err(|error| DbError::new(format!("TLS: {error}")))
 }
@@ -223,25 +260,40 @@ impl Postgres {
         } else {
             server.host.clone()
         };
-        let (line, place) = connect(server, socket)
-            .await
-            .map_err(|error| DbError::lost(format!("error connecting to server: {error}")))?;
+        let unreachable =
+            |error: io::Error| DbError::lost(format!("error connecting to server: {error}"));
         let notices = Arc::new(Mutex::new(Messages::default()));
-        let (client, connection) = config
-            .connect_raw(line, tls_to(&tls, &tls_name)?)
-            .await
-            .map_err(|error| db_error(&error, ""))?;
-        let connection = listen(connection, notices.clone());
+        let mut refused = DbError::lost("error connecting to server: its name has no address");
+        for place in Place::all_of(server, socket).await.map_err(unreachable)? {
+            let line = match place.connect().await {
+                Ok(line) => line,
+                Err(error) => {
+                    refused = unreachable(error);
+                    continue;
+                }
+            };
+            let (client, connection) =
+                match config.connect_raw(line, tls_to(&tls, &tls_name)?).await {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        refused = db_error(&error, "");
+                        continue;
+                    }
+                };
 
-        Ok(Self {
-            client,
-            connection,
-            tls,
-            tls_name,
-            place,
-            access,
-            notices,
-        })
+            return Ok(Self {
+                client,
+                connection: listen(connection, notices.clone()),
+                tls,
+                tls_name,
+                is_encrypted: !matches!(server.tls, Tls::Off),
+                place,
+                access,
+                notices,
+            });
+        }
+
+        Err(refused)
     }
 
     pub fn canceller(&self) -> Canceller {
@@ -249,6 +301,7 @@ impl Postgres {
             token: self.client.cancel_token(),
             tls: self.tls.clone(),
             tls_name: self.tls_name.clone(),
+            is_encrypted: self.is_encrypted,
             place: self.place.clone(),
         }
     }
@@ -283,8 +336,9 @@ impl Postgres {
             Ok(()) => self.statement(sql, sink).await,
             Err(error) => Err(db_error(&error, "")),
         };
-        sink.settle().await;
-        let _ = self.client.batch_execute("ROLLBACK").await;
+        if sink.settle().await {
+            let _ = self.client.batch_execute("ROLLBACK").await;
+        }
 
         result.map(answer)
     }

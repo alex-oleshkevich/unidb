@@ -1020,7 +1020,7 @@ impl QueryTab {
             limits.hold = hold;
         }
         let runtime = cx.global::<Runtime>().clone();
-        let session = self.session.clone();
+        let session = self.session.clone().filter(|it| !it.is_closed());
         let connection = self.connection.clone();
         let login = self.login.clone();
         let access = self.access;
@@ -1105,7 +1105,9 @@ impl QueryTab {
                             end: End::Complete { .. },
                             ..
                         } | RunState::Closed { .. }
-                    ) && number + 1 < this.total;
+                    ) && number + 1 < this.total
+                        // The next one would miss the transaction and the temporary tables
+                        && !session.is_closed();
                     if !goes_on {
                         this.keep(index + 1, window, cx);
                     }

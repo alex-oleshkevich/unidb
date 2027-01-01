@@ -399,14 +399,16 @@ impl Sink {
     }
 
     // To be called once the statement has ended and before anything else is sent: a cancel that is
-    // still on its way would hit that
-    pub async fn settle(&mut self) {
+    // still on its way would hit that. False when one of them stays on its way
+    pub async fn settle(&mut self) -> bool {
         self.over.send_replace(true);
         if let Some(watcher) = self.watcher.take() {
             self.stopping = watcher.await.unwrap_or_default();
         }
         // Nothing is left to cancel, so what is still sent does not wait for it
         self.cancel_sent.send_replace(true);
+
+        !self.stopping.is_unanswered
     }
 
     // Cancelled, and nobody is left to read the rest

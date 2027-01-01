@@ -14,7 +14,7 @@ use super::bridge::Bridge;
 use super::run::{Answer, Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
 use super::{
     Access, CANCEL_TIMEOUT, Cancel, DbError, Engine, KEEPALIVE_AFTER, MAX_RESULT_LONG_BYTES,
-    PING_TIMEOUT, Password, Server, Tls, first_word, only_reads, tls, unless_over,
+    PING_TIMEOUT, Password, Server, Tls, first_word, only_reads, tls,
 };
 use crate::split::{Scan, Token};
 
@@ -22,6 +22,7 @@ const BINARY_CHARSET: u16 = 63;
 
 pub struct MySql {
     conn: Conn,
+    server_id: String,
     access: Access,
     bridge: Option<Arc<Bridge>>,
 }
@@ -29,6 +30,7 @@ pub struct MySql {
 pub struct Canceller {
     opts: Opts,
     thread_id: u32,
+    server_id: String,
     // Its port is in the options
     bridge: Option<Arc<Bridge>>,
 }
@@ -91,8 +93,20 @@ impl Canceller {
             let _bridge = bridge;
             timeout(CANCEL_TIMEOUT, Conn::new(opts)).await.ok()?.ok()
         });
-        let signed_in = async { sign_in.await.ok().flatten() };
-        let Some(mut conn) = unless_over(over, signed_in).await else {
+        let conn = async {
+            let mut conn = sign_in.await.ok()??;
+            let server_id = timeout(CANCEL_TIMEOUT, server_id(&mut conn))
+                .await
+                .ok()?
+                .ok()?;
+            (server_id == self.server_id).then_some(conn)
+        };
+        let conn = tokio::select! {
+            biased;
+            _ = over.wait_for(|is_over| *is_over) => None,
+            conn = conn => conn,
+        };
+        let Some(mut conn) = conn else {
             return Cancel::NotSent;
         };
 
@@ -102,6 +116,19 @@ impl Canceller {
             Ok(Err(Error::Server(_))) => Cancel::NotSent,
             Ok(Err(_)) | Err(_) => Cancel::Unanswered,
         }
+    }
+}
+
+// One name or one balancer can stand for several servers, and each has its own thread 812
+async fn server_id(conn: &mut Conn) -> Result<String, Error> {
+    let id = conn
+        .query_first("SELECT HEX(CONCAT_WS('/', @@hostname, @@port, @@server_id, @@datadir))")
+        .await;
+
+    match id {
+        // What only speaks the protocol may not know all of them
+        Err(Error::Server(_)) => Ok(String::new()),
+        id => id.map(Option::unwrap_or_default),
     }
 }
 
@@ -141,10 +168,14 @@ impl MySql {
             .tcp_keepalive(Some(KEEPALIVE_AFTER))
             .ssl_opts(ssl);
 
-        let conn = Conn::new(opts).await.map_err(|error| db_error(error, ""))?;
+        let mut conn = Conn::new(opts).await.map_err(|error| db_error(error, ""))?;
+        let server_id = server_id(&mut conn)
+            .await
+            .map_err(|error| db_error(error, ""))?;
 
         Ok(Self {
             conn,
+            server_id,
             access,
             bridge,
         })
@@ -154,6 +185,7 @@ impl MySql {
         Canceller {
             opts: self.conn.opts().clone(),
             thread_id: self.conn.id(),
+            server_id: self.server_id.clone(),
             bridge: self.bridge.clone(),
         }
     }
@@ -165,11 +197,11 @@ impl MySql {
     pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
         let is_mariadb = self.conn.server_version().0 >= 10;
         let mut result = self.statement(sql, sink).await;
-        sink.settle().await;
+        let may_send = sink.settle().await;
         // A statement killed at the limit warns only about being killed
         let was_killed = sink.stopped() && (self.access == Access::ReadOnly || only_reads(sql));
         let warned = self.conn.get_warnings();
-        if result.is_ok() && !was_killed && warned > 0 {
+        if may_send && result.is_ok() && !was_killed && warned > 0 {
             // SHOW WARNINGS would change what the next statement sees, as in ROW_COUNT()
             let messages = if sink.is_closed() {
                 let noun = if warned == 1 { "warning" } else { "warnings" };

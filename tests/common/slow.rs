@@ -17,9 +17,17 @@ pub struct SlowWay {
     traffic: Arc<Traffic>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Loses {
+    Nothing,
+    Cancels,
+    // All that connections after the first one say, so that they never get as far as a cancel
+    LaterConnections,
+}
+
 struct Traffic {
     delay: Duration,
-    loses_cancels: bool,
+    loses: Loses,
     // What must never be on its way together with a cancel
     watched: &'static [&'static str],
     cancels: AtomicUsize,
@@ -30,18 +38,18 @@ struct Traffic {
 
 impl SlowWay {
     pub async fn to(address: &str, delay: Duration, watched: &'static [&'static str]) -> Self {
-        Self::open(address, delay, watched, false).await
+        Self::open(address, delay, watched, Loses::Nothing).await
     }
 
-    pub async fn that_loses_cancels(address: &str) -> Self {
-        Self::open(address, Duration::ZERO, &[], true).await
+    pub async fn that(address: &str, loses: Loses) -> Self {
+        Self::open(address, Duration::ZERO, &[], loses).await
     }
 
     async fn open(
         address: &str,
         delay: Duration,
         watched: &'static [&'static str],
-        loses_cancels: bool,
+        loses: Loses,
     ) -> Self {
         let start = address.find('@').unwrap() + 1;
         let end = start + address[start..].find('/').unwrap();
@@ -50,7 +58,7 @@ impl SlowWay {
         let own = listener.local_addr().unwrap();
         let traffic = Arc::new(Traffic {
             delay,
-            loses_cancels,
+            loses,
             watched,
             cancels: AtomicUsize::new(0),
             unanswered_cancels: AtomicUsize::new(0),
@@ -60,13 +68,21 @@ impl SlowWay {
         tokio::spawn({
             let traffic = Arc::clone(&traffic);
             async move {
+                let mut is_first = true;
                 while let Ok((client, _)) = listener.accept().await {
+                    let is_silent = !is_first && loses == Loses::LaterConnections;
+                    is_first = false;
                     let server = TcpStream::connect(&server).await.unwrap();
                     let _ = (client.set_nodelay(true), server.set_nodelay(true));
                     let (from_client, to_client) = client.into_split();
                     let (from_server, to_server) = server.into_split();
                     let has_cancel = Arc::new(AtomicBool::new(false));
-                    let up = Arc::clone(&traffic).up(from_client, to_server, has_cancel.clone());
+                    let up = Arc::clone(&traffic).up(
+                        from_client,
+                        to_server,
+                        has_cancel.clone(),
+                        is_silent,
+                    );
                     tokio::spawn(up);
                     let down = Arc::clone(&traffic).down(from_server, to_client, has_cancel);
                     tokio::spawn(down);
@@ -95,8 +111,12 @@ impl Traffic {
         from: OwnedReadHalf,
         to: OwnedWriteHalf,
         has_cancel: Arc<AtomicBool>,
+        is_silent: bool,
     ) {
         let see = |bytes: &[u8]| {
+            if is_silent {
+                return false;
+            }
             let text = String::from_utf8_lossy(bytes);
             if bytes.starts_with(&CANCEL_REQUEST) || text.contains("KILL QUERY") {
                 has_cancel.store(true, Ordering::SeqCst);
@@ -105,7 +125,7 @@ impl Traffic {
                 if self.unanswered_watched.load(Ordering::SeqCst) {
                     self.overlap("a cancel was sent after", &text);
                 }
-                return !self.loses_cancels;
+                return self.loses != Loses::Cancels;
             }
             if self.watched.iter().any(|watched| text.contains(watched)) {
                 self.unanswered_watched.store(true, Ordering::SeqCst);

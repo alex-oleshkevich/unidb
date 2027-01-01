@@ -2,7 +2,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::slow::SlowWay;
+use common::slow::{Loses, SlowWay};
 use common::{all, finish, open, server};
 use futures_util::future::join_all;
 use unidb::db::{Access, End, Limits};
@@ -140,7 +140,8 @@ async fn a_late_cancel_spares_the_next_statement_of_postgres() {
 async fn a_late_cancel_spares_the_next_statement_of_mysql() {
     let address = server(MYSQL);
     let sleeps = "select sleep(60) from information_schema.tables";
-    let rows = "select 1 from information_schema.columns a, information_schema.columns b";
+    let rows = "select 1 from information_schema.collations a, \
+                information_schema.collations b, information_schema.collations c";
     for (address, sql, ends) in [
         (
             format!("{address}?ssl-mode=REQUIRED"),
@@ -200,29 +201,60 @@ async fn one_cancel_adds_no_pause() {
 }
 
 // A cancel that may still come ends the session, for nothing else keeps it from the next statement.
-// GIVEN a way to the server that loses every cancel
-// WHEN a statement of two seconds is stopped
-// THEN it ends with a closed connection and the reason, and the session takes nothing more
+// GIVEN a way to the server that loses every cancel, and a temporary table
+// WHEN an insert of two seconds is stopped
+// THEN it ends with the answer of the server, and a message says that the connection was closed
+// AND the session takes nothing more
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a server"]
 async fn a_cancel_without_an_answer_ends_the_session() {
-    let tries = [(POSTGRES, "select pg_sleep(2)"), (MYSQL, "select sleep(2)")].map(
-        |(variable, sql)| async move {
-            let way = SlowWay::that_loses_cancels(&server(variable)).await;
-            let session = open(&way.address, Access::Write).await;
-            let mut run = session.run(sql, 10);
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            run.cancel();
-            let seen = finish(&mut run).await;
+    let tries = [
+        (POSTGRES, "insert into saved select 1 from pg_sleep(2)"),
+        (MYSQL, "insert into saved values (sleep(2))"),
+    ];
+    join_all(tries.map(|(variable, sql)| async move {
+        let way = SlowWay::that(&server(variable), Loses::Cancels).await;
+        let session = open(&way.address, Access::Write).await;
+        all(&session, "create temporary table saved (n int)").await;
+        let mut run = session.run(sql, 10);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        run.cancel();
+        let seen = finish(&mut run).await;
 
-            assert!(seen.error().connection_lost, "{seen:?}");
-            assert!(
-                seen.error().message.contains("the request to stop"),
-                "{seen:?}"
-            );
-            assert!(!session.is_alive().await);
-            assert_eq!(way.cancels(), 1);
-        },
-    );
-    join_all(tries).await;
+        assert_eq!(seen.end, Some(End::Complete { affected: Some(1) }));
+        let message = seen.messages.last().unwrap();
+        assert!(message.contains("connection was closed"), "{message}");
+        assert!(session.is_closed());
+        assert_eq!(way.cancels(), 1);
+    }))
+    .await;
+}
+
+// A cancel that did not get as far as the server is given up with the statement.
+// GIVEN a way to the server, with and without TLS, where only the first connection is heard
+// WHEN a statement of two seconds is stopped
+// THEN it ends with the answer of the server as soon as that comes, and the session goes on
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_cancel_that_was_not_sent_is_given_up() {
+    let (postgres, mysql) = (server(POSTGRES), server(MYSQL));
+    let tries = [
+        (format!("{postgres}?sslmode=require"), "select pg_sleep(2)"),
+        (mysql.clone(), "do sleep(2)"),
+        (format!("{mysql}?ssl-mode=REQUIRED"), "do sleep(2)"),
+    ];
+    join_all(tries.map(|(address, sql)| async move {
+        let way = SlowWay::that(&address, Loses::LaterConnections).await;
+        let session = open(&way.address, Access::Write).await;
+        let started = Instant::now();
+        let mut run = session.run(sql, 10);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        run.cancel();
+        let seen = finish(&mut run).await;
+
+        assert!(started.elapsed() < Duration::from_secs(6), "{address}");
+        assert!(seen.messages.is_empty(), "{seen:?}");
+        assert_eq!(all(&session, "select 1").await.texts(), [["1"]]);
+    }))
+    .await;
 }
