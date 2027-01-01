@@ -482,13 +482,15 @@ impl Session {
 // a closing runtime drops the watcher before it has said it
 struct Watch {
     canceller: Canceller,
-    over: watch::Sender<bool>,
+    // Never a sender: the watcher ends when the statement's own one is gone
+    over: watch::Receiver<bool>,
     cancel_sent: watch::Sender<bool>,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        if !*self.over.borrow() {
+        let is_over = *self.over.borrow() || self.over.has_changed().is_err();
+        if !is_over {
             self.canceller.interrupt();
         }
         self.cancel_sent.send_replace(true);
@@ -525,7 +527,7 @@ async fn perform(
     let busy = Busy::new();
     let guard = Watch {
         canceller,
-        over: sink.over.clone(),
+        over: sink.over.subscribe(),
         cancel_sent,
     };
     sink.watcher = Some(tokio::spawn(async move {

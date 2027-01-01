@@ -275,3 +275,28 @@ async fn a_cancel_that_was_not_sent_is_given_up() {
     }))
     .await;
 }
+
+// A session that is gone stops asking its server for good.
+// GIVEN a way to the server that loses every cancel, and a statement of a minute on it
+// WHEN the session is closed and has given the statement its time
+// THEN no cancel is sent any more
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_closed_session_stops_sending_cancels() {
+    let tries = [(POSTGRES, "select pg_sleep(60)"), (MYSQL, "do sleep(60)")];
+    join_all(tries.map(|(variable, sql)| async move {
+        let way = SlowWay::that(&server(variable), Loses::Cancels).await;
+        let session = open(&way.address, Access::Write).await;
+        let run = session.run(sql, 10);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop((session, run));
+        // The session gives the statement ten seconds, and a cancel on its way as long again
+        tokio::time::sleep(Duration::from_secs(25)).await;
+        let sent = way.cancels();
+        tokio::time::sleep(Duration::from_secs(15)).await;
+
+        assert!(sent > 0, "{variable}");
+        assert_eq!(way.cancels(), sent, "{variable}");
+    }))
+    .await;
+}
