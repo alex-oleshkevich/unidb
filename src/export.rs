@@ -613,7 +613,7 @@ fn sheet_error(error: XlsxError, row: &str, column: &str) -> anyhow::Error {
 pub fn is_whole(cell: &Cell) -> bool {
     match cell {
         Cell::Null | Cell::Number(_) | Cell::Text(_) => true,
-        Cell::Bytes { head, len } => head.len() == *len,
+        Cell::Bytes { head, len, .. } => head.len() == *len,
         Cell::CutText { .. } => false,
     }
 }

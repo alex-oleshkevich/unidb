@@ -111,6 +111,7 @@ async fn no_format_loses_a_row() {
     let empty = Cell::Bytes {
         head: Vec::new(),
         len: 0,
+        is_text: false,
     };
     let quiet = [
         Cell::Null,
@@ -831,5 +832,87 @@ async fn csv_refuses_a_null_text_it_would_have_to_quote() {
         let error = refused.unwrap_err().to_string();
         assert!(error.contains("NULL text"), "{null_text:?}: {error}");
         assert_eq!(written(of(Format::Json)).await, "[\n{\"note\":null}\n]\n");
+    }
+}
+
+// The type and the bytes of every note, as the database keeps them
+fn stored(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    conn.prepare("select typeof(body), hex(cast(body as blob)) from notes order by rowid")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn encoded(encoding: &str) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(&format!(
+        "pragma encoding = '{encoding}'; create table notes (body)"
+    ))
+    .unwrap();
+
+    conn
+}
+
+// A text that is not UTF-8 is still a text after an SQL export and load.
+// GIVEN SQLite files in UTF-8 and in both kinds of UTF-16, each with texts that are not UTF-8
+// AND one of them with a zero byte, beside a blob of the same bytes
+// WHEN their rows are exported to SQL and the file is loaded into an empty database
+// THEN one in the same encoding keeps every byte and every type
+// AND one in UTF-8 keeps every type, and the bytes as they were read
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_text_stays_a_text_in_sql() {
+    // Latin-1, a zero byte, what SQL and a program that reads a file change, half a surrogate pair
+    let bytes: &[&str] = &["636166E9", "FF00FE", "27FF0D0A5C", "EDA080"];
+    // Halves of a surrogate pair: alone, behind a letter and behind a zero
+    let cases: [(&str, &[&str]); 3] = [
+        ("UTF-8", bytes),
+        ("UTF-16le", &["00D8", "610000D8", "00DC", "000000D8"]),
+        ("UTF-16be", &["D800", "0061D800", "DC00", "0000D800"]),
+    ];
+
+    for (encoding, texts) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("made.db");
+        let made = rusqlite::Connection::open(&path).unwrap();
+        made.execute_batch(&format!(
+            "pragma encoding = '{encoding}'; create table notes (body)"
+        ))
+        .unwrap();
+        for text in texts {
+            let insert = format!("insert into notes values (cast(x'{text}' as text))");
+            made.execute(&insert, []).unwrap();
+        }
+        made.execute(&format!("insert into notes values (x'{}')", texts[0]), [])
+            .unwrap();
+
+        let session = Session::open(Target::Sqlite(path), None, Access::ReadOnly)
+            .await
+            .unwrap();
+        let seen = all(&session, "select body from notes order by rowid").await;
+        let sql = written(export(Options::new(Format::Sql), &["body"], seen.rows)).await;
+
+        let same = encoded(encoding);
+        same.execute_batch(&sql).unwrap();
+        assert_eq!(stored(&same), stored(&made), "{encoding}: {sql}");
+
+        let read: Vec<(String, String)> = made
+            .prepare("select typeof(body), body from notes order by rowid")
+            .unwrap()
+            .query_map([], |row| {
+                let value = row.get_ref(1)?.as_bytes()?;
+                let hex = value.iter().map(|byte| format!("{byte:02X}")).collect();
+                Ok((row.get(0)?, hex))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let utf8 = encoded("UTF-8");
+        utf8.execute_batch(&sql).unwrap();
+        // A blob is the bytes of the file, in whatever encoding
+        let blob = read.len() - 1;
+        assert_eq!(stored(&utf8)[..blob], read[..blob], "{encoding}: {sql}");
+        assert_eq!(stored(&utf8)[blob].0, "blob", "{encoding}: {sql}");
     }
 }

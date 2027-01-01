@@ -217,7 +217,7 @@ impl Helper {
                 b'n' => Cell::Null,
                 b'i' => Cell::Number(self.output.read_i64().await.ok()?.to_string()),
                 b'f' => Cell::Number(format!("{:?}", self.output.read_f64().await.ok()?)),
-                tag @ (b't' | b'b') => {
+                tag @ (b't' | b'x' | b'b') => {
                     let len = usize::try_from(self.output.read_u64().await.ok()?).ok()?;
                     let sent = self.output.read_u32().await.ok()? as usize;
                     if sent > MAX_VALUE_BYTES || sent > len {
@@ -231,10 +231,14 @@ impl Helper {
                     let head = read_exactly(&mut self.output, keep).await?;
                     let mut rest = (&mut self.output).take((sent - keep) as u64);
                     copy(&mut rest, &mut nowhere()).await.ok()?;
-                    if tag == b't' {
-                        text_cell(head, len)
-                    } else {
-                        Cell::Bytes { head, len }
+                    match tag {
+                        b't' => text_cell(head, len),
+                        // The server saw that the part it left out is what is not UTF-8
+                        _ => Cell::Bytes {
+                            head,
+                            len,
+                            is_text: tag == b'x',
+                        },
                     }
                 }
                 _ => return None,
@@ -290,22 +294,24 @@ fn ended_with(said: &str, host: &str) -> DbError {
 }
 
 fn text_cell(mut head: Vec<u8>, len: usize) -> Cell {
+    let broken = |head| Cell::Bytes {
+        head,
+        len,
+        is_text: true,
+    };
     match str::from_utf8(&head) {
         Ok(_) => {}
         // Cut inside a letter
         Err(error) if error.error_len().is_none() && head.len() < len => {
             head.truncate(error.valid_up_to());
         }
-        Err(_) => return Cell::Bytes { head, len },
+        Err(_) => return broken(head),
     }
 
     match String::from_utf8(head) {
         Ok(text) if text.len() == len => Cell::Text(text),
         Ok(head) => Cell::CutText { head, len },
-        Err(error) => Cell::Bytes {
-            head: error.into_bytes(),
-            len,
-        },
+        Err(error) => broken(error.into_bytes()),
     }
 }
 
