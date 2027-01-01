@@ -2400,31 +2400,32 @@ fn a_hidden_panel_comes_back_without_removed_commands(cx: &mut TestAppContext) {
     });
 }
 
-// An error of the history goes once the history is read again.
-// GIVEN the history panel shown with a local.json that cannot be read, and then hidden
-// WHEN the file is repaired to keep 7 days and the panel is shown again
-// THEN the error is gone, and so is the command of 20 days ago
+// A failed read leaves no rows, and its error goes once the history is read again.
+// GIVEN the history panel with a command of 20 days ago, and a local.json that cannot be read
+// WHEN a search is typed
+// THEN there is an error and no command
+// AND once the file is repaired to keep 7 days, the read that Ctrl+Shift+P sets off brings
+// back the later commands alone, without the error
 #[gpui_kit::test]
 fn a_repaired_history_loses_its_error(cx: &mut TestAppContext) {
     let opening = open(SQLITE_FILE, cx);
     let local = Local::at(opening.data.path());
     let file = opening.data.path().join("local.json");
     opening.remember_old_and_new(cx);
-    opening.with(cx, |window, cx| window.click("toggle-history", cx));
     let kept = fs::read(&file).unwrap();
     fs::write(&file, "{").unwrap();
-    opening.with(cx, |window, cx| window.click("toggle-history", cx));
+    opening.type_into("Search history", "select", cx);
     opening.wait_for("error", cx, |window| {
         window.try_find("history-message").is_some()
     });
-    opening.with(cx, |window, cx| window.click("toggle-history", cx));
+    assert!(!opening.sees("select 'old'", cx));
 
     fs::write(&file, kept).unwrap();
     let days = Some(Value::Number(7));
     local
         .update(|state| state.settings.set(Setting::KeepHistory, days))
         .unwrap();
-    opening.with(cx, |window, cx| window.click("toggle-history", cx));
+    opening.press("secondary-shift-p", cx);
 
     opening.wait_for("repaired history", cx, |window| {
         window.try_find("history-message").is_none()

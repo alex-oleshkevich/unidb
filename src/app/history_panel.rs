@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::highlighter::SyntaxHighlighter;
 use gpui_kit::component::input::{InputEvent, InputState, Rope};
@@ -57,7 +58,10 @@ pub struct HistoryPanel {
     list: Entity<TreeState>,
     rows: Rc<Rows>,
     highlighter: Rc<RefCell<SyntaxHighlighter>>,
+    // A write or a Clear that failed
     message: Option<SharedString>,
+    // A read that failed, until one succeeds
+    unread: Option<SharedString>,
     focus: FocusHandle,
     _load: Option<Task<()>>,
     _removals: Task<()>,
@@ -111,6 +115,7 @@ impl HistoryPanel {
             rows: Rc::new(Rows::of(Vec::new())),
             highlighter: Rc::new(RefCell::new(SyntaxHighlighter::new("sql"))),
             message: None,
+            unread: None,
             focus: cx.focus_handle(),
             _load: None,
             _removals: removals,
@@ -198,8 +203,7 @@ impl HistoryPanel {
     }
 
     fn fail(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
-        let message: String = format!("{error:#}").chars().take(MESSAGE_CHARS).collect();
-        self.message = Some(message.into());
+        self.message = Some(told(error));
         cx.notify();
     }
 
@@ -233,11 +237,14 @@ impl HistoryPanel {
         self._load = Some(cx.spawn(async move |this, cx| {
             let rows = work.await;
             this.update(cx, |this, cx| match rows {
-                Ok(rows) => this.fill(rows, cx),
+                Ok(rows) => {
+                    this.unread = None;
+                    this.fill(rows, cx);
+                }
                 // What is on the screen may be deleted already
                 Err(error) => {
+                    this.unread = Some(told(&error));
                     this.fill(Vec::new(), cx);
-                    this.fail(&error, cx);
                 }
             })
             .ok();
@@ -330,7 +337,8 @@ impl Render for HistoryPanel {
         let clear: Button = icon_button("clear-history", Lucide::Trash, false, cx)
             .accessibility_label("Clear")
             .tooltip("Clear")
-            .disabled(is_empty && self.search.read(cx).value().is_empty())
+            // After a failed read nobody knows that there is nothing to clear
+            .disabled(is_empty && self.unread.is_none() && self.search.read(cx).value().is_empty())
             .on_click(cx.listener(|_, _, _, cx| cx.emit(HistoryEvent::Clear)));
 
         v_flex()
@@ -353,7 +361,7 @@ impl Render for HistoryPanel {
                         ),
                 ),
             )
-            .children(self.message.clone().map(|message| {
+            .children(self.message.clone().or(self.unread.clone()).map(|message| {
                 div()
                     .id("history-message")
                     .test_support()
@@ -371,14 +379,17 @@ impl Render for HistoryPanel {
                     .relative()
                     // Stays when it is empty: it can hold the focus
                     .child(self.rows(cx))
-                    .when(is_empty && self.message.is_none(), |place| {
-                        place.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .child(empty_state("No commands", cx)),
-                        )
-                    }),
+                    .when(
+                        is_empty && self.message.is_none() && self.unread.is_none(),
+                        |place| {
+                            place.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .child(empty_state("No commands", cx)),
+                            )
+                        },
+                    ),
             )
     }
 }
@@ -416,6 +427,11 @@ impl Rows {
             })
             .clone()
     }
+}
+
+fn told(error: &anyhow::Error) -> SharedString {
+    let message: String = format!("{error:#}").chars().take(MESSAGE_CHARS).collect();
+    message.into()
 }
 
 pub fn one_line(text: &str) -> String {
