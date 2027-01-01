@@ -94,6 +94,12 @@ impl ValueDialog {
     pub fn new(panel: Entity<ValuePanel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // The panel replaces its text field, also with the caret in it
+        cx.on_focus_lost(window, |this, window, cx| {
+            this.focus.focus(window, cx);
+            window.defer(cx, |window, _| window.refresh());
+        })
+        .detach();
 
         Self { panel, focus }
     }
