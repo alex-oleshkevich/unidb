@@ -232,6 +232,12 @@ impl SettingsWindow {
             this.show_values(window, cx);
         })
         .detach();
+        // The field with the caret can leave the screen, and then no key would reach the window
+        cx.on_focus_lost(window, |this, window, cx| {
+            this.focus.focus(window, cx);
+            window.defer(cx, |window, _| window.refresh());
+        })
+        .detach();
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             !view
