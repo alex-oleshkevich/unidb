@@ -323,9 +323,11 @@ fn a_pipe_does_not_hang_the_reader() {
 // GIVEN a file that says it has 0 bytes and holds more
 // WHEN it is read with a cap of 0 MB
 // THEN it is refused with the cap in the message
-#[cfg(target_os = "linux")]
 #[test]
 fn the_cap_counts_what_was_read() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     let path = Path::new("/proc/self/status");
     assert_eq!(fs::metadata(path).unwrap().len(), 0);
 

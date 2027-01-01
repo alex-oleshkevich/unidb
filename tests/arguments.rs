@@ -21,9 +21,11 @@ fn unidb(home: &Path) -> Command {
 // WHEN unidb starts with --db postgres://ann:made-up-secret@127.0.0.1:1/shop --ssh bastion
 // THEN its arguments are --db - --ssh=bastion
 // AND its environment does not hold the password
-#[cfg(target_os = "linux")]
 #[test]
 fn a_running_program_does_not_show_the_password() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
     use std::time::Duration;
