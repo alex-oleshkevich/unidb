@@ -33,6 +33,7 @@ pub struct MySql {
     server_id: String,
     access: Access,
     bridge: Option<Arc<Bridge>>,
+    may_keep_warnings: bool,
 }
 
 // What a read-only connection asks the server before it sends a statement
@@ -40,6 +41,7 @@ pub struct MySql {
 struct Prepared {
     statement: Option<Statement>,
     warnings: Vec<String>,
+    warned: usize,
 }
 
 pub struct Canceller {
@@ -198,6 +200,7 @@ impl MySql {
             server_id,
             access,
             bridge,
+            may_keep_warnings: false,
         })
     }
 
@@ -224,12 +227,23 @@ impl MySql {
         let may_send = sink.settle().await;
         // A statement killed at the limit warns only about being killed
         let was_killed = sink.stopped() && (self.access == Access::ReadOnly || only_reads(sql));
+        let warned = usize::from(self.conn.get_warnings());
+        self.may_keep_warnings = result.is_err() || prepared.warned > 0 || warned > 0;
         if may_send && result.is_ok() && !was_killed {
-            let warned = usize::from(self.conn.get_warnings());
-            let mut messages = prepared.warnings;
+            // SHOW WARNINGS would change what the next statement sees, as in ROW_COUNT()
+            let is_read = !sink.is_closed() || prepared.warned > 0;
+            let later = if warned > 0 && is_read {
+                self.warnings().await
+            } else {
+                Vec::new()
+            };
+            // A server repeats some of them when the prepared statement runs
+            let mut messages = std::mem::take(&mut prepared.warnings);
+            let before = messages.len();
+            messages.retain(|message| !later.contains(message));
+            let total = prepared.warned - (before - messages.len()) + warned;
+            messages.extend(later);
             if sink.is_closed() {
-                // SHOW WARNINGS would change what the next statement sees, as in ROW_COUNT()
-                let total = messages.len() + warned;
                 let noun = if total == 1 { "warning" } else { "warnings" };
                 messages.clear();
                 if total > 0 {
@@ -237,8 +251,6 @@ impl MySql {
                         "{total} {noun}, not read: another statement follows"
                     ));
                 }
-            } else if warned > 0 {
-                messages.extend(self.warnings().await);
             }
             sink.messages(messages).await;
         }
@@ -290,7 +302,7 @@ impl MySql {
     async fn warnings(&mut self) -> Vec<String> {
         let total = usize::from(self.conn.get_warnings());
         let mut messages = Messages::default();
-        if let Err(error) = self.read_warnings(total, &mut messages).await {
+        if let Err(error) = self.read_warnings(Some(total), &mut messages).await {
             // A server's message can be as long as it likes, so it is not copied whole
             let said = match &error {
                 Error::Server(server) => Cow::Borrowed(server.message.as_str()),
@@ -303,7 +315,11 @@ impl MySql {
     }
 
     // One row at a time, so that no more than one long message is held besides the kept ones
-    async fn read_warnings(&mut self, total: usize, messages: &mut Messages) -> Result<(), Error> {
+    async fn read_warnings(
+        &mut self,
+        total: Option<usize>,
+        messages: &mut Messages,
+    ) -> Result<usize, Error> {
         let mut result = self
             .conn
             .query_iter(format!("SHOW WARNINGS LIMIT {MAX_MESSAGES}"))
@@ -321,14 +337,32 @@ impl MySql {
             messages.push(&[&part(0), " ", &part(1), ": ", &part(2)]);
             read += 1;
         }
+        drop(result);
+
+        let total = match total {
+            Some(total) => total,
+            None if read < MAX_MESSAGES => read,
+            None => {
+                let total: Option<usize> = self.conn.query_first("SHOW COUNT(*) WARNINGS").await?;
+                total.unwrap_or(read)
+            }
+        };
         messages.leave_out(total.saturating_sub(read));
 
-        Ok(())
+        Ok(total)
     }
 
     async fn guard(&mut self, sql: &str, prepared: &mut Prepared) -> Result<(), DbError> {
         // On MariaDB a prepare runs some of the functions, and one of them may write
         self.forbid_writes().await?;
+        // A prepare without a warning leaves the list of the statement before, and few statements
+        // clear it. This one does not change FOUND_ROWS()
+        if self.is_mariadb() && self.may_keep_warnings {
+            self.conn
+                .query_drop("SHOW CREATE TABLE information_schema.engines")
+                .await
+                .map_err(|error| db_error(error, ""))?;
+        }
         // The driver always allows several statements in one text; a prepare on the server does not
         let statement = self.conn.prep(sql).await;
         let statement = statement.map_err(|error| db_error(error, sql))?;
@@ -346,11 +380,11 @@ impl MySql {
             });
         }
 
-        // MySQL does not repeat them when the prepared statement runs. MariaDB does, and after a
-        // prepare without a warning it still tells those of the statement before
-        if is_exact && !self.is_mariadb() {
+        // Running the prepared statement does not repeat all of them
+        if is_exact {
             let mut messages = Messages::default();
-            self.read_warnings(0, &mut messages)
+            prepared.warned = self
+                .read_warnings(None, &mut messages)
                 .await
                 .map_err(|error| db_error(error, ""))?;
             prepared.warnings = messages.take();

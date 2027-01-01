@@ -639,10 +639,15 @@ async fn says_that_a_float_is_rounded() {
 #[ignore = "needs a server"]
 async fn a_float_keeps_the_warnings() {
     let session = open(&server(ADDRESS), Access::ReadOnly).await;
+    // More than are kept
+    let many = format!("select 1{} as ' a'", " && 1".repeat(250));
     for sql in [
         "select 1 && 1, cast('x' as signed)",
         "select round(1.5e0, '1x')",
         "select 1 as ' a'",
+        "select 1 + '2x' as ' a', round(1.5e0, '1x')",
+        "select /*+ SET_VAR(sort_buffer_size=1) */ 1 as ' a'",
+        &many,
     ] {
         let float = format!("{sql}, cast(0.1 as float)");
         for limits in [Limits::of(10), Limits::of(10).closed()] {
