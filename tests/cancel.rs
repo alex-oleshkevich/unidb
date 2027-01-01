@@ -1,0 +1,226 @@
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::slow::SlowWay;
+use common::{all, finish, open, server};
+use futures_util::future::join_all;
+use unidb::db::{Access, End, Limits};
+
+const POSTGRES: &str = "UNIDB_TEST_POSTGRES";
+const MYSQL: &str = "UNIDB_TEST_MYSQL";
+const DELAY: Duration = Duration::from_millis(300);
+const TRIES: u32 = 20;
+
+// A statement, and how the program comes to cancel it
+#[derive(Clone, Copy, Debug)]
+enum Ends {
+    // By the user: the first try after this time, each later one 100 ms after the one before
+    Stop(Duration),
+    Timeout,
+    RowLimit,
+}
+
+// Each try has a session of its own, so they run together
+async fn next_runs_whole(
+    address: &str,
+    sql: &str,
+    ends: Ends,
+    watched: &'static [&'static str],
+    next: (&str, &[&str]),
+) {
+    let tries = (0..TRIES).map(|number| async move {
+        let way = SlowWay::to(address, DELAY, watched).await;
+        let access = match number % 2 {
+            0 => Access::ReadOnly,
+            _ => Access::Write,
+        };
+        let session = open(&way.address, access).await;
+        let limits = match ends {
+            Ends::Stop(_) => Limits::of(10),
+            Ends::Timeout => Limits {
+                timeout: Some(Duration::from_millis(1_000 + 50 * u64::from(number))),
+                ..Limits::of(10)
+            },
+            Ends::RowLimit => Limits::of(10).closed(),
+        };
+
+        let mut run = session.run_page(sql, limits);
+        if let Ends::Stop(first) = ends {
+            tokio::time::sleep(first + Duration::from_millis(100) * number).await;
+            run.cancel();
+        }
+        let seen = finish(&mut run).await;
+        let next_seen = all(&session, next.0).await;
+
+        let what = format!("{number} {access:?} {ends:?} {sql}: {:?}", seen.end);
+        let ended_well = match (ends, &seen.end) {
+            // A statement can also end before the cancel comes
+            (Ends::Stop(_), Some(End::Cancelled | End::Complete { .. })) => true,
+            (Ends::Timeout, Some(End::Failed(error))) => error.timed_out,
+            (Ends::RowLimit, Some(End::Stopped)) => true,
+            _ => false,
+        };
+        let mut wrong = Vec::new();
+        if !ended_well {
+            wrong.push(format!("{what}: a wrong end"));
+        }
+        if next_seen.texts() != [next.1] || !next_seen.is_complete() {
+            wrong.push(format!("{what}: the next one gave {next_seen:?}"));
+        }
+        if seen
+            .messages
+            .iter()
+            .any(|line| line.contains("could not be read"))
+        {
+            wrong.push(format!("{what}: {:?}", seen.messages));
+        }
+        wrong.extend(way.overlaps().iter().map(|it| format!("{what}: {it}")));
+
+        (wrong, way.cancels())
+    });
+    let tries = join_all(tries).await;
+
+    let cancels: usize = tries.iter().map(|(_, cancels)| cancels).sum();
+    let wrong: Vec<_> = tries.into_iter().flat_map(|(wrong, _)| wrong).collect();
+    println!("{ends:?} {sql}: {TRIES} tries, {cancels} cancels seen");
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+// A cancel stops only the statement it was sent for, over a slow way to PostgreSQL.
+// GIVEN a server 300 ms away, with and without TLS
+// WHEN 20 sessions each stop a statement at another moment, by hand, by the timeout and at the
+//      row limit, and send the next one at once
+// THEN every next statement runs to its end
+// AND no next statement and no closing ROLLBACK is sent while a cancel has no answer
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_late_cancel_spares_the_next_statement_of_postgres() {
+    let address = server(POSTGRES);
+    let sleeps = "select pg_sleep(60)";
+    let rows = "select i from generate_series(1, 3000000) i";
+    for (address, sql, ends) in [
+        (
+            format!("{address}?sslmode=require"),
+            sleeps,
+            Ends::Stop(Duration::ZERO),
+        ),
+        (address.clone(), sleeps, Ends::Stop(Duration::ZERO)),
+        (address.clone(), sleeps, Ends::Timeout),
+        (address.clone(), rows, Ends::RowLimit),
+    ] {
+        next_runs_whole(
+            &address,
+            sql,
+            ends,
+            &["ROLLBACK\0", "'next'"],
+            ("select 'next' from pg_sleep(0.5)", &["next"]),
+        )
+        .await;
+    }
+}
+
+// A cancel stops only the statement it was sent for, over a slow way to MySQL.
+// GIVEN a server 300 ms away, with and without TLS
+// WHEN 20 sessions each stop a statement at another moment, by hand, by the timeout and at the
+//      row limit, and send the next one at once
+// AND 20 more stop a statement with a warning when it is about to end
+// THEN every next statement runs to its end, and the warnings are read
+// AND neither of them is sent while a cancel has no answer
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_late_cancel_spares_the_next_statement_of_mysql() {
+    let address = server(MYSQL);
+    let sleeps = "select sleep(60) from information_schema.tables";
+    let rows = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 900) \
+                select a.i from n a, n b, n c";
+    for (address, sql, ends) in [
+        (
+            format!("{address}?ssl-mode=REQUIRED"),
+            sleeps,
+            Ends::Stop(Duration::ZERO),
+        ),
+        (address.clone(), sleeps, Ends::Stop(Duration::ZERO)),
+        (address.clone(), sleeps, Ends::Timeout),
+        (address.clone(), rows, Ends::RowLimit),
+        (
+            address.clone(),
+            "select sleep(2), cast('x' as signed)",
+            Ends::Stop(Duration::ZERO),
+        ),
+    ] {
+        next_runs_whole(
+            &address,
+            sql,
+            ends,
+            &["SHOW WARNINGS", "'next'"],
+            ("select 'next', sleep(0.5)", &["next", "0"]),
+        )
+        .await;
+    }
+}
+
+// Knowing that a cancel has come costs nothing on a near server.
+// GIVEN a local server
+// WHEN a statement is stopped and the next one is sent at once
+// THEN the next one has ended before a cancel would be repeated, 50 ms after Stop
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn one_cancel_adds_no_pause() {
+    for (variable, sleeps) in [
+        (POSTGRES, "select pg_sleep(60)"),
+        (MYSQL, "select sleep(60) from information_schema.tables"),
+    ] {
+        let session = open(&server(variable), Access::Write).await;
+        let mut took = Vec::new();
+        for _ in 0..10 {
+            let mut run = session.run(sleeps, 10);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let stopped = Instant::now();
+            run.cancel();
+            assert_eq!(finish(&mut run).await.end, Some(End::Cancelled));
+            assert_eq!(all(&session, "select 1").await.texts(), [["1"]]);
+            took.push(stopped.elapsed());
+        }
+
+        println!("{variable}: {took:?}");
+        // A busy computer can hold some of them up
+        assert!(
+            took.iter().min().unwrap() < &Duration::from_millis(50),
+            "{took:?}"
+        );
+    }
+}
+
+// A cancel that may still come ends the session, for nothing else keeps it from the next statement.
+// GIVEN a way to the server that loses every cancel
+// WHEN a statement of two seconds is stopped
+// THEN it ends with a closed connection and the reason, and the session takes nothing more
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn a_cancel_without_an_answer_ends_the_session() {
+    let tries = [(POSTGRES, "select pg_sleep(2)"), (MYSQL, "select sleep(2)")].map(
+        |(variable, sql)| async move {
+            let way = SlowWay::that_loses_cancels(&server(variable)).await;
+            let session = open(&way.address, Access::Write).await;
+            let mut run = session.run(sql, 10);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            run.cancel();
+            let seen = finish(&mut run).await;
+
+            assert!(seen.error().connection_lost, "{seen:?}");
+            assert!(
+                seen.error().message.contains("the request to stop"),
+                "{seen:?}"
+            );
+            assert!(!session.is_alive().await);
+            assert_eq!(way.cancels(), 1);
+        },
+    );
+    join_all(tries).await;
+}
