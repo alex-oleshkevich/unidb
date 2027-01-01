@@ -526,6 +526,11 @@ async fn round_trip(engine: Engine, address: &str, create: &str, insert: &str) {
         assert!(seen.is_complete(), "{sql}: {:?}", seen.end);
     }
     let before = all(&writer, "select * from source order by id").await;
+    let mode = (engine == Engine::MySql).then_some("select @@sql_mode");
+    let mode_before = match mode {
+        Some(sql) => Some(all(&writer, sql).await.rows),
+        None => None,
+    };
     let reader = open(address, Access::ReadOnly).await;
 
     let mut export = of_table(
@@ -535,7 +540,6 @@ async fn round_trip(engine: Engine, address: &str, create: &str, insert: &str) {
         reader,
         "select * from source order by id",
     );
-    export.options.counter = (engine == Engine::MySql).then_some(0);
     let script = written(export).await;
     // The program that reads the file would drop the one and end at the other
     assert!(!script.contains(['\r', '\0']), "{script:?}");
@@ -545,6 +549,9 @@ async fn round_trip(engine: Engine, address: &str, create: &str, insert: &str) {
         assert!(seen.is_complete(), "{sql}: {:?}", seen.end);
     }
 
+    if let Some(sql) = mode {
+        assert_eq!(Some(all(&writer, sql).await.rows), mode_before);
+    }
     let after = all(&writer, "select * from copy order by id").await;
     assert!(!before.rows.is_empty());
     assert_eq!(after.rows, before.rows);
@@ -672,5 +679,27 @@ async fn one_row_is_one_object() {
     assert_eq!(
         sql,
         "insert into notes (id) overriding system value values (1);\n"
+    );
+}
+
+// An id of 0 stays 0 in whatever MySQL table takes the SQL of a query result.
+// GIVEN the rows 0 and 1 of a MySQL result, which does not say what counts them
+// WHEN they are written as SQL
+// THEN the inserts keep a 0 as it is, and the session gets its mode back behind them
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_sql_of_a_result_keeps_a_zero() {
+    let rows = vec![vec![number("0")], vec![number("1")]];
+    let mut export = export(Options::new(Format::Sql), &["id"], rows);
+    export.engine = Engine::MySql;
+
+    let sql = written(export).await;
+
+    assert_eq!(
+        sql,
+        "set @unidb_sql_mode = @@sql_mode, \
+         sql_mode = concat_ws(',', nullif(@@sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO');\n\
+         insert into `notes` (`id`) values (0);\n\
+         insert into `notes` (`id`) values (1);\n\
+         set sql_mode = @unidb_sql_mode;\n"
     );
 }
