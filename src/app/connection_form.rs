@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -21,16 +22,18 @@ use secrecy::ExposeSecret as _;
 use super::clipboard::copy as copy_text;
 use super::controls::{form_row, menu_item, normal, segments, small, text_input};
 use super::dialogs::{dialog_foot, dialog_frame, dialog_head};
-use super::query_tab::{file_title, open, tunnel};
+use super::exporter::save_folder;
+use super::query_tab::{CLOCK, abandonable, file_title, open, ssh_lost, tunnel};
+use super::remote_files::{FilesEvent, RemoteFiles};
 use super::{CloseForm, Draft, Place, Runtime, connection_at};
 use crate::completion::quoted;
 use crate::db::{
-    Access, Cell, CertFile, ClientCert, DbError, End, Engine, Event, Password, Server, Session,
-    Target, Tls, TlsMode, names_tls,
+    Access, Cell, CertFile, ClientCert, CopyProgress, DbError, End, Engine, Event, Password,
+    Server, Session, Target, Tls, TlsMode, copy_remote, names_tls, remote_folder,
 };
-use crate::project::{Connection, ConnectionKind, ssh_key};
+use crate::project::{Connection, ConnectionKind, remote_path, ssh_key};
 use crate::secrets::Login;
-use crate::ssh::{Asks, SignIn, Ssh, SshError, Step, Tunnel};
+use crate::ssh::{Asks, Link, SignIn, Ssh, SshError, Step, Tunnel};
 
 const WIDTH: f32 = 680.;
 const MESSAGE_CHARS: usize = 300;
@@ -86,6 +89,7 @@ enum Check {
     Failed(String),
     // Through SSH: the host key, the sign in and the database, up to the one that failed
     Steps(Vec<StepLine>),
+    Copying(CopyProgress),
 }
 
 struct StepLine {
@@ -170,6 +174,14 @@ pub struct ConnectionForm {
     filled_files: [String; 3],
     inputs: Inputs,
     check: Check,
+    // The last test has found no python3 on the server
+    is_copy_only: bool,
+    // The SSH host, user and jump host that the secret in the form is for, and no others get it
+    secret_place: [SharedString; 3],
+    // The way to the server of a file, kept while the form is open: nobody signs in twice
+    file_link: Option<(Ssh, Option<Password>, Link)>,
+    files: Option<Entity<RemoteFiles>>,
+    _listing: Option<Task<()>>,
     scroll: ScrollHandle,
     rows: Vec<FocusHandle>,
     focus: FocusHandle,
@@ -220,6 +232,20 @@ impl ConnectionForm {
             })
             .detach();
         }
+        for input in [&inputs.ssh_host, &inputs.ssh_user, &inputs.ssh_jump] {
+            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.forget_strange_secret(window, cx);
+                }
+            })
+            .detach();
+        }
+        cx.subscribe(&inputs.ssh_secret, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.secret_place = this.ssh_place(cx);
+            }
+        })
+        .detach();
         for input in inputs.of_target() {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -299,6 +325,11 @@ impl ConnectionForm {
             filled_files: Default::default(),
             inputs,
             check: Check::None,
+            is_copy_only: false,
+            secret_place: Default::default(),
+            file_link: None,
+            files: None,
+            _listing: None,
             scroll: ScrollHandle::new(),
             rows,
             focus: cx.focus_handle(),
@@ -339,6 +370,7 @@ impl ConnectionForm {
         if self.sign_in != SignInKind::Agent {
             let secret = secret.map_or("", |secret| secret.expose_secret());
             set(&self.inputs.ssh_secret, secret, window, cx);
+            self.secret_place = self.ssh_place(cx);
         }
     }
 
@@ -443,13 +475,13 @@ impl ConnectionForm {
         self.follow_host(cx);
     }
 
-    // A file has no host and counts as local
+    // A file has no host, and without SSH it counts as local
     fn place(&self, cx: &App) -> Place {
-        if self.engine == Engine::Sqlite {
-            return Place::default();
-        }
-
-        let host = self.inputs.host.read(cx).value();
+        let host = if self.engine == Engine::Sqlite {
+            SharedString::default()
+        } else {
+            self.inputs.host.read(cx).value()
+        };
         Place::new(host.trim(), self.ssh_name(cx).as_deref())
     }
 
@@ -471,6 +503,11 @@ impl ConnectionForm {
 
     // A test of the old values must not answer for the new ones
     fn reset_check(&mut self) {
+        self.is_copy_only = false;
+        // A copy goes on with what it has started with
+        if matches!(self.check, Check::Copying(_)) {
+            return;
+        }
         self.check = Check::None;
         self._task = None;
     }
@@ -485,10 +522,12 @@ impl ConnectionForm {
         };
 
         let target = if self.engine == Engine::Sqlite {
-            Target::Sqlite(
-                self.root
-                    .join(required(&self.inputs.path, "Choose a file")?),
-            )
+            let path = required(&self.inputs.path, "Choose a file")?;
+            Target::Sqlite(if self.is_through_ssh {
+                remote_path(Path::new(&path)).map_err(|error| error.to_string())?
+            } else {
+                self.root.join(path)
+            })
         } else {
             let file = |input| {
                 Some(text(input))
@@ -536,35 +575,70 @@ impl ConnectionForm {
             }
         };
 
-        let ssh = if self.engine == Engine::Sqlite || !self.is_through_ssh {
-            None
-        } else {
-            let sign_in = match self.sign_in {
-                SignInKind::Agent => SignIn::Agent,
-                SignInKind::Password => SignIn::Password,
-                SignInKind::Key => {
-                    let path = required(&self.inputs.ssh_key, "Choose the SSH key")?;
-                    SignIn::Key(ssh_key(Path::new(&path), &self.root))
-                }
-            };
-            let user = text(&self.inputs.ssh_user);
-            let jump = text(&self.inputs.ssh_jump);
-            let ssh = Ssh::new(
-                &required(&self.inputs.ssh_host, "Enter an SSH host")?,
-                Some(user.as_str()).filter(|user| !user.is_empty()),
-                Some(jump.as_str()).filter(|jump| !jump.is_empty()),
-                sign_in,
-            );
-            Some(ssh.map_err(|error| error.to_string())?)
-        };
-
         Ok(Connection {
             connection_id: self.connection_id.clone(),
             name: required(&self.inputs.name, "Enter a name")?,
             kind: self.draft.kind,
             target,
-            ssh,
+            ssh: self.is_through_ssh.then(|| self.ssh(cx)).transpose()?,
         })
+    }
+
+    fn ssh(&self, cx: &App) -> Result<Ssh, String> {
+        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        let required = |input, message| {
+            Some(text(input))
+                .filter(|text| !text.is_empty())
+                .ok_or(message)
+        };
+
+        let sign_in = match self.sign_in {
+            SignInKind::Agent => SignIn::Agent,
+            SignInKind::Password => SignIn::Password,
+            SignInKind::Key => {
+                let path = required(&self.inputs.ssh_key, "Choose the SSH key")?;
+                SignIn::Key(ssh_key(Path::new(&path), &self.root))
+            }
+        };
+        let user = text(&self.inputs.ssh_user);
+        let jump = text(&self.inputs.ssh_jump);
+        let ssh = Ssh::new(
+            &required(&self.inputs.ssh_host, "Enter an SSH host")?,
+            Some(user.as_str()).filter(|user| !user.is_empty()),
+            Some(jump.as_str()).filter(|jump| !jump.is_empty()),
+            sign_in,
+        );
+
+        ssh.map_err(|error| error.to_string())
+    }
+
+    fn is_remote_file(&self) -> bool {
+        self.engine == Engine::Sqlite && self.is_through_ssh
+    }
+
+    fn file_link(&mut self, ssh: &Ssh, cx: &App) -> Link {
+        let secret = self.ssh_secret(cx);
+        fn text(secret: &Option<Password>) -> Option<&str> {
+            secret.as_ref().map(|secret| secret.expose_secret())
+        }
+        if let Some((before, before_secret, link)) = &self.file_link
+            && before == ssh
+            && text(before_secret) == text(&secret)
+        {
+            link.retry();
+            return link.clone();
+        }
+
+        let about = file_title(Path::new(self.inputs.path.read(cx).value().as_ref()));
+        let about = if about.is_empty() {
+            ssh.host()
+        } else {
+            about.to_string()
+        };
+        let link = Link::new(ssh.clone(), about, secret.clone(), Some(self.asks.clone()));
+        self.file_link = Some((ssh.clone(), secret, link.clone()));
+
+        link
     }
 
     fn password(&self, cx: &App) -> Option<Password> {
@@ -573,11 +647,24 @@ impl ConnectionForm {
             .then(|| Password::from(password.to_string()))
     }
 
+    fn ssh_place(&self, cx: &App) -> [SharedString; 3] {
+        let inputs = &self.inputs;
+
+        [&inputs.ssh_host, &inputs.ssh_user, &inputs.ssh_jump].map(|input| input.read(cx).value())
+    }
+
+    fn forget_strange_secret(&mut self, window: &mut Window, cx: &mut App) {
+        if self.secret_place != self.ssh_place(cx) {
+            self.secret_place = self.ssh_place(cx);
+            set(&self.inputs.ssh_secret, "", window, cx);
+        }
+    }
+
     fn ssh_secret(&self, cx: &App) -> Option<Password> {
         let secret = self.inputs.ssh_secret.read(cx).value();
         let is_used = self.is_through_ssh
-            && self.engine != Engine::Sqlite
-            && self.sign_in != SignInKind::Agent;
+            && self.sign_in != SignInKind::Agent
+            && self.secret_place == self.ssh_place(cx);
 
         (is_used && !secret.is_empty()).then(|| Password::from(secret.to_string()))
     }
@@ -602,7 +689,14 @@ impl ConnectionForm {
             return;
         };
 
+        self.is_copy_only = false;
         self.check = Check::Running;
+        let link = connection
+            .ssh
+            .as_ref()
+            .filter(|_| self.is_remote_file())
+            .cloned()
+            .map(|ssh| self.file_link(&ssh, cx));
         let password = self.password(cx);
         let ssh_secret = self.ssh_secret(cx);
         let asks = Some(self.asks.clone());
@@ -615,7 +709,10 @@ impl ConnectionForm {
                 })
                 .await;
             // The account holds the hashes
-            let login = Login::through(&connection, password, ssh_secret, asks);
+            let mut login = Login::through(&connection, password, ssh_secret, asks);
+            if link.is_some() {
+                login.link = link;
+            }
             let mut steps = Vec::new();
             if let (Some(ssh), Some(link)) = (&connection.ssh, &login.link) {
                 match tunnel(&runtime, link.clone()).await {
@@ -648,6 +745,7 @@ impl ConnectionForm {
                     }
                     Err(error) if steps.is_empty() => return this.fail(error.message, cx),
                     Err(error) => {
+                        this.is_copy_only = error.is_copy_only();
                         steps.push(StepLine::failed(&error.message));
                         Check::Steps(steps)
                     }
@@ -657,6 +755,157 @@ impl ConnectionForm {
             .ok();
         }));
         cx.notify();
+    }
+
+    fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ssh = match self.ssh(cx) {
+            Ok(ssh) => ssh,
+            Err(message) => return self.fail(message, cx),
+        };
+
+        self.reset_check();
+        let files = cx.new(|cx| RemoteFiles::new(ssh.host(), window, cx));
+        cx.subscribe_in(
+            &files,
+            window,
+            move |this, _, event, window, cx| match event {
+                FilesEvent::Folder(path) => this.list(&ssh, path.clone(), window, cx),
+                FilesEvent::File(path) => {
+                    set(&this.inputs.path, path, window, cx);
+                    let name = file_title(Path::new(path)).to_string();
+                    this.suggest_name(name, window, cx);
+                    this.close_files(window, cx);
+                }
+                FilesEvent::Closed => this.close_files(window, cx),
+            },
+        )
+        .detach();
+        self.files = Some(files);
+
+        // Beside the file that is named already
+        let path = self.inputs.path.read(cx).value();
+        let folder = path.trim().rsplit_once('/');
+        let folder = folder.map(|(folder, _)| format!("{folder}/"));
+        let folder = folder.filter(|folder| folder.starts_with(['/', '~']));
+        if let Ok(ssh) = self.ssh(cx) {
+            self.list(&ssh, folder.unwrap_or_default(), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.files = None;
+        self._listing = None;
+        self.inputs
+            .path
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn list(&mut self, ssh: &Ssh, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let runtime = cx.global::<Runtime>().clone();
+        let link = self.file_link(ssh, cx);
+        self._listing = Some(cx.spawn_in(window, async move |this, cx| {
+            let listed = match tunnel(&runtime, link).await {
+                Ok(tunnel) => {
+                    let listing = async move { remote_folder(&tunnel, &path).await };
+                    abandonable(&runtime, listing).await
+                }
+                Err(error) => Some(Err(ssh_lost(error))),
+            };
+            let listed = listed.unwrap_or_else(|| Err(DbError::default()));
+            this.update_in(cx, |this, window, cx| {
+                if let Some(files) = &this.files {
+                    files.update(cx, |files, cx| {
+                        files.show(listed.map_err(|error| error.message), window, cx);
+                    });
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let Some(connection) = self.checked(cx) else {
+            return;
+        };
+        let (Some(ssh), Target::Sqlite(path)) = (connection.ssh, connection.target) else {
+            return;
+        };
+
+        let link = self.file_link(&ssh, cx);
+        let runtime = cx.global::<Runtime>().clone();
+        let folder = save_folder(cx);
+        let name = format!("{} copy", connection.name);
+        let before = std::mem::replace(&mut self.check, Check::Copying(CopyProgress::default()));
+        cx.notify();
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let folder = folder.await.unwrap_or_default();
+            let file = copy_name(&path);
+            let answer = cx.update(|cx| cx.prompt_for_new_path(&folder, Some(&file)));
+            let to = match answer.await {
+                Ok(Ok(Some(to))) => to,
+                Ok(Err(error)) => {
+                    this.update(cx, |this, cx| this.fail(format!("{error:#}"), cx))
+                        .ok();
+                    return;
+                }
+                Ok(Ok(None)) | Err(_) => {
+                    this.update(cx, |this, cx| {
+                        // It tells why the file can not be opened
+                        this.check = if this.is_copy_only {
+                            before
+                        } else {
+                            Check::None
+                        };
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+
+            let progress = tokio::sync::watch::Sender::new(CopyProgress::default());
+            let seen = progress.subscribe();
+            let place = to.clone();
+            let copying = async {
+                let tunnel = tunnel(&runtime, link).await.map_err(ssh_lost)?;
+                let work = async move { copy_remote(&tunnel, &path, &place, &progress).await };
+                abandonable(&runtime, work)
+                    .await
+                    .unwrap_or_else(|| Err(DbError::default()))
+            };
+            let mut copying = std::pin::pin!(copying);
+            let copied = loop {
+                let shown = this.update(cx, |this, cx| {
+                    this.check = Check::Copying(*seen.borrow());
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+                tokio::select! {
+                    copied = &mut copying => break copied,
+                    () = cx.background_executor().timer(CLOCK) => {}
+                }
+            };
+            this.update(cx, |this, cx| match copied {
+                Ok(()) => cx.emit(FormEvent::Save {
+                    connection: Box::new(Connection {
+                        connection_id: uuid::Uuid::new_v4().to_string(),
+                        name,
+                        kind: ConnectionKind::Local,
+                        target: Target::Sqlite(to),
+                        ssh: None,
+                    }),
+                    password: None,
+                    ssh_secret: None,
+                    access: Access::Write,
+                }),
+                Err(error) => this.fail(error.message, cx),
+            })
+            .ok();
+        }));
     }
 
     pub fn focus_password(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -751,7 +1000,11 @@ impl ConnectionForm {
                     .label("Choose…")
                     .accessibility_label(format!("Choose {label}"))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose_file(input.clone(), window, cx);
+                        if input == this.inputs.path && this.is_through_ssh {
+                            this.browse(window, cx);
+                        } else {
+                            this.choose_file(input.clone(), window, cx);
+                        }
                     })),
             );
 
@@ -809,6 +1062,17 @@ impl ConnectionForm {
         ];
 
         if self.engine == Engine::Sqlite {
+            let place = segments(
+                "place",
+                ["This computer", "Through SSH"],
+                usize::from(self.is_through_ssh),
+                cx,
+                |this: &mut Self, index, _, cx| this.go_through_ssh(index == 1, cx),
+            );
+            fields.push(form_row("Where", place, cx));
+            if self.is_through_ssh {
+                fields.push(form_row("Host", self.ssh_host_input(cx), cx));
+            }
             fields.push(self.file_row("File", "choose-file", &self.inputs.path, cx));
         } else {
             let host = h_flex()
@@ -865,6 +1129,12 @@ impl ConnectionForm {
         fields
     }
 
+    fn go_through_ssh(&mut self, is_on: bool, cx: &mut Context<Self>) {
+        self.is_through_ssh = is_on;
+        self.reset_check();
+        self.follow_host(cx);
+    }
+
     fn ssh_fields(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let palette = *cx.global::<Palette>();
         let switch = Switch::new("through-ssh")
@@ -872,9 +1142,7 @@ impl ConnectionForm {
             .checked(self.is_through_ssh)
             .accessibility_label("Through SSH")
             .on_click(cx.listener(|this, is_on: &bool, _, cx| {
-                this.is_through_ssh = *is_on;
-                this.reset_check();
-                this.follow_host(cx);
+                this.go_through_ssh(*is_on, cx);
             }));
         let mut fields = vec![form_row("Through SSH", h_flex().child(switch), cx)];
         if !self.is_through_ssh {
@@ -948,6 +1216,7 @@ impl ConnectionForm {
                     menu.item(menu_item(host).on_click(move |_, window, cx| {
                         form.update(cx, |form, cx| {
                             set(&form.inputs.ssh_host, &name, window, cx);
+                            form.forget_strange_secret(window, cx);
                             form.reset_check();
                             form.follow_host(cx);
                         })
@@ -1056,36 +1325,43 @@ impl ConnectionForm {
 
 impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(files) = &self.files {
+            return files.clone().into_any_element();
+        }
+
         let palette = *cx.global::<Palette>();
         let (message, color) = match &self.check {
             Check::None | Check::Steps(_) => (String::new(), palette.muted),
             Check::Running => ("Connecting…".to_string(), palette.muted),
             Check::Passed { version, millis } => (format!("{version}, {millis} ms"), palette.add),
             Check::Failed(message) => (message.clone(), palette.error),
+            Check::Copying(progress) => (copied(*progress), palette.muted),
         };
-        let is_running = matches!(self.check, Check::Running);
-        let is_server = self.engine != Engine::Sqlite;
-        let fields = if is_server && self.page == Page::Ssh {
+        let is_copying = matches!(self.check, Check::Copying(_));
+        let is_running = is_copying || matches!(self.check, Check::Running);
+        let fields = if self.page == Page::Ssh {
             self.ssh_fields(cx)
         } else {
             self.fields(cx)
         };
-        let head = if is_server {
-            let selected = usize::from(self.page == Page::Ssh);
-            segments(
-                "page",
-                ["Connection", "SSH"],
-                selected,
-                cx,
-                |this: &mut Self, index, _, cx| {
-                    this.page = [Page::Connection, Page::Ssh][index];
-                    cx.notify();
-                },
-            )
-            .into_any_element()
-        } else {
-            "Connection".into_any_element()
-        };
+        let head = segments(
+            "page",
+            ["Connection", "SSH"],
+            usize::from(self.page == Page::Ssh),
+            cx,
+            |this: &mut Self, index, _, cx| {
+                this.page = [Page::Connection, Page::Ssh][index];
+                cx.notify();
+            },
+        );
+        let copy = self.is_remote_file().then(|| {
+            normal(Button::new("copy-file"))
+                .ghost()
+                .icon(Lucide::Download)
+                .label("Download a copy")
+                .disabled(is_running)
+                .on_click(cx.listener(|this, _, _, cx| this.copy(cx)))
+        });
         let rows = fields
             .into_iter()
             .zip(&self.rows)
@@ -1136,6 +1412,7 @@ impl Render for ConnectionForm {
                             .text_color(color)
                             .when(!message.is_empty(), |text| text.child(message)),
                     )
+                    .children(copy)
                     .child(
                         normal(Button::new("cancel"))
                             .ghost()
@@ -1146,6 +1423,7 @@ impl Render for ConnectionForm {
                         normal(Button::new("save"))
                             .primary()
                             .label("Save and connect")
+                            .disabled(self.is_copy_only || is_copying)
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),
             );
@@ -1156,7 +1434,28 @@ impl Render for ConnectionForm {
             .h(px(MAX_HEIGHT))
             .max_h_full()
             .child(dialog)
+            .into_any_element()
     }
+}
+
+fn copied(progress: CopyProgress) -> String {
+    let megabytes = |bytes: u64| format!("{:.1} MB", bytes as f64 / 1_000_000.);
+    match progress {
+        CopyProgress { done: 0, .. } => "Copying…".to_string(),
+        CopyProgress {
+            done,
+            total: Some(total),
+        } => format!("{} of {}", megabytes(done), megabytes(total)),
+        CopyProgress { done, .. } => megabytes(done),
+    }
+}
+
+fn copy_name(path: &Path) -> String {
+    let part = |part: Option<&std::ffi::OsStr>| part.map(|it| it.to_string_lossy().into_owned());
+    let stem = part(path.file_stem()).unwrap_or_default();
+    let end = part(path.extension()).map_or_else(String::new, |end| format!(".{end}"));
+
+    format!("{stem} copy{end}")
 }
 
 fn passed_steps(ssh: &Ssh, tunnel: &Tunnel) -> Vec<StepLine> {

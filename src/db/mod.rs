@@ -1,18 +1,22 @@
 mod bridge;
+mod copy;
 mod mysql;
 mod postgres;
+mod remote;
 mod run;
 mod sqlite;
 mod target;
 mod tls;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{LazyLock, Once};
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub use copy::{CopyProgress, copy_remote};
+pub use remote::{RemoteFile, RemoteFolder, remote_folder};
 pub use run::{Cell, Column, Control, End, Event, Limits, LongValues, Row, Run};
 pub use target::{
     Access, Engine, Password, Server, Target, TargetError, Tls, TlsMode, is_local_host, names_tls,
@@ -149,12 +153,14 @@ enum Db {
     Postgres(postgres::Postgres),
     MySql(mysql::MySql),
     Sqlite(sqlite::Sqlite),
+    Remote(remote::Remote),
 }
 
 enum Canceller {
     Postgres(postgres::Canceller),
     MySql(mysql::Canceller),
     Sqlite(sqlite::Canceller),
+    Remote(remote::Canceller),
 }
 
 impl Db {
@@ -163,8 +169,15 @@ impl Db {
         password: Option<&Password>,
         access: Access,
         schema: Option<&str>,
-        socket: Option<&Path>,
+        way: &Way,
     ) -> Result<Self, DbError> {
+        if let (Target::Sqlite(path), Some(tunnel)) = (target, &way.tunnel) {
+            let remote = remote::Remote::open(tunnel, path, access).await;
+            return remote.map(Self::Remote);
+        }
+
+        let socket = way.socket().await?;
+        let socket = socket.as_deref();
         match target {
             Target::Postgres(server) => {
                 postgres::Postgres::open(server, password, access, schema, socket)
@@ -183,6 +196,7 @@ impl Db {
             Self::Postgres(db) => Canceller::Postgres(db.canceller()),
             Self::MySql(db) => Canceller::MySql(db.canceller()),
             Self::Sqlite(db) => Canceller::Sqlite(db.canceller()),
+            Self::Remote(db) => Canceller::Remote(db.canceller()),
         }
     }
 
@@ -191,6 +205,7 @@ impl Db {
             Self::Postgres(db) => !db.is_closed(),
             Self::MySql(db) => idle < PING_AFTER || db.answers().await,
             Self::Sqlite(_) => true,
+            Self::Remote(db) => idle < PING_AFTER || db.answers().await,
         }
     }
 
@@ -199,6 +214,7 @@ impl Db {
             Self::Postgres(db) => db.run(sql, sink).await,
             Self::MySql(db) => db.run(sql, sink).await,
             Self::Sqlite(db) => db.run(sql, sink),
+            Self::Remote(db) => db.run(sql, sink).await,
         }
     }
 }
@@ -213,6 +229,10 @@ impl Canceller {
                 canceller.cancel();
                 true
             }
+            Self::Remote(canceller) => {
+                canceller.cancel();
+                true
+            }
         }
     }
 }
@@ -220,32 +240,28 @@ impl Canceller {
 // How a session gets to its server
 struct Way {
     tunnel: Option<Tunnel>,
-    host: String,
-    port: u16,
+    // None for a file on the server
+    place: Option<(String, u16)>,
     // What `ssh` had been refused before this session
     refusals: u64,
 }
 
 impl Way {
     fn new(target: &Target, tunnel: Option<Tunnel>) -> Self {
-        let (host, port) = target
-            .server()
-            .map(|server| (server.host.clone(), server.port))
-            .unwrap_or_default();
-
         Self {
             refusals: tunnel.as_ref().map_or(0, Tunnel::refusals),
             tunnel,
-            host,
-            port,
+            place: target
+                .server()
+                .map(|server| (server.host.clone(), server.port)),
         }
     }
 
     async fn socket(&self) -> Result<Option<PathBuf>, DbError> {
-        match &self.tunnel {
+        match self.tunnel.as_ref().zip(self.place.as_ref()) {
             None => Ok(None),
-            Some(tunnel) => tunnel
-                .forward(&self.host, self.port)
+            Some((tunnel, (host, port))) => tunnel
+                .forward(host, *port)
                 .await
                 .map(Some)
                 .map_err(|error| DbError::lost(error.text)),
@@ -264,8 +280,9 @@ impl Way {
             return error;
         };
 
-        let place = format!("{}:{}", self.host, self.port);
-        match tunnel.reason(self.refusals, &place).await {
+        let place = self.place.as_ref();
+        let place = place.map(|(host, port)| format!("{host}:{port}"));
+        match tunnel.reason(self.refusals, place.as_deref()).await {
             Some(message) => DbError { message, ..error },
             None => error,
         }
@@ -318,17 +335,7 @@ impl Session {
         tokio::spawn(async move {
             // Kept to the end of the session: a cancel goes through it too
             let way = Way::new(&target, tunnel);
-            let open = async {
-                let socket = way.socket().await?;
-                Db::open(
-                    &target,
-                    password.as_ref(),
-                    access,
-                    schema.as_deref(),
-                    socket.as_deref(),
-                )
-                .await
-            };
+            let open = Db::open(&target, password.as_ref(), access, schema.as_deref(), &way);
             let opening = tokio::select! {
                 () = leaving.wait() => return,
                 opening = tokio::time::timeout(CONNECT_TIMEOUT, open) => opening,

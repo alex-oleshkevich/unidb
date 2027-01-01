@@ -89,6 +89,25 @@ fn a_remote_address_starts_read_only() {
     }
 }
 
+// A file on a server is no local file.
+// GIVEN a path and an SSH host
+// WHEN it is opened
+// THEN the path is not looked for here, and the connection is production and read-only
+// AND a path without a start is refused
+#[test]
+fn a_file_through_ssh_starts_read_only() {
+    let opened = Opened::quick("/srv/no such/till.db", Some("gate")).unwrap();
+    let connection = &opened.connections[0];
+    assert_eq!(
+        connection.target,
+        Target::Sqlite("/srv/no such/till.db".into())
+    );
+    assert!(connection.ssh.is_some());
+    assert_eq!(connection.kind, ConnectionKind::Production);
+
+    assert!(Opened::quick("till.db", Some("gate")).is_err());
+}
+
 // The scratchpad of a database is found again by its address, and by nothing else.
 // GIVEN an address opened with a password
 // WHEN it is opened again without one, and then with another database

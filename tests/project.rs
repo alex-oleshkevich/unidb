@@ -1,11 +1,12 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use unidb::db::{Access, CertFile, ClientCert, Server, Target, Tls};
 use unidb::files::OnDisk;
 use unidb::project::{
     Connection, ConnectionKind, NewestFile, Project, described, query_texts, save_query,
 };
+use unidb::ssh::{SignIn, Ssh};
 
 const FILE: &str = r#"# shared with the team
 [[connections]]
@@ -486,4 +487,55 @@ fn the_same_text_is_saved_twice() {
     }
 
     assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+}
+
+// A file on a server keeps its path, whatever the folders of this computer are.
+// GIVEN connections to files behind an SSH host, one of them at a path inside the project
+// WHEN they are saved and the project is opened again
+// THEN each path is as it was, and in the file as it was typed
+#[test]
+fn a_file_on_a_server_keeps_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let inside = dir.path().join("till.db");
+    let mut project = Project::open(dir.path()).unwrap();
+
+    for path in [
+        Path::new("/srv/it's a \"shop\".db"),
+        Path::new("~/till.db"),
+        &inside,
+    ] {
+        let connection = Connection {
+            target: Target::Sqlite(path.into()),
+            ssh: Some(Ssh::new("gate", None, None, SignIn::Agent).unwrap()),
+            ..shop()
+        };
+        project.save_connection(connection.clone()).unwrap();
+
+        let reopened = Project::open(dir.path()).unwrap();
+        assert_eq!(reopened.connections(), [connection]);
+    }
+    let text = fs::read_to_string(dir.path().join("unidb.toml")).unwrap();
+    assert!(text.contains(inside.to_str().unwrap()), "{text}");
+}
+
+// A path on a server has no folder to start from.
+// GIVEN a project file with a relative path behind an SSH host
+// WHEN the project is opened
+// THEN it fails and says how such a path starts
+#[test]
+fn refuses_a_relative_path_on_a_server() {
+    for path in ["till.db", "../till.db", "~", "~ann/till.db", ""] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = format!(
+            "[[connections]]\nid = \"till\"\nname = \"till\"\nengine = \"sqlite\"\n\
+             path = \"{path}\"\nssh_host = \"gate\"\n"
+        );
+        fs::write(dir.path().join("unidb.toml"), file).unwrap();
+
+        let error = Project::open(dir.path()).err().expect(path);
+        assert!(
+            format!("{error:#}").contains("starts with / or ~/"),
+            "{error:#}"
+        );
+    }
 }

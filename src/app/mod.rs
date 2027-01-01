@@ -18,6 +18,7 @@ mod project_menu;
 mod prompt;
 mod query_tab;
 mod reader;
+mod remote_files;
 mod result;
 mod settings_window;
 mod shell;
@@ -45,7 +46,7 @@ use crate::db::{Access, Password, QUIT_TIMEOUT, Target, Tls, shut_down};
 use crate::history::{self, History};
 use crate::layout::{Layout, LayoutFile};
 use crate::local::{AlreadyOpen, Approval, Claim, KnownProject, Local, State};
-use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project};
+use crate::project::{Connection, ConnectionKind, FILE as PROJECT_FILE, Project, remote_path};
 use crate::secrets::{self, Keyring, Login, SecretError, SystemKeyring};
 use crate::settings::{Layer, Setting, Settings};
 use crate::ssh::{Destination, SignIn, Ssh, SshTool};
@@ -205,8 +206,11 @@ impl Opened {
     pub fn quick(address: &str, ssh: Option<&str>) -> Result<Self> {
         let (mut connection, password) = connection_at(address)?;
         if let Some(host) = ssh {
-            if connection.target.server().is_none() {
-                bail!("--ssh needs the address of a server");
+            if let Target::Sqlite(path) = &mut connection.target {
+                let (Target::Sqlite(named), _) = Target::parse(address)? else {
+                    bail!("the address names no file");
+                };
+                *path = remote_path(&named)?;
             }
             connection.ssh = Some(Ssh::new(host, None, None, SignIn::Agent)?);
             // Its localhost is another computer
@@ -260,7 +264,8 @@ fn connection_at(address: &str) -> Result<(Connection, Option<Password>)> {
                 .collect()
         }
     };
-    for path in paths {
+    // The home folder of a server is not known here
+    for path in paths.into_iter().filter(|path| !path.starts_with("~")) {
         *path = std::path::absolute(&*path)?;
     }
     let name = match &target {

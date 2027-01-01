@@ -19,6 +19,7 @@ The screenshot is the design mockup in `docs/mockups/index.html`, not a running 
 - `WHERE` and `ORDER BY` fields with completion of columns, operators and enum values.
 - A side panel with the selected value (up to 8 MiB), its row and the related rows.
 - SSH tunnels through your own `ssh`: its config, agent, known hosts and jump hosts.
+- SQLite files on a server: read live through its `python3`, or downloaded as a copy.
 
 Next: export, query history and settings.
 

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::{TreeEntry, TreeItem};
@@ -10,7 +11,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px, transparent_black,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, div, px, relative,
+    transparent_black,
 };
 use rever_ui::Palette;
 
@@ -164,6 +166,10 @@ impl Builder<'_> {
         let engine = entry.connection.target.engine();
         if let Some(row) = self.rows.get_mut(&row_id) {
             row.engine = Some(engine);
+            let ssh = entry.connection.ssh.as_ref();
+            row.detail = ssh
+                .filter(|_| engine == Engine::Sqlite)
+                .map(|ssh| ssh.host().into());
             row.is_production = entry.connection.kind == ConnectionKind::Production;
             // A server that answers with a refusal is not offline
             row.is_offline = entry
@@ -378,10 +384,16 @@ pub fn row(index: usize, entry: &TreeEntry, row: &TreeRow, has_focus: bool, cx: 
                 .child(div().flex_1())
                 .children(row.detail.clone().map(|detail| {
                     div()
+                        .id(("detail", index))
+                        .role(Role::Label)
+                        .aria_label(detail.clone())
                         .flex_none()
+                        .max_w(relative(0.5))
+                        .truncate()
                         .text_size(SMALL_TEXT)
                         .text_color(palette.faint)
                         .child(detail)
+                        .test_support()
                 }))
                 .when(row.is_offline, |row| {
                     row.child(

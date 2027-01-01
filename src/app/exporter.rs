@@ -281,16 +281,7 @@ impl Exporter {
         }
 
         let name = format!("{}.{}", file_stem(&self.name), self.format.extension());
-        let chosen = cx.global::<Preferences>().settings();
-        let folder = cx.background_spawn(async move {
-            let chosen = settings::folder(&chosen.text(Setting::ExportFolder));
-            if let Some(chosen) = chosen.filter(|folder| folder.is_dir()) {
-                return Some(chosen);
-            }
-            let dirs = UserDirs::new()?;
-            let downloads = dirs.download_dir().filter(|folder| folder.is_dir());
-            Some(downloads.unwrap_or(dirs.home_dir()).to_path_buf())
-        });
+        let folder = save_folder(cx);
         self._place = Some(cx.spawn(async move |this, cx| {
             let folder = folder.await.unwrap_or_default();
             let answer = cx.update(|cx| cx.prompt_for_new_path(&folder, Some(&name)));
@@ -600,6 +591,21 @@ fn work(
             Err(_) => bail!("The export ended unexpectedly"),
         }
     }
+}
+
+// Where a new file is offered to go
+pub fn save_folder(cx: &App) -> Task<Option<PathBuf>> {
+    let chosen = cx.global::<Preferences>().settings();
+
+    cx.background_spawn(async move {
+        let chosen = settings::folder(&chosen.text(Setting::ExportFolder));
+        if let Some(chosen) = chosen.filter(|folder| folder.is_dir()) {
+            return Some(chosen);
+        }
+        let dirs = UserDirs::new()?;
+        let downloads = dirs.download_dir().filter(|folder| folder.is_dir());
+        Some(downloads.unwrap_or(dirs.home_dir()).to_path_buf())
+    })
 }
 
 // The server chooses the name of a table

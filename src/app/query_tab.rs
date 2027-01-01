@@ -2250,7 +2250,7 @@ pub async fn open(
 }
 
 // Whoever gives up on the work ends it: the set stops its task when it is dropped
-async fn abandonable<T: Send + 'static>(
+pub async fn abandonable<T: Send + 'static>(
     runtime: &Runtime,
     work: impl Future<Output = T> + Send + 'static,
 ) -> Option<T> {
@@ -2274,7 +2274,7 @@ pub async fn tunnel(runtime: &Runtime, link: Link) -> Result<Tunnel, SshError> {
 }
 
 // Without a code, like a server that can not be reached
-fn ssh_lost(error: SshError) -> DbError {
+pub fn ssh_lost(error: SshError) -> DbError {
     DbError {
         message: error.text,
         connection_lost: true,

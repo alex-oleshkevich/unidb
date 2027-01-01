@@ -305,7 +305,7 @@ impl Drop for Waiting<'_> {
 }
 
 // A host writes a part of it
-pub(super) fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     text.chars()
         .filter(|next| *next == '\n' || !next.is_control())
         .take(MAX_PROMPT_CHARS)
