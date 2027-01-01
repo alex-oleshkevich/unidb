@@ -4,6 +4,7 @@ use mysql_async::{
     ClientIdentity, Conn, DriverError, Error, Opts, OptsBuilder, QueryResult, SslOpts, Statement,
     Value,
 };
+use mysql_common::named_params::ParsedNamedParams;
 use secrecy::ExposeSecret as _;
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr};
@@ -253,18 +254,18 @@ impl MySql {
 
         let access = self.access;
         // A prepared statement sends a FLOAT as it is stored, and a plain one six digits of it
-        let exact = prepared
-            .as_ref()
-            .filter(|prepared| prepared.columns().iter().any(is_rounded_as_text));
+        let exact = prepared.as_ref().filter(|prepared| {
+            prepared.columns().iter().any(is_rounded_as_text)
+                && prepared.num_params() == 0
+                && is_sent_as_written(sql)
+        });
         if let Some(exact) = exact {
-            match self.conn.exec_iter(exact, ()).await {
-                // Nothing was sent: the driver took a part of the text for a parameter
-                Err(Error::Driver(
-                    DriverError::Params(_) | DriverError::StmtParamsMismatch { .. },
-                )) => {}
-                Err(error) => return Err(db_error(error, sql)),
-                Ok(result) => return read(result, sql, access, true, sink).await,
-            }
+            let result = self
+                .conn
+                .exec_iter(exact, ())
+                .await
+                .map_err(|error| db_error(error, sql))?;
+            return read(result, sql, access, true, sink).await;
         }
         let result = self
             .conn
@@ -427,6 +428,11 @@ async fn read<P: Protocol>(
         .map_err(|error| db_error(error, sql))?;
 
     Ok(answer)
+}
+
+// The driver prepares another text when it takes a part of this one, as :name, for a parameter
+fn is_sent_as_written(sql: &str) -> bool {
+    ParsedNamedParams::parse(sql.as_bytes()).is_ok_and(|parsed| parsed.params().is_empty())
 }
 
 fn is_rounded_as_text(column: &mysql_async::Column) -> bool {
