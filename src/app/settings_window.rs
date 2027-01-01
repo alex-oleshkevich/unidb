@@ -141,11 +141,6 @@ pub fn open(project: Option<OpenProject>, cx: &mut App) {
     .detach();
 }
 
-pub fn is_open(cx: &App) -> bool {
-    let slot = cx.try_global::<Slot>().and_then(|slot| slot.0.as_ref());
-    slot.is_some_and(|(_, view)| view.upgrade().is_some())
-}
-
 // The caret can still be in a field when another window closes or the program quits
 pub fn save_fields(cx: &mut App) {
     let Some((window, view)) = cx.default_global::<Slot>().0.clone() else {

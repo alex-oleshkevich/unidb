@@ -70,15 +70,6 @@ fn activate(root: &Option<PathBuf>, cx: &mut App) -> bool {
     })
 }
 
-// In the window of the project whose settings they are, or in any for those of the user
-pub fn show_error(error: &str, settings: Option<&Entity<Settings>>, cx: &mut App) {
-    let mut windows = cx.global::<Windows>().0.iter();
-    let open = windows.find(|open| settings.is_none_or(|settings| open.settings == *settings));
-    if let Some(shell) = open.and_then(|open| open.shell.upgrade()) {
-        shell.update(cx, |shell, cx| shell.show(error, cx));
-    }
-}
-
 pub fn forget(cx: &mut App, window_id: WindowId) {
     let windows = &mut cx.global_mut::<Windows>().0;
     let place = windows

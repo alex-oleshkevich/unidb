@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 
 use super::keys::{self, ChosenKeys, Command};
 use super::saves::Saves;
-use super::{settings_window, theme, windows};
+use super::{settings_window, theme};
 use crate::history::History;
 use crate::local::{Local, State};
 use crate::project::Project;
@@ -315,9 +315,6 @@ fn save(
         cx.update(|cx| {
             if let Some(error) = saved.error {
                 save.fail(error.clone());
-                if !settings_window::is_open(cx) {
-                    windows::show_error(&error, settings.as_ref(), cx);
-                }
                 cx.global_mut::<Preferences>().error = Some(error);
             }
             let unsaved = &mut cx.global_mut::<Preferences>().unsaved;
