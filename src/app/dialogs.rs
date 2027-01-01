@@ -19,6 +19,7 @@ use super::value_panel::ValuePanel;
 use crate::db::{Engine, Password};
 use crate::local::Approval;
 use crate::project::Connection;
+use crate::text::short;
 
 const VALUE_WIDTH: f32 = 860.;
 const VALUE_HEIGHT: f32 = 600.;
@@ -199,33 +200,6 @@ impl Render for SaveAs {
                     ),
             )
     }
-}
-
-// The middle goes: a path tells where it is at the start and what it is at the end.
-// Marks that hide or reorder text would let a value look like another one
-fn short(text: &str, max: usize) -> String {
-    let chars: Vec<char> = text
-        .chars()
-        .map(|c| match c {
-            '\u{ad}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{feff}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}' => char::REPLACEMENT_CHARACTER,
-            c if c.is_control() => char::REPLACEMENT_CHARACTER,
-            c => c,
-        })
-        .collect();
-    if chars.len() <= max {
-        return chars.into_iter().collect();
-    }
-
-    let half = max / 2;
-    let start: String = chars[..half].iter().collect();
-    let end: String = chars[chars.len() - half..].iter().collect();
-    format!("{start}…{end}")
 }
 
 // Shown when a pulled project file points a known connection at another place

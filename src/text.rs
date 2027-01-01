@@ -19,6 +19,35 @@ pub fn line(text: &str) -> String {
         .collect()
 }
 
+pub fn visible(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{feff}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' => char::REPLACEMENT_CHARACTER,
+            c if c.is_control() => char::REPLACEMENT_CHARACTER,
+            c => c,
+        })
+        .collect()
+}
+
+// The middle goes: a path tells where it is at the start and what it is at the end
+pub fn short(text: &str, max: usize) -> String {
+    let chars: Vec<char> = visible(text).chars().collect();
+    if chars.len() <= max {
+        return chars.into_iter().collect();
+    }
+
+    let half = max / 2;
+    let start: String = chars[..half].iter().collect();
+    let end: String = chars[chars.len() - half..].iter().collect();
+    format!("{start}…{end}")
+}
+
 pub fn shown(cell: &Cell) -> String {
     match cell {
         Cell::Null => "NULL".to_string(),
