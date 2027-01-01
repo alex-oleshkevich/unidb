@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use unidb::db::{Access, CertFile, ClientCert, Server, Target, Tls};
-use unidb::files::OnDisk;
+use unidb::files::{self, OnDisk};
 use unidb::project::{
     Connection, ConnectionKind, NewestFile, Project, described, query_texts, save_query,
 };
@@ -276,6 +276,8 @@ fn saves_a_new_query_and_keeps_the_one_that_exists() {
     assert_eq!(project.queries().unwrap(), std::slice::from_ref(&path));
     assert!(project.new_query("late.sql", "select 2").is_err());
     assert_eq!(std::fs::read_to_string(path).unwrap(), "select 1");
+    // Nothing of the refused one is left
+    assert_eq!(fs::read_dir(dir.path().join("queries")).unwrap().count(), 1);
     for name in ["", " ", "../late", ".sql", ".hidden"] {
         assert!(project.new_query(name, "").is_err(), "{name:?}");
     }
@@ -296,6 +298,40 @@ fn refuses_a_project_file_without_an_end() {
     std::os::unix::fs::symlink("/dev/zero", endless.path().join("unidb.toml")).unwrap();
     let error = format!("{:#}", Project::open(endless.path()).err().unwrap());
     assert!(error.contains("not a file"), "{error}");
+}
+
+// A pipe in a shared folder does not hang the program.
+// GIVEN a project whose unidb.toml and one query are pipes nobody writes to
+// WHEN the project is opened, and the queries are read for the palette
+// THEN the project is refused as no file, and the query has no text
+#[test]
+fn a_pipe_does_not_hang_the_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let [project, query] = ["unidb.toml", "a.sql"].map(|name| dir.path().join(name));
+    let made = std::process::Command::new("mkfifo")
+        .args([&project, &query])
+        .status();
+    assert!(made.unwrap().success());
+
+    let error = format!("{:#}", Project::open(dir.path()).err().unwrap());
+
+    assert!(error.contains("not a file"), "{error}");
+    assert_eq!(query_texts(&[query]), [None]);
+}
+
+// The cap counts what was read, not the size the file tells.
+// GIVEN a file that says it has 0 bytes and holds more
+// WHEN it is read with a cap of 0 MB
+// THEN it is refused with the cap in the message
+#[cfg(target_os = "linux")]
+#[test]
+fn the_cap_counts_what_was_read() {
+    let path = Path::new("/proc/self/status");
+    assert_eq!(fs::metadata(path).unwrap().len(), 0);
+
+    let error = files::read(path, 0).unwrap_err().to_string();
+
+    assert_eq!(error, "it is larger than 0 MB");
 }
 
 // What is saved can be opened again, so a file does not outgrow what is read back.

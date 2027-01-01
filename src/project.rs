@@ -1,5 +1,6 @@
-use std::fs::{self, File};
+use std::fs::{self, Permissions};
 use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -20,6 +21,8 @@ const MAX_SEARCHED_FILE: u64 = 64 * 1024;
 const MAX_SEARCHED: usize = 4 * 1024 * 1024;
 const MAX_MEGABYTES: u64 = 1;
 pub const MAX_QUERY_MEGABYTES: u64 = 16;
+// Of a file that holds text which is nowhere else: the scratchpad and the tabs
+pub const MAX_KEPT_MEGABYTES: u64 = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -363,24 +366,23 @@ impl Project {
 
         let path = self.root.join(QUERIES).join(format!("{name}.sql"));
         check_capped(&path, text, MAX_QUERY_MEGABYTES)?;
-        fs::create_dir_all(self.root.join(QUERIES)).context("cannot create the queries folder")?;
-        // Another program can take the name at any moment, so the system decides who is first
-        let mut file = match File::create_new(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => bail!("{name}.sql exists"),
-            Err(error) => {
-                return Err(error).with_context(|| format!("cannot save {}", path.display()));
-            }
+        let dir = self.root.join(QUERIES);
+        fs::create_dir_all(&dir).context("cannot create the queries folder")?;
+        let save = || -> std::io::Result<()> {
+            let mut file = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(0o666))
+                .tempfile_in(&dir)?;
+            file.write_all(text.as_bytes())?;
+            file.as_file().sync_all()?;
+            // Another program can take the name at any moment, so the system decides who is first
+            file.persist_noclobber(&path)?;
+            Ok(())
         };
-        let written = file
-            .write_all(text.as_bytes())
-            .and_then(|()| file.sync_all());
-        if let Err(error) = written {
-            fs::remove_file(&path).ok();
-            return Err(error).with_context(|| format!("cannot save {}", path.display()));
+        match save() {
+            Ok(()) => Ok(path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => bail!("{name}.sql exists"),
+            Err(error) => Err(error).with_context(|| format!("cannot save {}", path.display())),
         }
-
-        Ok(path)
     }
 
     pub fn queries(&self) -> Result<Vec<PathBuf>> {
@@ -503,13 +505,12 @@ pub fn query_texts(paths: &[PathBuf]) -> Vec<Option<String>> {
     paths
         .iter()
         .map(|path| {
-            // A pipe would hang the reader
-            if left == 0 || !fs::metadata(path).ok()?.is_file() {
+            if left == 0 {
                 return None;
             }
 
             let mut bytes = Vec::new();
-            File::open(path)
+            files::open(path)
                 .ok()?
                 .take(MAX_SEARCHED_FILE.min(left as u64))
                 .read_to_end(&mut bytes)
@@ -562,6 +563,8 @@ impl NewestFile {
 
     // False when the file has a newer text already
     pub fn write(&self, number: u64, text: &str) -> Result<bool> {
+        check_capped(&self.path, text, MAX_KEPT_MEGABYTES)?;
+
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
         if number <= *written {
             return Ok(false);

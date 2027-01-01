@@ -1,10 +1,11 @@
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use futures_util::FutureExt as _;
-use futures_util::future::Shared;
-use gpui_kit::{App, AppContext as _, Entity, EntityId, Global, SharedString, Task};
+use gpui_kit::{App, AppContext as _, Entity, EntityId, Global, SharedString};
+use tokio::sync::oneshot;
 
 use super::keys::{self, ChosenKeys, Command};
+use super::saves::Saves;
 use super::theme;
 use crate::history::History;
 use crate::local::{Local, State};
@@ -21,15 +22,48 @@ pub struct Preferences {
     unread: Option<SharedString>,
     // None before the first project is open, and when the file can not be read
     local: Option<Local>,
-    saving: Option<Saving>,
+    queue: Queue,
+    pub saves: Saves,
     // Whose settings each running save has, None for the user
     unsaved: Vec<Option<EntityId>>,
 }
 
-// Runs in the background to its end, whoever still waits for it
-type Saving = Shared<Task<Saved>>;
+struct Waiting {
+    work: Box<dyn FnOnce() -> Saved + Send>,
+    answer: oneshot::Sender<Saved>,
+}
 
-#[derive(Clone)]
+// What is not in the files yet, in the order the user has set it
+#[derive(Clone, Default)]
+pub struct Queue {
+    waiting: Arc<Mutex<VecDeque<Waiting>>>,
+    writer: Arc<Mutex<()>>,
+}
+
+impl Queue {
+    // Waits for the save under way and makes those still waiting
+    pub fn finish(&self) {
+        let _writer = lock(&self.writer);
+        loop {
+            let next = lock(&self.waiting).pop_front();
+            let Some(next) = next else {
+                return;
+            };
+            // The program has quit, and there is no window to say it in
+            if let Err(Saved {
+                error: Some(error), ..
+            }) = next.answer.send((next.work)())
+            {
+                eprintln!("unidb: {error}");
+            }
+        }
+    }
+}
+
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Saved {
     error: Option<SharedString>,
     // What the file has now
@@ -55,15 +89,10 @@ impl Preferences {
 
 pub fn init(cx: &mut App) {
     cx.set_global(Preferences::default());
-    cx.on_app_quit(|cx| {
-        let saving = cx.global::<Preferences>().saving.clone();
-        async move {
-            if let Some(saving) = saving {
-                saving.await;
-            }
-        }
-    })
-    .detach();
+}
+
+pub fn queue(cx: &App) -> Queue {
+    cx.global::<Preferences>().queue.clone()
 }
 
 pub fn start(local: Local, state: &State, cx: &mut App) {
@@ -144,7 +173,7 @@ pub fn set_of_project(
     });
 
     let work = move || {
-        let mut project = project.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut project = lock(&project);
         let saved = project.save_setting(setting, value);
 
         Saved {
@@ -159,12 +188,13 @@ pub fn set_of_project(
 // Commands past the new time go now, not at the next look at the history
 fn forget_old_history(cx: &mut App) {
     let preferences = cx.global::<Preferences>();
-    let Some((local, saving)) = preferences.local.clone().zip(preferences.saving.clone()) else {
+    let Some(local) = preferences.local.clone() else {
         return;
     };
 
+    let queue = preferences.queue.clone();
     cx.background_spawn(async move {
-        saving.await;
+        queue.finish();
         // Of every project; a failure is told at the next use of the history
         History::new(local, "").tidy().ok();
     })
@@ -193,27 +223,24 @@ fn save(
     settings: Option<Entity<Settings>>,
     cx: &mut App,
 ) {
-    let before = cx.global_mut::<Preferences>().saving.take();
-    let saving = cx
-        .background_executor()
-        .spawn(async move {
-            // Two saves of one setting land in the order the user made them
-            if let Some(before) = before {
-                before.await;
-            }
-            work()
-        })
-        .shared();
+    let (answer, saving) = oneshot::channel();
     let preferences = cx.global_mut::<Preferences>();
     preferences.error = preferences.unread.clone();
-    preferences.saving = Some(saving.clone());
+    let save = preferences.saves.start();
+    let queue = preferences.queue.clone();
+    let work = Box::new(work);
+    lock(&queue.waiting).push_back(Waiting { work, answer });
     let owner = settings.as_ref().map(Entity::entity_id);
     preferences.unsaved.push(owner);
 
+    cx.background_spawn(async move { queue.finish() }).detach();
     cx.spawn(async move |cx| {
-        let saved = saving.await;
+        let Ok(saved) = saving.await else {
+            return;
+        };
         cx.update(|cx| {
             if let Some(error) = saved.error {
+                save.fail(error.clone());
                 cx.global_mut::<Preferences>().error = Some(error);
             }
             let unsaved = &mut cx.global_mut::<Preferences>().unsaved;

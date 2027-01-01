@@ -42,6 +42,7 @@ use super::preferences::Preferences;
 use super::project_menu::{ProjectMenu, ProjectPicked, ProjectRow, project_popover};
 use super::query_tab::{QueryTab, Source, file_title};
 use super::reader::{Heard, SharedReader};
+use super::saves::{Save, Saves};
 use super::settings_window::{self, OpenProject};
 use super::ssh_question::SshQuestion;
 use super::suggest::SharedCatalog;
@@ -64,10 +65,13 @@ use crate::db::{Access, DbError, Engine, Password, Target};
 use crate::files;
 use crate::layout::{Layout, LayoutFile, LeftPanel, SavedPanel, SavedTab};
 use crate::local::{Approval, KnownProject, Local, State};
-use crate::project::{Connection, ConnectionKind, MAX_QUERY_MEGABYTES, Project};
+use crate::project::{
+    Connection, ConnectionKind, MAX_KEPT_MEGABYTES, MAX_QUERY_MEGABYTES, Project,
+};
 use crate::secrets::{self, Login, SecretError};
 use crate::settings::{Setting, Settings};
 use crate::ssh::{Asks, Question};
+use crate::text::read_zone;
 use crate::value::Related;
 
 const MESSAGE_CHARS: usize = 500;
@@ -107,6 +111,7 @@ pub struct Entry {
     // A tab got an answer while the tree was still asking
     is_reached: bool,
     pub history: Entity<HistoryPanel>,
+    pub saves: Saves,
     approval: Option<Approval>,
     // Tells the tree when the tunnel breaks, also while nobody uses it
     _tunnel_watch: Option<Task<()>>,
@@ -119,6 +124,7 @@ impl Entry {
         access: Access,
         settings: Entity<Settings>,
         history: Entity<HistoryPanel>,
+        saves: Saves,
         login: Login,
     ) -> Self {
         Self {
@@ -132,6 +138,7 @@ impl Entry {
             offline: None,
             is_reached: false,
             history,
+            saves,
             approval,
             _tunnel_watch: None,
         }
@@ -151,6 +158,8 @@ struct Home {
     project: Arc<Mutex<Project>>,
     known: KnownProject,
     local: Local,
+    // Changes of a connection reach the files in the order the user made them
+    turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 enum Overlay {
@@ -211,8 +220,9 @@ pub struct Shell {
     asks: Asks,
     // The login was refused while something else had the window
     waits_to_ask: bool,
-    // The window closes once its scratchpad is written
+    // The window closes once its files are written
     is_closing: bool,
+    saves: Saves,
     message: Option<SharedString>,
     open: HashSet<SharedString>,
     rows: Rc<TreeRows>,
@@ -360,6 +370,7 @@ impl Shell {
                     project: Arc::new(Mutex::new(opened.project)),
                     known: opened.known,
                     local: opened.local,
+                    turn: Arc::default(),
                 }),
                 opened.state,
             ),
@@ -370,6 +381,7 @@ impl Shell {
             .detach();
         let (asks, questions) = mpsc::unbounded_channel();
         Self::answer_questions(questions, window, cx);
+        let saves = Saves::default();
         let entries = opened
             .connections
             .into_iter()
@@ -394,6 +406,7 @@ impl Shell {
                     access,
                     settings.clone(),
                     history.clone(),
+                    saves.clone(),
                     login,
                 )
             })
@@ -414,6 +427,7 @@ impl Shell {
             asks,
             waits_to_ask: false,
             is_closing: false,
+            saves,
             message: cx.global::<Preferences>().error.clone(),
             open: HashSet::new(),
             rows: Rc::default(),
@@ -873,12 +887,15 @@ impl Shell {
         let local = home.local.clone();
         let project_id = home.known.project_id.clone();
         let connection_id = entry.connection.connection_id.clone();
-        let work = cx.background_spawn(async move {
-            local.update(|state| state.approve(&project_id, &connection_id, approval))
-        });
+        let turn = home.turn.clone();
+        let save = self.saves.start();
         cx.spawn(async move |this, cx| {
+            let _turn = turn.lock().await;
+            let work = cx.background_spawn(async move {
+                local.update(|state| state.approve(&project_id, &connection_id, approval))
+            });
             if let Err(error) = work.await {
-                this.update(cx, |this, cx| this.show(format!("{error:#}"), cx))
+                this.update(cx, |this, cx| this.fail_save(&save, &error, cx))
                     .ok();
             }
         })
@@ -889,6 +906,12 @@ impl Shell {
         let message: String = message.into().chars().take(MESSAGE_CHARS).collect();
         self.message = Some(message.into());
         cx.notify();
+    }
+
+    fn fail_save(&mut self, save: &Save, error: &anyhow::Error, cx: &mut Context<Self>) {
+        let message = format!("{error:#}");
+        save.fail(message.clone());
+        self.show(message, cx);
     }
 
     // A menu left open under a dialog would take the focus back while a password is typed
@@ -1547,6 +1570,7 @@ impl Shell {
                     to,
                 )
             });
+            let save = this.saves.start();
             cx.spawn(async move |this, cx| {
                 let saved = work.await;
                 this.update(cx, |this, cx| match saved {
@@ -1556,7 +1580,7 @@ impl Shell {
                         }
                         this.open_project(root, cx);
                     }
-                    Err(error) => this.show(format!("{error:#}"), cx),
+                    Err(error) => this.fail_save(&save, &error, cx),
                 })
                 .ok();
             })
@@ -1636,16 +1660,19 @@ impl Shell {
 
         let form_id = self.overlay_id();
         let project = home.project.clone();
-        let work = cx.background_spawn(async move {
-            let mut connection = connection;
-            connection.target.hash_certificates();
-            project
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .save_connection(connection.clone())?;
-            anyhow::Ok(connection)
-        });
+        let turn = home.turn.clone();
+        let save = self.saves.start();
         cx.spawn_in(window, async move |this, cx| {
+            let _turn = turn.lock().await;
+            let work = cx.background_spawn(async move {
+                let mut connection = connection;
+                connection.target.hash_certificates();
+                project
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .save_connection(connection.clone())?;
+                anyhow::Ok(connection)
+            });
             let saved = work.await;
             this.update_in(cx, |this, window, cx| {
                 let is_form_open = form_id.is_some() && this.overlay_id() == form_id;
@@ -1653,6 +1680,7 @@ impl Shell {
                     Ok(connection) => connection,
                     Err(error) => {
                         let message = format!("{error:#}");
+                        save.fail(message.clone());
                         match &this.overlay {
                             Some((Overlay::Form(form), _)) if is_form_open => {
                                 form.update(cx, |form, cx| form.fail(message, cx));
@@ -1671,6 +1699,7 @@ impl Shell {
                     access,
                     this.settings.clone(),
                     this.history.clone(),
+                    this.saves.clone(),
                     login,
                 );
                 let connection_id = &entry.connection.connection_id;
@@ -1704,6 +1733,8 @@ impl Shell {
         };
 
         let project = home.project.clone();
+        let turn = home.turn.clone();
+        let saves = self.saves.clone();
         let runtime = cx.global::<Runtime>().clone();
         let connection = entry.connection.clone();
         let approval = entry.approval.clone();
@@ -1719,6 +1750,8 @@ impl Shell {
                 return;
             }
 
+            let save = saves.start();
+            let _turn = turn.lock().await;
             let connection_id = connection.connection_id.clone();
             let removed = cx
                 .background_spawn(async move {
@@ -1746,7 +1779,7 @@ impl Shell {
                             .retain(|entry| entry.connection.connection_id != connection_id);
                     }
                     Err(error) => {
-                        this.show(format!("{error:#}"), cx);
+                        this.fail_save(&save, &error, cx);
                         return;
                     }
                 }
@@ -2135,12 +2168,12 @@ impl Shell {
         let path = path.clone();
         let is_scratchpad = matches!(source, Source::Scratchpad(_));
         let work = cx.background_spawn(async move {
-            let text = if is_scratchpad {
-                std::fs::read_to_string(&path)
+            let max_megabytes = if is_scratchpad {
+                MAX_KEPT_MEGABYTES
             } else {
-                files::read_text(&path, MAX_QUERY_MEGABYTES)
+                MAX_QUERY_MEGABYTES
             };
-            match text {
+            match files::read_text(&path, max_megabytes) {
                 Err(error) if is_scratchpad && error.kind() == std::io::ErrorKind::NotFound => {
                     Ok(String::new())
                 }
@@ -2233,6 +2266,7 @@ impl Shell {
         });
         let tab = tab.clone();
         let dialog = dialog.clone();
+        let save = self.saves.start();
         cx.spawn_in(window, async move |this, cx| {
             let saved = work.await;
             this.update_in(cx, |this, window, cx| match saved {
@@ -2255,7 +2289,9 @@ impl Shell {
                     }
                 }
                 Err(error) => {
-                    dialog.update(cx, |dialog, cx| dialog.fail(format!("{error:#}"), cx));
+                    let message = format!("{error:#}");
+                    save.fail(message.clone());
+                    dialog.update(cx, |dialog, cx| dialog.fail(message, cx));
                 }
             })
             .ok();
@@ -2268,15 +2304,23 @@ impl Shell {
             return false;
         }
 
+        let saves = [
+            self.saves.landed(),
+            cx.global::<Preferences>().saves.landed(),
+        ];
         let tabs = self.tabs.clone();
         let scratchpad = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
         let layout = self.write_layout(cx);
-        if scratchpad.is_none() && layout.is_none() {
+        if saves.iter().all(Option::is_none) && scratchpad.is_none() && layout.is_none() {
             return self.ask_unsaved(true, window, cx);
         }
 
         self.is_closing = true;
         cx.spawn_in(window, async move |this, cx| {
+            let mut failure = None;
+            for landed in saves.into_iter().flatten() {
+                failure = landed.await.or(failure);
+            }
             let has_scratchpad = match scratchpad {
                 Some(written) => written.await,
                 None => true,
@@ -2287,6 +2331,12 @@ impl Shell {
             };
             this.update_in(cx, |this, window, cx| {
                 this.is_closing = false;
+                // The user took it for saved, so the window stays and says that it is not
+                if let Some(failure) = failure {
+                    window.activate_window();
+                    this.show(failure, cx);
+                    return;
+                }
                 let closes = if has_scratchpad && has_layout {
                     this.may_close(window, cx)
                 } else {
@@ -2479,7 +2529,10 @@ impl Shell {
     // They come from the disk, so the palette is open before them
     fn find_commands(&self, finder: &Entity<Finder>, cx: &mut Context<Self>) {
         let history = self.history.read(cx).history().clone();
-        let work = cx.background_spawn(async move { history.recent() });
+        let work = cx.background_spawn(async move {
+            read_zone();
+            history.recent()
+        });
         let finder = finder.downgrade();
         cx.spawn(async move |this, cx| match work.await {
             Ok(commands) => {

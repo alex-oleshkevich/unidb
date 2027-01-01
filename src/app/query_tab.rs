@@ -42,6 +42,7 @@ use super::history_panel::HistoryPanel;
 use super::offline::Offline;
 use super::reader::Heard;
 use super::result::{Closed, Offer, ResultPane, RunState, Statement, grouped};
+use super::saves::Saves;
 use super::shell::{Entry, Shell};
 use super::suggest::{SharedCatalog, SqlCompletion, accept};
 use super::tree::engine_badge;
@@ -110,6 +111,9 @@ pub struct QueryTab {
     scratchpad: Option<NewestFile>,
     // Writes on their way: the file can still change under a tab that matches it
     in_flight: usize,
+    // Asked for while another save was on its way, and whether the tab closes after it
+    next_save: Option<bool>,
+    saves: Saves,
     // Of the scratchpad: writes started, and the newest one in the file
     writes: u64,
     landed: u64,
@@ -252,6 +256,8 @@ impl QueryTab {
             scratchpad: None,
             writes: 0,
             in_flight: 0,
+            next_save: None,
+            saves: entry.saves.clone(),
             landed: 0,
             needs_approval: entry.is_changed(),
             notice: None,
@@ -394,28 +400,46 @@ impl QueryTab {
             }
         };
 
+        // Two at once could land in any order, and the later one does not know what it replaces
+        if self.in_flight > 0 {
+            self.next_save = Some(closes || self.next_save == Some(true));
+            return true;
+        }
+
         let text = self.editor.read(cx).value();
         let before = self.saved.clone();
         let written = text.clone();
         let work = cx
             .background_spawn(async move { save_query(&path, &written, &before, agreed.as_ref()) });
         self.in_flight += 1;
+        let save = self.saves.start();
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             this.update_in(cx, |this, window, cx| {
                 this.in_flight -= 1;
+                let next = this.next_save.take();
+                let closes = closes || next == Some(true);
                 match result {
-                    Ok(Some(disk)) => this.ask_overwrite(disk, closes, window, cx),
+                    Ok(Some(disk)) => {
+                        save.fail(format!("{} changed on disk", this.title));
+                        this.ask_overwrite(disk, closes, window, cx);
+                    }
                     Ok(None) => {
                         this.is_dirty = this.editor.read(cx).value() != text;
                         this.saved = text;
                         this.notice = None;
                         this.list(cx);
-                        if closes && !this.is_dirty() {
+                        if next.is_some() && this.is_dirty {
+                            this.write(None, closes, window, cx);
+                        } else if closes && !this.is_dirty() {
                             this.close(window, cx);
                         }
                     }
-                    Err(error) => this.notify_error(format!("{error:#}"), cx),
+                    Err(error) => {
+                        let error = format!("{error:#}");
+                        save.fail(error.clone());
+                        this.notify_error(error, cx);
+                    }
                 }
                 cx.notify();
             })

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -55,7 +55,7 @@ impl CellStyle {
             null: settings.text(Setting::NullText),
             code_size: settings.number(Setting::CodeSize),
             is_grouped: settings.is_on(Setting::ThousandsSeparator),
-            zone: (settings.text(Setting::Dates) == "local").then(TimeZone::system),
+            zone: (settings.text(Setting::Dates) == "local").then(zone),
         }
     }
 
@@ -71,6 +71,21 @@ impl CellStyle {
             cell => shown(cell),
         }
     }
+}
+
+static ZONE: Mutex<Option<TimeZone>> = Mutex::new(None);
+
+// The zone of the system is in a file, so this stays off the main thread
+pub fn read_zone() {
+    let zone = TimeZone::system();
+    *ZONE.lock().unwrap_or_else(PoisonError::into_inner) = Some(zone);
+}
+
+// As it was read the last time
+pub fn zone() -> TimeZone {
+    let known = ZONE.lock().unwrap_or_else(PoisonError::into_inner);
+
+    known.clone().unwrap_or_else(TimeZone::system)
 }
 
 // None for infinity and for years no calendar here has

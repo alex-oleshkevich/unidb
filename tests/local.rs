@@ -215,3 +215,25 @@ fn a_link_and_its_folder_are_one_project() {
     assert_eq!(by_folder.root, folder);
     assert_eq!(local.read().unwrap().projects.len(), 1);
 }
+
+// A state file grown by mistake does not fill the memory.
+// GIVEN a local.json of 17 MB
+// WHEN it is read, and when a project is opened
+// THEN both are refused with the cap in the message, and the file is as it was
+#[test]
+fn refuses_a_state_file_over_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.json");
+    let size = 17 * 1024 * 1024;
+    fs::write(&path, " ".repeat(size)).unwrap();
+    let local = Local::at(dir.path());
+
+    for error in [
+        local.read().unwrap_err(),
+        local.opened("/work/shop".as_ref()).unwrap_err(),
+    ] {
+        let error = format!("{error:#}");
+        assert!(error.contains("larger than 16 MB"), "{error}");
+    }
+    assert_eq!(fs::metadata(&path).unwrap().len(), size as u64);
+}

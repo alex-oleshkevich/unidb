@@ -262,6 +262,10 @@ impl Opening {
         assert!(cx.windows().is_empty(), "the window asks something");
 
         change(self.root.path());
+        self.start_again(cx);
+    }
+
+    fn start_again(&mut self, cx: &mut TestAppContext) {
         let mut opened = opened_at(self.root.path(), self.data.path());
         cx.update(|cx| {
             let claim = opened.claim().unwrap();
@@ -913,6 +917,58 @@ fn reloads_the_newest_text(cx: &mut TestAppContext) {
 
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("select 4"));
+}
+
+// A window that closes right after Ctrl+S does not hide that the save was refused.
+// GIVEN a changed query whose file says "select 3" on disk now
+// WHEN the user saves it and closes the window before the save has ended
+// THEN the window stays with the question about the file, which is as it was
+// AND a window closed after a save that lands closes, with the text in the file and no change left
+#[gpui_kit::test]
+fn a_closing_window_waits_for_a_save(cx: &mut TestAppContext) {
+    let (mut opening, path) = open_changed_query(cx);
+    let save_and_close = |opening: &Opening, cx: &mut TestAppContext| {
+        opening.with(cx, |window, cx| {
+            window.press("secondary-s", cx);
+            window.dispatch_action(Box::new(CloseWindow), cx);
+        });
+        cx.run_until_parked();
+    };
+    fs::write(&path, "select 3").unwrap();
+
+    save_and_close(&opening, cx);
+    assert!(opening.is_asked(cx));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "select 3");
+    opening.press("escape", cx);
+
+    fs::write(&path, "select 1").unwrap();
+    save_and_close(&opening, cx);
+    assert!(cx.windows().is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "select 12");
+
+    opening.start_again(cx);
+    // A tab without changes follows its file
+    fs::write(&path, "select 4").unwrap();
+    opening.restart(cx);
+    assert_eq!(opening.text(cx).as_deref(), Some("select 4"));
+}
+
+// The second of two quick saves lands after the first and takes it for no change by others.
+// GIVEN a changed query
+// WHEN the user saves it, types "3" and saves again before the first save has ended
+// THEN nothing is asked, and the file has the newer text
+#[gpui_kit::test]
+fn two_quick_saves_keep_their_order(cx: &mut TestAppContext) {
+    let (opening, path) = open_changed_query(cx);
+
+    opening.with(cx, |window, cx| {
+        window.press("secondary-s", cx);
+        window.input("3", cx);
+        window.press("secondary-s", cx);
+    });
+
+    assert!(!opening.is_asked(cx));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "select 123");
 }
 
 // A closing window takes the scratchpad to the disk first.
