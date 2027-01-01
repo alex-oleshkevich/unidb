@@ -2396,7 +2396,10 @@ impl Shell {
                 if closes && landed.is_none() {
                     this.update_in(cx, |this, window, cx| {
                         if this.holds_settings(cx) {
+                            // Dropped, the writes under way would be cancelled
+                            landing.detach();
                             this.is_closing = false;
+                            this.ask_waiting(window, cx);
                             return;
                         }
                         // Typed while the window waited
@@ -2525,10 +2528,8 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             this.update_in(cx, |this, window, cx| {
-                if answer == Ok(0) {
-                    if !this.holds_settings(cx) {
-                        window.remove_window();
-                    }
+                if answer == Ok(0) && !this.holds_settings(cx) {
+                    window.remove_window();
                 } else {
                     this.ask_waiting(window, cx);
                 }

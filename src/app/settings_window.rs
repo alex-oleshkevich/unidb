@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
@@ -424,7 +425,7 @@ impl SettingsWindow {
         &mut self.unsaved[place]
     }
 
-    fn forget(&mut self, setting: Setting) {
+    fn forget_unsaved(&mut self, setting: Setting) {
         self.unsaved.retain(|it| it.setting != setting);
     }
 
@@ -435,9 +436,11 @@ impl SettingsWindow {
     fn note_typed(&mut self, setting: Setting, cx: &mut Context<Self>) {
         let in_force = self.settings(cx).find(setting).0;
         if self.typed_value(setting, cx) == Some(in_force) {
-            self.forget(setting);
+            self.forget_unsaved(setting);
         } else {
-            self.unsaved_mut(setting).is_told = false;
+            let typed = self.unsaved_mut(setting);
+            typed.refusal = None;
+            typed.is_told = false;
         }
         cx.notify();
     }
@@ -514,7 +517,7 @@ impl SettingsWindow {
                 if setting == Setting::KeepHistory && is_new && !is_enter {
                     self.unsaved_mut(setting).refusal = None;
                 } else {
-                    self.forget(setting);
+                    self.forget_unsaved(setting);
                     if is_new {
                         self.set(setting, Some(value), cx);
                         self.show_values(window, cx);
@@ -574,7 +577,7 @@ impl SettingsWindow {
                         let folder = folder.to_str().map(|folder| Value::Text(folder.into()));
                         match folder.filter(|folder| setting.accepts(folder)) {
                             Some(folder) => {
-                                this.forget(setting);
+                                this.forget_unsaved(setting);
                                 preferences::set(setting, Some(folder), cx);
                             }
                             None => {
@@ -593,7 +596,7 @@ impl SettingsWindow {
     }
 
     fn reset(&mut self, setting: Setting, cx: &mut Context<Self>) {
-        self.forget(setting);
+        self.forget_unsaved(setting);
         self.set(setting, None, cx);
     }
 
@@ -986,6 +989,7 @@ impl SettingsWindow {
                     .children(refusal.map(|message| {
                         div()
                             .id(SharedString::from(format!("refused {}", spec.name)))
+                            .test_support()
                             .text_size(SMALL_TEXT)
                             .text_color(palette.error)
                             .child(message)
@@ -993,6 +997,7 @@ impl SettingsWindow {
                     .children(unsaved.map(|unsaved| {
                         div()
                             .id(SharedString::from(format!("unsaved {}", spec.name)))
+                            .test_support()
                             .text_size(SMALL_TEXT)
                             .child(unsaved)
                     })),
