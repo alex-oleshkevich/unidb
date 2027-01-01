@@ -604,6 +604,13 @@ async fn a_copy_is_of_one_moment() {
                     copies += 1;
                 }
             } else {
+                // The writer starts on its own time, and a file that stands still is copied
+                let started = Instant::now();
+                let wrote =
+                    format!("sqlite3 -cmd '.timeout 5000' {path} 'select max(a) > 0 from t'");
+                while lab.there(host, &wrote, b"").trim() != "1" {
+                    assert!(started.elapsed() < PATIENCE, "{case}: nobody wrote");
+                }
                 let error = copy(&tunnel, &path, &to).await.unwrap_err();
                 assert!(
                     error.message.starts_with("No whole copy"),
