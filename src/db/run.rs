@@ -226,6 +226,12 @@ impl LongValues {
 
         is_taken
     }
+
+    // What was taken here now comes back only with the other one
+    fn pass_to(&self, other: &Self) {
+        let taken = self.0.taken.swap(0, Ordering::Relaxed);
+        other.0.taken.fetch_add(taken, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Share {
@@ -314,6 +320,8 @@ pub(super) struct Sink {
     pub stopping: Stopping,
     cell_bytes: usize,
     long: LongValues,
+    // What the row being read has taken; it comes back unless the row is kept
+    row_long: LongValues,
     events: mpsc::Sender<Event>,
     more: mpsc::Receiver<usize>,
     limits: Limits,
@@ -356,6 +364,7 @@ pub(super) fn channel(
         over: watch::Sender::new(false),
         watcher: None,
         stopping: Stopping::default(),
+        row_long: long.part(),
         long,
         events,
         more: wait_more,
@@ -437,8 +446,13 @@ impl Sink {
 
     // How many bytes of a value to keep
     pub fn cap(&mut self, len: usize) -> usize {
+        // No more rows are kept, so nothing of this one is copied
+        if self.stopped {
+            return 0;
+        }
+
         let whole = len.min(MAX_VALUE_BYTES);
-        if whole <= self.cell_bytes || !self.long.take(whole) {
+        if whole <= self.cell_bytes || !self.row_long.take(whole) {
             return self.cell_bytes;
         }
 
@@ -470,6 +484,7 @@ impl Sink {
                 _ = tokio::time::sleep(self.limits.hold) => None,
             };
             let Some(rows) = wanted else {
+                self.row_long = self.long.part();
                 self.stopped = true;
                 return false;
             };
@@ -479,6 +494,7 @@ impl Sink {
         }
 
         self.sent += 1;
+        self.row_long.pass_to(&self.long);
         self.batch_bytes += row.iter().map(Cell::size).sum::<usize>();
         self.batch.push(row);
         if self.batch.len() >= BATCH_ROWS
