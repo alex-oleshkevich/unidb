@@ -1391,6 +1391,44 @@ fn marks_copies_and_exports_cells(cx: &mut TestAppContext) {
     assert_eq!(fs::read_to_string(&path).unwrap(), "id,note\n1,first\n2,\n");
 }
 
+// A save dialog that does not answer is given up, and its late answer writes nothing.
+// GIVEN a table of three orders, exported with "Save…" to a dialog that does not answer
+// WHEN the user presses "Cancel" and saves again
+// AND the first dialog answers "late.csv" and then the second "out.csv"
+// THEN "out.csv" has the three rows
+// AND there is no "late.csv"
+#[gpui_kit::test]
+fn a_silent_save_dialog_is_given_up(cx: &mut TestAppContext) {
+    let opening = open_table(ORDERS, cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("first").is_empty()
+    });
+    let save = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, cx| window.click("export-button", cx));
+        opening.with(cx, |window, cx| window.click("export-save", cx));
+        opening.with(cx, |_, _| {});
+    };
+
+    save(cx);
+    opening.with(cx, |window, cx| window.click("cancel-export", cx));
+    save(cx);
+    let late = opening.root.path().join("late.csv");
+    cx.simulate_new_path_selection(|_| Some(late.clone()));
+    opening.with(cx, |_, _| {});
+    assert!(opening.sees("Cancel export", cx));
+
+    let path = opening.root.path().join("out.csv");
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+
+    opening.wait_for("file", cx, |_| path.exists());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "id,note\n1,first\n2,\n3,third\n"
+    );
+    assert!(!late.exists());
+    assert!(!opening.sees("Cancel export", cx));
+}
+
 // How values look on the screen is not what is copied and exported, and the file goes where the user
 // said.
 // GIVEN a NULL shown as "(none)", grouped digits, local time and a folder for exports
