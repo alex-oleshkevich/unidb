@@ -26,6 +26,7 @@ use super::result::duration;
 use super::tree::production_dot;
 use crate::history::{Command, History, Outcome, Past, Text};
 use crate::text::{read_zone, zone};
+use crate::visible::visible;
 
 const ROW_HEIGHT: f32 = 44.;
 const MESSAGE_CHARS: usize = 500;
@@ -352,7 +353,10 @@ impl Render for HistoryPanel {
 
 impl Row {
     fn of(past: Past) -> Self {
-        let label = one_line(past.head.as_ref().unwrap_or(&past.connection_name));
+        let label = match &past.head {
+            Some(head) => one_line(head),
+            None => visible(&past.connection_name),
+        };
 
         Self {
             past,

@@ -34,6 +34,7 @@ use crate::db::{
 use crate::project::{Connection, ConnectionKind, remote_path, ssh_key};
 use crate::secrets::Login;
 use crate::ssh::{Asks, Link, SignIn, Ssh, SshError, Step, Tunnel};
+use crate::visible::visible;
 
 const WIDTH: f32 = 680.;
 const MESSAGE_CHARS: usize = 300;
@@ -1228,6 +1229,55 @@ impl ConnectionForm {
         h_flex().gap(px(8.)).child(input).child(known)
     }
 
+    // A field draws nothing for a hidden character, and saving approves what is in it
+    fn marked(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let inputs = &self.inputs;
+        let fields = [
+            ("Name", &inputs.name),
+            ("File", &inputs.path),
+            ("Host", &inputs.host),
+            ("Database name", &inputs.database),
+            ("User", &inputs.user),
+            ("CA", &inputs.ca),
+            ("Client cert", &inputs.cert),
+            ("Client key", &inputs.key),
+            ("SSH host", &inputs.ssh_host),
+            ("SSH user", &inputs.ssh_user),
+            ("SSH key", &inputs.ssh_key),
+            ("SSH jump", &inputs.ssh_jump),
+        ];
+        let lines: Vec<String> = fields
+            .into_iter()
+            .filter_map(|(label, input)| {
+                let value = input.read(cx).value();
+                let value = value.trim();
+                let shown = visible(value);
+                (shown != value).then(|| format!("{label}: {shown}"))
+            })
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let palette = *cx.global::<Palette>();
+
+        Some(
+            v_flex()
+                .id("marked")
+                .role(Role::Status)
+                .aria_label(lines.join("\n"))
+                .test_support()
+                .flex_none()
+                .px(px(16.))
+                .py(px(10.))
+                .gap(px(4.))
+                .border_t_1()
+                .border_color(palette.line)
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(cx.theme().mono_font_size)
+                .children(lines.into_iter().map(|line| div().child(line))),
+        )
+    }
+
     fn steps(&self, cx: &App) -> Option<impl IntoElement + use<>> {
         let Check::Steps(steps) = &self.check else {
             return None;
@@ -1392,6 +1442,7 @@ impl Render for ConnectionForm {
                     .gap(px(10.))
                     .children(rows),
             )
+            .children(self.marked(cx))
             .children(self.steps(cx))
             .child(
                 dialog_foot(palette)

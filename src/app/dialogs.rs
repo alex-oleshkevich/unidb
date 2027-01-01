@@ -19,6 +19,7 @@ use super::value_panel::ValuePanel;
 use crate::db::{Engine, Password};
 use crate::local::Approval;
 use crate::project::Connection;
+use crate::visible::{changed, short};
 
 const VALUE_WIDTH: f32 = 860.;
 const VALUE_HEIGHT: f32 = 600.;
@@ -201,33 +202,6 @@ impl Render for SaveAs {
     }
 }
 
-// The middle goes: a path tells where it is at the start and what it is at the end.
-// Marks that hide or reorder text would let a value look like another one
-fn short(text: &str, max: usize) -> String {
-    let chars: Vec<char> = text
-        .chars()
-        .map(|c| match c {
-            '\u{ad}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{feff}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}' => char::REPLACEMENT_CHARACTER,
-            c if c.is_control() => char::REPLACEMENT_CHARACTER,
-            c => c,
-        })
-        .collect();
-    if chars.len() <= max {
-        return chars.into_iter().collect();
-    }
-
-    let half = max / 2;
-    let start: String = chars[..half].iter().collect();
-    let end: String = chars[chars.len() - half..].iter().collect();
-    format!("{start}…{end}")
-}
-
 // Shown when a pulled project file points a known connection at another place
 pub struct Changed {
     pub connection: Connection,
@@ -336,8 +310,17 @@ impl Render for Changed {
             let before = find(approved, name);
             let after = find(&now, name);
             let is_changed = self.approved.is_some() && before != after;
-            let shown = |value: Option<String>| {
-                value.map_or_else(|| "–".to_string(), |value| short(&value, VALUE_CHARS))
+            let (before, after) = if is_changed {
+                let missing = || "–".to_string();
+                changed(
+                    &before.unwrap_or_else(missing),
+                    &after.unwrap_or_else(missing),
+                )
+            } else {
+                let shown = |value: Option<String>| {
+                    value.map_or_else(|| "–".to_string(), |value| short(&value, VALUE_CHARS))
+                };
+                (shown(before), shown(after))
             };
 
             row()
@@ -355,7 +338,7 @@ impl Render for Changed {
                         .min_w_0()
                         .font_family(mono.clone())
                         .text_size(px(13.))
-                        .child(shown(before)),
+                        .child(before),
                 )
                 .child(
                     div()
@@ -364,7 +347,7 @@ impl Render for Changed {
                         .font_family(mono.clone())
                         .text_size(px(13.))
                         .when(is_changed, |value| value.text_color(colors.draft))
-                        .child(shown(after)),
+                        .child(after),
                 )
         });
         let has_password = self.connection.target.engine() != Engine::Sqlite;

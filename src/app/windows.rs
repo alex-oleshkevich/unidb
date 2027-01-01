@@ -12,6 +12,7 @@ use super::shell::Shell;
 use super::{APP_ID, Opened, preferences, settings_window, theme};
 use crate::local::{AlreadyOpen, Claim};
 use crate::settings::Settings;
+use crate::visible::visible;
 
 struct Open {
     root: Option<PathBuf>,
@@ -34,7 +35,7 @@ pub fn open(opened: Opened, claim: Claim, cx: &mut App) {
     if let Some(project) = &opened.project {
         preferences::start(project.local.clone(), &project.state, cx);
     }
-    let options = rever_ui::window_options(APP_ID, &opened.name, cx);
+    let options = rever_ui::window_options(APP_ID, &visible(&opened.name), cx);
     gpui_kit::open_window(options, cx, move |window, cx| {
         theme::follow(window, cx);
         let root = opened.root();
@@ -138,6 +139,7 @@ impl Render for Notice {
 
 // Started from the desktop, the program has no other place to say it
 pub fn say_open(name: &str, cx: &mut App) {
+    let name = &visible(name);
     let options = rever_ui::window_options(APP_ID, name, cx);
     let message = format!("{name} is open in another window");
     gpui_kit::open_window(options, cx, move |window, cx| {
