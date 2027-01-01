@@ -3293,8 +3293,13 @@ fn a_file_on_a_server_opens_or_is_copied(cx: &mut TestAppContext) {
         click_at(window, up, MouseButton::Left, cx);
     });
     let name = folders[0].trim_start_matches("/tmp/");
-    wait_until("no folder", || opening.sees(name, cx));
+    // The folder is shared with the other tests, and only the rows in view are drawn
+    let above = format!("{}:/tmp", lab.bastion);
+    wait_until("not above", || {
+        opening.sees(&above, cx) || opening.sees(&format!("{above}/"), cx)
+    });
     opening.with(cx, |window, cx| window.input(name, cx));
+    wait_until("no folder", || opening.sees(name, cx));
     opening.press("enter", cx);
     wait_until("not back", || opening.sees("shop.db", cx));
     opening.with(cx, |window, cx| window.input("shop", cx));
