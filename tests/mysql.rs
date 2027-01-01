@@ -640,8 +640,6 @@ async fn says_that_a_float_is_rounded() {
 #[ignore = "needs a server"]
 async fn a_float_keeps_the_warnings() {
     let session = open(&server(ADDRESS), Access::ReadOnly).await;
-    let version = all(&session, "select version()").await;
-    let is_mariadb = version.texts()[0][0].contains("MariaDB");
     // More than are kept
     let many = format!("select 1{}", ", 1 as ' a'".repeat(250));
     for sql in [
@@ -669,7 +667,7 @@ async fn a_float_keeps_the_warnings() {
         assert!(told[3] == told[0] || told[3] == told[1], "{sql}: {told:?}");
 
         // MySQL drops its list at the ROLLBACK before each statement
-        if is_mariadb {
+        if is_mariadb(&session).await {
             finish(&mut session.run_page(sql, Limits::of(10).closed())).await;
             let asked = all(&session, "show warnings").await;
             assert!(!asked.rows.is_empty(), "{sql}");
