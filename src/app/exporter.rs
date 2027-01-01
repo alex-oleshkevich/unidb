@@ -67,6 +67,9 @@ pub struct Asked {
     pub scope: Scope,
 }
 
+// The server has taken the session of an export
+pub struct Answered;
+
 pub enum Wanted {
     Rows(Vec<Arc<Row>>),
     // Every row of the filter, read again through a connection of its own
@@ -134,6 +137,7 @@ pub struct Exporter {
 }
 
 impl EventEmitter<Asked> for Exporter {}
+impl EventEmitter<Answered> for Exporter {}
 
 impl Exporter {
     pub fn new(
@@ -294,7 +298,12 @@ impl Exporter {
             Place::Clipboard => "copied",
         };
         let claim = matches!(place, Place::Clipboard).then(|| Claim::new(cx));
-        let work = work(place, job, progress.clone(), cx);
+        // Told at once: the rest can be stopped or fail
+        let (exporter, mut told) = (cx.weak_entity(), cx.to_async());
+        let opened = move || {
+            exporter.update(&mut told, |_, cx| cx.emit(Answered)).ok();
+        };
+        let work = work(place, job, progress.clone(), opened, cx);
         let task = cx.spawn({
             let progress = progress.clone();
             async move |this, cx| {
@@ -365,7 +374,7 @@ impl Exporter {
             Err(error) => return self.fail(&error.to_string(), cx),
         };
         let claim = Claim::new(cx);
-        let work = work(Place::Clipboard, job, progress, cx);
+        let work = work(Place::Clipboard, job, progress, || {}, cx);
         self.failure = None;
         self._copy = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -538,12 +547,13 @@ impl Exporter {
     }
 }
 
-fn work(
+fn work<O: FnOnce()>(
     place: Place,
     job: Job,
     progress: Arc<Progress>,
+    opened: O,
     cx: &App,
-) -> impl Future<Output = Result<Option<String>>> + use<> {
+) -> impl Future<Output = Result<Option<String>>> + use<O> {
     let runtime = cx.global::<Runtime>().clone();
     let guard = StopOnDrop(progress.clone());
 
@@ -558,6 +568,7 @@ fn work(
             } => {
                 let runtime = runtime.clone();
                 let session = open(runtime, *connection, login, Access::ReadOnly, None).await?;
+                opened();
                 Source::Table { session, sql }
             }
         };
