@@ -1084,7 +1084,7 @@ impl QueryTab {
             limits.hold = hold;
         }
         let runtime = cx.global::<Runtime>().clone();
-        let session = self.session.clone();
+        let session = self.session.clone().filter(|it| !it.is_closed());
         let connection = self.connection.clone();
         let login = self.login.clone();
         let access = self.access;
@@ -1163,13 +1163,18 @@ impl QueryTab {
                 }
 
                 let goes_on = this.update_in(cx, |this, window, cx| {
+                    // A lost connection is told by its error
+                    let is_closed = session.is_closed() && this.session.is_some();
+                    this.results[index].is_session_closed = is_closed;
                     let goes_on = matches!(
                         this.results[index].state,
                         RunState::Finished {
                             end: End::Complete { .. },
                             ..
                         } | RunState::Closed { .. }
-                    ) && number + 1 < this.total;
+                    ) && number + 1 < this.total
+                        // The next one would miss the transaction and the temporary tables
+                        && !is_closed;
                     if !goes_on {
                         this.keep(index + 1, window, cx);
                     }
@@ -1835,9 +1840,9 @@ impl QueryTab {
                 .text_color(palette.error)
                 .child(headline(error))
         });
-        let doubt = pane.may_have_written.then(|| {
+        let note = |id: &'static str, text: &'static str| {
             div()
-                .id("may-have-written")
+                .id(id)
                 .role(Role::Status)
                 .test_support()
                 .flex_none()
@@ -1846,10 +1851,21 @@ impl QueryTab {
                 .border_t_1()
                 .border_color(palette.line)
                 .bg(palette.panel)
-                .child(
-                    "The connection ended before the server answered. \
-                     The statement may have been carried out",
-                )
+                .child(text)
+        };
+        let doubt = pane.may_have_written.then(|| {
+            note(
+                "may-have-written",
+                "The connection ended before the server answered. \
+                 The statement may have been carried out",
+            )
+        });
+        let closed = pane.is_session_closed.then(|| {
+            note(
+                "session-closed",
+                "The server did not answer the request to stop, so the connection was closed. \
+                 An open transaction was rolled back, and temporary tables are gone",
+            )
         });
         let has_columns = pane.grid.read(cx).delegate().has_columns();
         let body = match &pane.state {
@@ -1874,6 +1890,7 @@ impl QueryTab {
             .children(strip.map(|offline| offline.strip(cx)))
             .children(reason)
             .children(doubt)
+            .children(closed)
             .into_any_element()
     }
 
