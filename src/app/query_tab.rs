@@ -36,6 +36,7 @@ use super::cell_menu::{
 };
 use super::clipboard::copy as copy_text;
 use super::controls::{menu_item, normal, segments, small, text_input};
+use super::dialogs::ignore_held;
 use super::exporter::{Asked, Exporter, NOTHING_MARKED, Scope, Wanted};
 use super::grid::{Grid, GridView};
 use super::history_panel::HistoryPanel;
@@ -1784,6 +1785,7 @@ impl QueryTab {
                 let cancel = tab.clone();
 
                 v_flex()
+                    .capture_key_down(ignore_held)
                     .w(px(276.))
                     .gap(px(10.))
                     .text_color(palette.text)

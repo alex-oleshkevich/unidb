@@ -8,6 +8,8 @@ use gpui_kit::{
 };
 use rever_ui::Palette;
 
+use super::dialogs::ignore_held;
+
 struct ThemedPrompt {
     message: SharedString,
     detail: Option<SharedString>,
@@ -58,6 +60,7 @@ impl Render for ThemedPrompt {
             .rounded(px(6.))
             .shadow_lg()
             .text_color(palette.text)
+            .capture_key_down(ignore_held)
             .on_key_down(
                 cx.listener(move |this, event: &gpui_kit::KeyDownEvent, window, cx| {
                     let focused = this
