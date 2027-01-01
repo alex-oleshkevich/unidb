@@ -6,15 +6,15 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::v_flex;
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use rever_ui::Palette;
 
 use super::CloseForm;
 use super::controls::{normal, text_input};
-use super::dialogs::{dialog_foot, dialog_frame, dialog_head};
+use super::dialogs::{dialog_foot, dialog_frame, dialog_head, ignore_held, is_enter};
 use crate::db::Password;
 use crate::ssh::{Question, QuestionKind};
 
@@ -46,13 +46,8 @@ impl SshQuestion {
             &secret,
             window,
             |this, _, event: &InputEvent, window, cx| {
-                let is_key = matches!(event, InputEvent::Change | InputEvent::PressEnter { .. });
-                if is_key && this.quiet_since.elapsed() < PAUSE {
-                    this.quiet_since = Instant::now();
-                    this.secret
-                        .update(cx, |secret, cx| secret.set_value("", window, cx));
-                } else if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.accept(cx);
+                if matches!(event, InputEvent::Change) {
+                    this.is_too_soon(window, cx);
                 }
             },
         )
@@ -90,6 +85,43 @@ impl SshQuestion {
         }
     }
 
+    fn is_too_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let is_too_soon = self.quiet_since.elapsed() < PAUSE;
+        if is_too_soon {
+            self.quiet_since = Instant::now();
+            self.secret
+                .update(cx, |secret, cx| secret.set_value("", window, cx));
+        }
+
+        is_too_soon
+    }
+
+    // A key that answers nothing is still a key, and the pause starts after it
+    fn before_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        // Shift+Space types a space, so its own change restarts the pause or keeps the text
+        let answers_nothing = match stroke.key.as_str() {
+            "enter" => event.is_held || stroke.modifiers.modified(),
+            "space" => event.is_held,
+            _ => false,
+        };
+        if answers_nothing && self.secret.read(cx).value().is_empty() {
+            self.quiet_since = Instant::now();
+        }
+        ignore_held(event, window, cx);
+    }
+
+    // The buttons answer Enter themselves
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if is_enter(event) && self.secret.focus_handle(cx).is_focused(window) {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !self.is_too_soon(window, cx) {
+                self.accept(cx);
+            }
+        }
+    }
+
     fn accept(&mut self, cx: &mut Context<Self>) {
         let answer = match self.kind {
             QuestionKind::HostKey | QuestionKind::Confirm => "yes".to_string(),
@@ -123,7 +155,9 @@ impl Render for SshQuestion {
             .children(self.lines.iter().map(|line| div().child(line.clone())));
 
         dialog_frame(560., cx)
-            .key_context("ConnectionForm")
+            .key_context("ConnectionForm Guarded")
+            .capture_key_down(cx.listener(Self::before_key))
+            .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(|_, _: &CloseForm, _, cx| cx.emit(None)))
             .child(
                 dialog_head(palette).child(

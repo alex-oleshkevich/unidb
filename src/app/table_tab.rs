@@ -27,7 +27,7 @@ use super::cell_menu::{
 };
 use super::clipboard::copy as copy_text;
 use super::controls::{menu_item, normal, segments, small};
-use super::exporter::{Asked, Exporter, NOTHING_MARKED, Scope, Wanted};
+use super::exporter::{Answered, Asked, Exporter, NOTHING_MARKED, Scope, Wanted};
 use super::fragment::highlighter;
 use super::grid::{Grid, GridEvent, GridView, Header, grid_state, short};
 use super::offline::Offline;
@@ -183,6 +183,10 @@ impl TableTab {
             Exporter::new(engine, table.name.clone(), scopes, window, cx)
         });
         cx.subscribe(&exporter, Self::export).detach();
+        cx.subscribe_in(&exporter, window, |this, _, _: &Answered, window, cx| {
+            this.recheck(Heard::Answer, window, cx);
+        })
+        .detach();
         cx.observe(&exporter, |_, _, cx| cx.notify()).detach();
 
         Self {
@@ -331,7 +335,8 @@ impl TableTab {
 
         Some(async move {
             let run = |session: &Session| session.run_value(sql);
-            let (_, rows) = read(reader, runtime, connection, login, run).await?;
+            // The value panel tells of its own answer
+            let (_, rows) = read(reader, runtime, connection, login, run, || {}).await?;
             if rows.len() > 1 {
                 return Err(DbError::new(
                     "Another row looks the same, so the rest is not shown",
@@ -813,12 +818,20 @@ impl TableTab {
         let login = self.login.clone();
         let catalog = Arc::downgrade(&catalog);
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
+            let (tab, mut told) = (this.clone(), cx.clone());
+            // Told as the page begins to come: Stop gives up the rest
+            let answered = move || {
+                tab.update_in(&mut told, |tab, window, cx| {
+                    tab.recheck(Heard::Answer, window, cx);
+                })
+                .ok();
+            };
             let text = sql.text.clone();
             let run = |session: &Session| {
                 reach.set(Reach::Sent);
                 session.run_page(text, limits)
             };
-            let result = read(reader, runtime, connection, login, run).await;
+            let result = read(reader, runtime, connection, login, run, answered).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(read) => {
                     this.recheck(Heard::Answer, window, cx);
@@ -1486,6 +1499,7 @@ async fn read(
     connection: Connection,
     login: Login,
     start: impl FnOnce(&Session) -> Run,
+    mut answered: impl FnMut(),
 ) -> Result<(Vec<Column>, Vec<Row>), DbError> {
     // Nothing is sent yet, so a new session cannot make it run twice
     reader.drop_dead().await;
@@ -1505,7 +1519,10 @@ async fn read(
             break;
         };
         match event {
-            Event::Columns(found) => columns = found,
+            Event::Columns(found) => {
+                columns = found;
+                answered();
+            }
             Event::Rows(batch) => rows.extend(batch),
             Event::LimitReached | Event::Messages(_) => {}
             Event::Finished(End::Failed(error)) => {

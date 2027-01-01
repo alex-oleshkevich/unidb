@@ -14,9 +14,9 @@ use common::ssh::{self, Lab};
 use gpui_kit::component::Theme;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ClipboardItem, ElementId, InputEvent as _, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, TestAppContext,
-    Window, point, px, size,
+    AnyWindowHandle, App, AppContext as _, ClipboardItem, ElementId, InputEvent as _, KeyDownEvent,
+    KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, TestAppContext, Window, point, px, size,
 };
 use secrecy::ExposeSecret as _;
 use tempfile::TempDir;
@@ -51,6 +51,16 @@ user = "ann"
 tls = "unverified"
 cert = "ann.pem"
 key = "ann.key"
+"#;
+
+// A file on a server, so there is an approval to give and no password to type
+const FAR_SQLITE_FILE: &str = r#"
+[[connections]]
+id = "till"
+name = "till"
+engine = "sqlite"
+path = "/srv/till.db"
+ssh_host = "gate"
 "#;
 
 #[derive(Default)]
@@ -380,6 +390,29 @@ impl Opening {
         self.with(cx, |window, cx| window.press(key, cx));
     }
 
+    // What the keyboard sends for a key that was down before: repeats, then the release
+    fn hold(&self, key: &'static str, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| {
+            let keystroke = Keystroke::parse_with_os(key, cx.platform_info().os).unwrap();
+            for _ in 0..3 {
+                let down = KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: true,
+                    prefer_character_input: false,
+                };
+                window.dispatch_event(down.to_platform_input(), cx);
+                window.render_frame(cx);
+            }
+            let keystroke = keystroke.clone();
+            window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn is_waiting_for_approval(&self, cx: &mut TestAppContext) -> bool {
+        self.with(cx, |window, _| window.try_find("approve").is_some())
+    }
+
     fn is_asked(&self, cx: &mut TestAppContext) -> bool {
         self.with(cx, |window, _| window.has_active_prompt())
     }
@@ -605,30 +638,85 @@ fn a_question_closes_the_menu_behind_it(cx: &mut TestAppContext) {
 }
 
 // A long project file can not push a row out of sight and have it approved unseen.
-// GIVEN a small window and a connection whose host, user and key path are very long
+// GIVEN a small window and a connection whose values are very long, with and without a password
 // WHEN the user presses Enter in the approval dialog again and again
 // THEN each press shows the next page, and only the one after the last page approves
 #[gpui_kit::test]
 fn hidden_rows_are_shown_before_they_are_approved(cx: &mut TestAppContext) {
     let long = "long/".repeat(500);
-    let file = KEY_FILE
+    let server = KEY_FILE
         .replace("ann.pem", &format!("{long}ann.pem"))
         .replace("ann.key", &format!("{long}ann.key"))
         .replace("127.0.0.1", &long)
         .replace("\"ann\"", &format!("{long:?}"));
-    let opening = open(&file, cx);
-    cx.simulate_window_resize(opening.window, size(px(800.), px(340.)));
+    let file = FAR_SQLITE_FILE.replace("till.db", &format!("{long}{long}till.db"));
 
-    let mut presses = 0;
-    while opening.with(cx, |window, _| {
-        window.try_find_by_label("Password").is_some()
-    }) {
-        opening.with(cx, |window, cx| window.press("enter", cx));
-        presses += 1;
-        assert!(presses < 20);
+    // The file has fewer rows, so it takes a lower window to hide one
+    for (file, height) in [(server, 340.), (file, 200.)] {
+        let opening = open(&file, cx);
+        cx.simulate_window_resize(opening.window, size(px(800.), px(height)));
+
+        let mut presses = 0;
+        while opening.is_waiting_for_approval(cx) {
+            opening.press("enter", cx);
+            presses += 1;
+            assert!(presses < 20);
+        }
+
+        assert!(presses > 1, "{presses} at {height}");
+        opening.with(cx, |window, cx| {
+            window.dispatch_action(Box::new(CloseWindow), cx)
+        });
+        cx.run_until_parked();
     }
+}
 
-    assert!(presses > 2, "{presses}");
+// A key that was down before the approval came up is no answer to it.
+// GIVEN an approval dialog with a password field, and one of a SQLite file on a server without
+// WHEN Enter, Ctrl+Enter, Shift+Enter or Space repeat in it and are released
+// THEN the connection still waits for approval
+// AND a new press of Enter approves it
+#[gpui_kit::test]
+fn a_held_key_approves_nothing(cx: &mut TestAppContext) {
+    for file in [KEY_FILE, FAR_SQLITE_FILE] {
+        let opening = open(file, cx);
+
+        for key in ["enter", "secondary-enter", "shift-enter", "space"] {
+            opening.hold(key, cx);
+            assert!(opening.is_waiting_for_approval(cx), "{key} in {file}");
+        }
+        opening.press("enter", cx);
+
+        assert!(!opening.is_waiting_for_approval(cx), "{file}");
+        opening.with(cx, |window, cx| {
+            window.dispatch_action(Box::new(CloseWindow), cx)
+        });
+        cx.run_until_parked();
+    }
+}
+
+// Enter is for the dialog, wherever in it the focus is.
+// GIVEN an approval dialog with a password field, and one without
+// WHEN the user clicks an empty place of the dialog and presses Enter
+// THEN the connection is approved
+#[gpui_kit::test]
+fn enter_approves_after_a_click_in_the_dialog(cx: &mut TestAppContext) {
+    for file in [KEY_FILE, FAR_SQLITE_FILE] {
+        let opening = open(file, cx);
+
+        opening.with(cx, |window, cx| {
+            let button = window.find("approve").bounds();
+            let beside = point(button.left() - px(200.), button.center().y);
+            click_at(window, beside, MouseButton::Left, cx);
+        });
+        opening.press("enter", cx);
+
+        assert!(!opening.is_waiting_for_approval(cx), "{file}");
+        opening.with(cx, |window, cx| {
+            window.dispatch_action(Box::new(CloseWindow), cx)
+        });
+        cx.run_until_parked();
+    }
 }
 
 fn click(window: &mut Window, y: f32, button: MouseButton, cx: &mut App) {
@@ -849,6 +937,10 @@ fn asks_before_it_overwrites_what_it_can_not_read(cx: &mut TestAppContext) {
 
     opening.press("secondary-s", cx);
     assert!(opening.is_asked(cx));
+    // Overwrite is the default answer, and a key still held does not give it
+    opening.hold("enter", cx);
+    assert!(opening.is_asked(cx));
+    assert_eq!(fs::read(&path).unwrap(), latin);
     opening.press("escape", cx);
     assert!(!opening.is_asked(cx));
     assert_eq!(fs::read(&path).unwrap(), latin);
@@ -1487,14 +1579,20 @@ fn a_key_opens_the_scratchpad(cx: &mut TestAppContext) {
 // GIVEN a query on a connection that may only read
 // WHEN "Read-only" in the status bar is clicked
 // THEN the tab asks whether to allow writes
+// AND an Enter that repeats does not allow them, and a new press does
 #[gpui_kit::test]
 fn the_status_bar_leads_to_allowing_writes(cx: &mut TestAppContext) {
-    let opening = open(SQLITE_FILE, cx);
+    // Production asks for the name first, and there a key alone allows nothing
+    let opening = open(&format!("{SQLITE_FILE}kind = \"local\"\n"), cx);
     assert!(!opening.sees("Allow", cx));
 
     opening.with(cx, |window, cx| window.click("status-read-only", cx));
 
     assert!(opening.sees("Allow", cx));
+    opening.hold("enter", cx);
+    assert!(opening.sees("Allow", cx));
+    opening.press("enter", cx);
+    assert!(!opening.sees("Allow", cx));
 }
 
 // The rows keep their room in a small window.
@@ -2577,6 +2675,138 @@ fn a_timeout_does_not_end_offline(cx: &mut TestAppContext) {
     }
 }
 
+// A tab with a session, a tree that could not read the file, and the file readable again
+fn open_marked(timeout: u32, cx: &mut TestAppContext) -> Opening {
+    let opening = open_timed(timeout, cx);
+    let file = opening.root.path().join("till.db");
+    fs::write(&file, "").unwrap();
+    opening.with(cx, |window, cx| {
+        window.input("create table ran (id integer)", cx);
+    });
+    opening.press("secondary-enter", cx);
+    wait_until("the query did not run", || {
+        opening.is_online(cx) && opening.outcomes() == [Outcome::Done]
+    });
+    let content = fs::read(&file).unwrap();
+    fs::write(&file, "x".repeat(content.len())).unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+    fs::write(&file, content).unwrap();
+
+    opening
+}
+
+// The second statement answers nothing by itself
+const ANSWER_THEN_ENDLESS: &str = "select 1; insert into ran with recursive n(i) as \
+    (select 1 union all select i + 1 from n where i < 300000000) select count(*) from n";
+
+// An answer clears "offline" also when the script is stopped after it.
+// GIVEN a connection that is offline, and a tab whose server answers again
+// WHEN a script of "select 1" and an endless insert is run, and Stop is clicked
+// THEN the connection is not offline any more
+#[gpui_kit::test]
+fn a_stopped_script_ends_offline(cx: &mut TestAppContext) {
+    let opening = open_marked(0, cx);
+    opening.press("secondary-a", cx);
+    opening.paste(ANSWER_THEN_ENDLESS, cx);
+    opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
+    wait_until("the insert does not run", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes().len() == 2 && opening.sees("Stop", cx)
+    });
+
+    opening.with(cx, |window, cx| window.click("stop", cx));
+
+    wait_until("not stopped", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes().len() == 3
+    });
+    wait_until("still offline", || opening.is_online(cx));
+}
+
+// The statement timeout of a later statement does not take back the answer of an earlier one.
+// GIVEN a connection that is offline, and a tab whose server answers again
+// WHEN a script of "select 1" and an endless insert is stopped by the timeout of 1 s
+// THEN the connection is not offline any more
+#[gpui_kit::test]
+fn a_timed_out_script_ends_offline(cx: &mut TestAppContext) {
+    let opening = open_marked(1, cx);
+    opening.press("secondary-a", cx);
+    opening.paste(ANSWER_THEN_ENDLESS, cx);
+    opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
+
+    wait_until("it was not stopped", || {
+        opening.with(cx, |_, _| {});
+        opening.outcomes().first() == Some(&Outcome::TimedOut)
+    });
+    wait_until("still offline", || opening.is_online(cx));
+}
+
+// The table "items" with two rows on the screen, a tree that could not read the file, and the file
+// readable again
+fn open_marked_items(cx: &mut TestAppContext) -> Opening {
+    let opening = open_items(cx);
+    let file = opening.root.path().join("till.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("insert into items values (7), (9223372036854775807)")
+        .unwrap();
+    opening.filter("id > 0", cx);
+    opening.wait_for("rows", cx, |window| {
+        !window.find_all_by_label("7").is_empty()
+    });
+    let content = fs::read(&file).unwrap();
+    fs::write(&file, "x".repeat(content.len())).unwrap();
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+    fs::write(&file, content).unwrap();
+
+    opening
+}
+
+// A page that has begun to come is an answer, also when it is stopped.
+// GIVEN a table and a connection that is offline
+// WHEN a page gives its first row and no more
+// THEN the connection is not offline any more, while Stop is still offered
+#[gpui_kit::test]
+fn a_page_that_begins_ends_offline(cx: &mut TestAppContext) {
+    let opening = open_marked_items(cx);
+
+    // The second row counts to the largest id in the table
+    opening.filter(
+        "id = 7 or id <= (with recursive n(x) as (select 1 union all select x + 1 from n \
+         where x < 300000000) select count(*) from n)",
+        cx,
+    );
+
+    wait_until("still offline", || {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        opening.sees("Stop", cx) && opening.is_online(cx)
+    });
+    opening.with(cx, |window, cx| window.click("stop", cx));
+    assert!(opening.is_online(cx));
+}
+
+// An export reads the server too, also one that then fails.
+// GIVEN a table and a connection that is offline
+// WHEN the rows of the filter are saved into a folder that is not there
+// THEN the connection is not offline any more
+#[gpui_kit::test]
+fn an_export_ends_offline(cx: &mut TestAppContext) {
+    let opening = open_marked_items(cx);
+
+    opening.with(cx, |window, cx| window.click("export-button", cx));
+    opening.with(cx, |window, cx| window.click("export-save", cx));
+    opening.with(cx, |_, _| {});
+    let path = opening.root.path().join("gone/items.csv");
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+
+    wait_until("still offline", || {
+        opening.with(cx, |_, _| {});
+        opening.is_online(cx)
+    });
+}
+
 // A database of its own on the test server, with ORDERS in it
 struct Served {
     runtime: Runtime,
@@ -2784,6 +3014,91 @@ fn only_the_user_sends_an_ended_page_again(cx: &mut TestAppContext) {
         opening.with(cx, |_, _| {});
         served.sleepers() == 1
     });
+}
+
+// An answer clears "offline" also when the mark came in the middle of the script.
+// GIVEN a script whose first statement has answered, and a tree that loses the server after that
+// WHEN the server is back and the second statement answers
+// THEN the connection is not offline any more, and it stays so after Stop
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_later_answer_of_a_script_ends_offline(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_mid_script", cx);
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| {
+        // The last one answers nothing before its end
+        let last = "do 'begin perform pg_sleep(60); end'";
+        window.input(&format!("select 1; select pg_sleep(8); {last}"), cx);
+    });
+    opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
+    wait_until("the first statement did not answer", || {
+        opening.with(cx, |_, _| {});
+        served.sleepers() == 1 && outcomes(&served.history).len() == 1
+    });
+
+    served.go_away("state <> 'active'");
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+    served.accept(true);
+    // The second statement is still running, so nothing has answered since the mark
+    assert_eq!(outcomes(&served.history).len(), 1);
+
+    wait_until("still offline", || {
+        opening.with(cx, |_, _| {});
+        outcomes(&served.history).len() == 2 && opening.is_online(cx)
+    });
+    opening.with(cx, |window, cx| window.click("stop", cx));
+    wait_until("not stopped", || {
+        opening.with(cx, |_, _| {});
+        served.sleepers() == 0
+    });
+    assert!(opening.is_online(cx));
+}
+
+// The last statement of a script is heard, also when an earlier one could not bring the tree back.
+// GIVEN a connection that is offline, and a server that still takes no new session
+// WHEN "select 1" answers, the server takes sessions again, and the last statement ends
+// THEN the connection is not offline any more
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn the_last_statement_of_a_script_ends_offline(cx: &mut TestAppContext) {
+    let (opening, served) = open_served("ended_last", cx);
+    opening.press("secondary-shift-s", cx);
+    opening.with(cx, |window, cx| window.input("select 0", cx));
+    opening.press("secondary-enter", cx);
+    wait_until("the tab has no session", || {
+        opening.with(cx, |_, _| {});
+        outcomes(&served.history).len() == 1
+    });
+    // The session of the tab is the newest one
+    served.go_away(
+        "backend_start < (select max(backend_start) from pg_stat_activity \
+         where datname = 'ended_last')",
+    );
+    opening.with(cx, |window, cx| window.click("refresh", cx));
+    wait_until("not offline", || opening.sees("Reconnect", cx));
+
+    opening.press("secondary-a", cx);
+    opening.paste("select 1; do 'begin perform pg_sleep(8); end'", cx);
+    opening.with(cx, |window, cx| window.press("secondary-shift-enter", cx));
+    wait_until("the first statement did not answer", || {
+        opening.with(cx, |_, _| {});
+        served.history.list("").unwrap().len() == 2
+    });
+    // The look that this answer started is refused
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(2) {
+        opening.with(cx, |_, _| {});
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(opening.sees("Reconnect", cx));
+    served.accept(true);
+
+    wait_until("still offline", || {
+        opening.with(cx, |_, _| {});
+        outcomes(&served.history).len() == 3 && opening.is_online(cx)
+    });
+    assert_eq!(outcomes(&served.history), [Outcome::Done; 3]);
 }
 
 // A refused login is not "offline", and the page it kept back is read all the same.
@@ -3432,6 +3747,64 @@ fn a_window_connects_through_ssh(cx: &mut TestAppContext) {
     wait_until("not offline", || opening.sees("Reconnect", cx));
     opening.with(cx, |window, cx| window.click("reconnect", cx));
     wait_until("no way back", || opening.is_online(cx));
+}
+
+// A key that was down before `ssh` asked is no answer to it.
+// GIVEN a server behind "bastion", whose key nobody has seen
+// WHEN Enter repeats in the question and is released
+// THEN the question stays, neither trusted nor refused
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_held_enter_answers_no_host_key(cx: &mut TestAppContext) {
+    let lab = Lab::new();
+    fs::write(lab.known(), "").unwrap();
+    let opening = open_through(&lab, cx);
+    let is_asked = |cx: &mut TestAppContext| {
+        opening.with(cx, |window, _| window.try_find("ssh-text").is_some())
+    };
+    wait_until("no question", || is_asked(cx));
+
+    opening.hold("enter", cx);
+
+    assert!(is_asked(cx));
+    assert_eq!(fs::read_to_string(lab.known()).unwrap(), "");
+}
+
+// The same for the field of a passphrase.
+// GIVEN a server whose key file has a passphrase
+// WHEN Enter repeats in the field after its first moment, and typing goes on right after it
+// THEN nothing is sent, and the question stays
+#[gpui_kit::test]
+#[ignore = "needs a server"]
+fn a_held_enter_sends_no_passphrase(cx: &mut TestAppContext) {
+    let lab = Lab::new();
+    let config = fs::read_to_string(lab.config()).unwrap();
+    let locked = format!(
+        "Host {}\n  IdentityFile {}\n  IdentityAgent none\n",
+        lab.bastion,
+        lab.key("locked").display()
+    );
+    fs::write(lab.config(), locked + &config).unwrap();
+    let opening = open_through(&lab, cx);
+    wait_until("no question", || {
+        opening.with(cx, |window, _| window.try_find("ssh-text").is_some())
+    });
+    assert!(opening.sees("SSH answer", cx));
+    thread::sleep(Duration::from_millis(600));
+
+    opening.hold("enter", cx);
+
+    assert!(opening.sees("SSH answer", cx));
+
+    // The key stays down past the pause, and typing goes on right after it is released
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(300));
+        opening.hold("enter", cx);
+    }
+    opening.with(cx, |window, cx| window.input("select", cx));
+    opening.press("enter", cx);
+
+    assert!(opening.sees("SSH answer", cx));
 }
 
 // A refused host key is no connection, and nobody asks again by itself.

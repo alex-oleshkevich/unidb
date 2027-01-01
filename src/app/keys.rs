@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui_kit::component::input::ShowCompletions;
-use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke};
+use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, NoAction};
 
 use super::{
     CloseForm, CloseTab, CloseWindow, CopyCell, FilterTree, GoToObject, MarkAll, MarkDown,
@@ -284,6 +284,10 @@ fn bindings(chosen: &ChosenKeys, cx: &App) -> Vec<KeyBinding> {
         ("enter", OpenRow.boxed_clone(), "Tree"),
         ("escape", FilterTree.boxed_clone(), "TreeFilter"),
         ("escape", CloseForm.boxed_clone(), "ConnectionForm"),
+        // The dialog takes these itself: a field does not tell a held key from a pressed one
+        ("enter", NoAction.boxed_clone(), "Guarded > Input"),
+        ("shift-enter", NoAction.boxed_clone(), "Guarded > Input"),
+        ("secondary-enter", NoAction.boxed_clone(), "Guarded > Input"),
         ("escape", CloseWindow.boxed_clone(), "Settings"),
         ("secondary-w", CloseWindow.boxed_clone(), "Settings"),
     ];
