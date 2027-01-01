@@ -12,8 +12,8 @@ use super::MAX_MESSAGE_CHARS;
 use super::bridge::Bridge;
 use super::run::{Answer, Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
 use super::{
-    Access, CANCEL_TIMEOUT, DbError, Engine, KEEPALIVE_AFTER, PING_TIMEOUT, Password, Server, Tls,
-    first_word, only_reads, tls,
+    Access, CANCEL_TIMEOUT, DbError, Engine, KEEPALIVE_AFTER, MAX_RESULT_LONG_BYTES, PING_TIMEOUT,
+    Password, Server, Tls, first_word, only_reads, tls,
 };
 use crate::split::{Scan, Token};
 
@@ -38,6 +38,9 @@ const ENDS_SESSION: [u16; 3] = [1053, 1927, 3169];
 const MYSQL_IDLE_TOO_LONG: &str = "4031";
 // What the server answers to a write in a read-only transaction
 const READ_ONLY_REFUSED: &str = "1792";
+// The client's own limit: left to the driver it is the server's limit for what the server takes,
+// 16 MB on MariaDB, and a longer row ends the connection
+const MAX_ROW_BYTES: usize = MAX_RESULT_LONG_BYTES;
 // All that a read-only connection sends. A list of what to refuse does not hold: MariaDB has
 // many statements that turn the mode off or slip past it, as SET STATEMENT, CALL and XA do
 const READING: [&str; 14] = [
@@ -122,6 +125,7 @@ impl MySql {
             .pass(password.map(|password| password.expose_secret()))
             .db_name(schema.or(server.database.as_deref()))
             .prefer_socket(false)
+            .max_allowed_packet(Some(MAX_ROW_BYTES))
             // The driver leaves the pause and the number of the questions to the system
             .tcp_keepalive(Some(KEEPALIVE_AFTER))
             .ssl_opts(ssl);
@@ -289,16 +293,6 @@ impl MySql {
     }
 
     async fn guard(&mut self, sql: &str) -> Result<(), DbError> {
-        if !is_reading(sql) {
-            return Err(DbError {
-                code: Some(READ_ONLY_REFUSED.into()),
-                ..DbError::new(
-                    "Not run: a read-only connection takes only statements that read, as select, \
-                     show, explain and set do, and no /*! ... */ comment in their first words",
-                )
-            });
-        }
-
         // The driver always allows several statements in one text; a prepare on the server does not
         let statement = self
             .conn
@@ -309,6 +303,17 @@ impl MySql {
             .close(statement)
             .await
             .map_err(|error| db_error(error, sql))?;
+
+        // After the prepare, so that a mistake in the words is told by the server
+        if !is_reading(sql) {
+            return Err(DbError {
+                code: Some(READ_ONLY_REFUSED.into()),
+                ..DbError::new(
+                    "Not run: a read-only connection takes only statements that read, as select, \
+                     show, explain and set do, and no /*! ... */ comment in their first words",
+                )
+            });
+        }
 
         // With completion_type=1 a plain ROLLBACK opens the next transaction, one that can write
         for step in [
@@ -351,11 +356,7 @@ fn is_reading(sql: &str) -> bool {
     }
 
     match first.as_str() {
-        // SET STATEMENT runs another statement with the mode lifted
-        "set" => match scan.next() {
-            Some(Token::Word(next)) => !next.eq_ignore_ascii_case("statement"),
-            next => matches!(next, Some(Token::Name | Token::Symbol('@'))),
-        },
+        "set" => sets_the_session(sql, scan),
         // ANALYZE TABLE writes statistics, on MariaDB also under the read-only mode
         "analyze" => match scan.next() {
             Some(Token::Word(next)) => !["table", "tables", "local", "no_write_to_binlog"]
@@ -364,6 +365,27 @@ fn is_reading(sql: &str) -> bool {
             next => next == Some(Token::Symbol('(')),
         },
         _ => true,
+    }
+}
+
+// SET STATEMENT runs another statement with the mode lifted, SET PASSWORD and SET DEFAULT ROLE
+// change an account (MySQL 8.4 crashes on the second in this mode), and PERSIST writes the
+// server's own file. A comment the server runs hides words, and what is a string depends on the
+// sql_mode, so the comment and PERSIST are looked for in the whole text
+fn sets_the_session(sql: &str, mut scan: Scan) -> bool {
+    let text = sql.to_ascii_lowercase();
+    if ["/*!", "/*m!", "persist"]
+        .iter()
+        .any(|hidden| text.contains(hidden))
+    {
+        return false;
+    }
+
+    match scan.next() {
+        Some(Token::Word(next)) => !["statement", "default", "password"]
+            .iter()
+            .any(|word| next.eq_ignore_ascii_case(word)),
+        next => matches!(next, Some(Token::Name | Token::Symbol('@'))),
     }
 }
 

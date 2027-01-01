@@ -14,6 +14,11 @@ cleanup
 scripts/test-certs.sh "$certs"
 docker build -q -t unidb-test-sshd -f scripts/test-sshd.Dockerfile scripts >/dev/null
 docker network create unidb-test >/dev/null
+# At once: one after another they take most of the start
+for image in postgres:18 mysql:8.4 mariadb:11.8; do
+    docker pull -q "$image" >/dev/null &
+done
+wait
 
 docker create --name unidb-test-postgres --memory 512m --cpus 2 --cpu-shares 256 \
     --network unidb-test --network-alias postgres --network-alias database -e POSTGRES_PASSWORD=test \
