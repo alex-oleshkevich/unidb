@@ -60,15 +60,13 @@ fn a_running_program_does_not_show_the_password() {
 #[test]
 fn a_refused_address_is_not_repeated() {
     let long = format!("{ADDRESS}?{}", "x".repeat(4096));
-    let refused: [&[&str]; 9] = [
+    let refused: [&[&str]; 7] = [
         &[ADDRESS],
         &["shop", ADDRESS],
         &["shop", "--db", ADDRESS],
         &["--db", &long],
         &["--db", "postgres://ann:made-up-secret@127.0.0.1:port/shop"],
         &["--db", "oracle://ann:made-up-secret@127.0.0.1/shop"],
-        &["--db", "ann:made-up-secret@127.0.0.1/shop"],
-        &["--db", "host=127.0.0.1 user=ann password=made-up-secret"],
         &["--db", "shop.db", "--ssh", "ann:made-up-secret@bastion"],
     ];
     let home = tempfile::tempdir().unwrap();

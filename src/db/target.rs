@@ -176,8 +176,12 @@ fn may_hold_password(address: &str) -> bool {
     let has_login = address
         .rsplit_once('@')
         .is_some_and(|(login, _)| login.contains(':'));
+    let has_field = address
+        .to_lowercase()
+        .replace(' ', "")
+        .contains("password=");
 
-    !address.starts_with(['/', '.', '~']) && (has_login || address.contains("password="))
+    !address.starts_with(['/', '.', '~']) && (has_login || has_field)
 }
 
 // Tells what the address asks for from what it leaves to the default
