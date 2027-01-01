@@ -107,6 +107,11 @@ impl State {
         self.approvals.get(&key(project_id, connection_id))
     }
 
+    pub fn has_approvals(&self, project_id: &str) -> bool {
+        let own = key(project_id, "");
+        self.approvals.keys().any(|it| it.starts_with(&own))
+    }
+
     // Never from the project file: it comes from git, and its "kind" is only what it claims
     pub fn access(&self, project_id: &str, connection: &Connection) -> Access {
         self.approval(project_id, &connection.connection_id)
