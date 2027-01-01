@@ -115,7 +115,7 @@ impl Traffic {
             }
             true
         };
-        carry(from, to, self.delay, see, |_| {}).await;
+        carry(from, to, self.delay, see, || {}).await;
     }
 
     async fn down(
@@ -124,14 +124,14 @@ impl Traffic {
         to: OwnedWriteHalf,
         has_cancel: Arc<AtomicBool>,
     ) {
-        let arrives = |_| {
+        let arrives = || {
             if has_cancel.swap(false, Ordering::SeqCst) {
                 self.unanswered_cancels.fetch_sub(1, Ordering::SeqCst);
             } else {
                 self.unanswered_watched.store(false, Ordering::SeqCst);
             }
         };
-        carry(from, to, self.delay, |_| true, arrives).await;
+        carry(from, to, self.delay, |_: &[u8]| true, arrives).await;
     }
 
     fn overlap(&self, what: &str, text: &str) {
@@ -149,7 +149,7 @@ async fn carry(
     mut to: OwnedWriteHalf,
     delay: Duration,
     mut see: impl FnMut(&[u8]) -> bool,
-    mut arrives: impl FnMut(&[u8]),
+    mut arrives: impl FnMut(),
 ) {
     let (sent, mut held) = mpsc::channel::<(Instant, Vec<u8>)>(64);
     let read = async move {
@@ -168,7 +168,7 @@ async fn carry(
     let write = async move {
         while let Some((at, bytes)) = held.recv().await {
             sleep_until(at).await;
-            arrives(&bytes);
+            arrives();
             let is_over = if bytes.is_empty() {
                 let _ = to.shutdown().await;
                 true
