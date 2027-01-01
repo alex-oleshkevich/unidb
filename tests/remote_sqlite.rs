@@ -652,8 +652,9 @@ async fn a_cut_copy_leaves_nothing() {
             assert_eq!(fs::read_to_string(&to).unwrap(), "older");
             assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
             wait_until("the file is still read", || holders(&lab, host, &path) == 0).await;
-            let left = lab.there(host, "find /var/tmp /tmp -name 'unidb-*' || true", b"");
-            assert_eq!(left, "");
+            // A copy that another test starts has its name for a moment
+            let find = "find /var/tmp /tmp -name 'unidb-*' || true";
+            wait_until("a file is left", || lab.there(host, find, b"").is_empty()).await;
         }
     }
 }
