@@ -16,3 +16,4 @@ pub mod split;
 pub mod ssh;
 pub mod text;
 pub mod value;
+pub mod visible;

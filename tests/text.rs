@@ -3,7 +3,8 @@ use std::sync::Arc;
 use jiff::tz::TimeZone;
 use unidb::db::{Cell, Column, Row};
 use unidb::settings::{Layer, Setting, Settings, Value};
-use unidb::text::{CellStyle, local_time, short, table, visible};
+use unidb::text::{CellStyle, local_time, table};
+use unidb::visible::{short, visible};
 
 fn column(name: &str, type_name: &str) -> Column {
     Column {

@@ -19,7 +19,7 @@ use super::value_panel::ValuePanel;
 use crate::db::{Engine, Password};
 use crate::local::Approval;
 use crate::project::Connection;
-use crate::text::short;
+use crate::visible::short;
 
 const VALUE_WIDTH: f32 = 860.;
 const VALUE_HEIGHT: f32 = 600.;

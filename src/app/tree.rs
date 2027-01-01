@@ -159,7 +159,7 @@ impl Builder<'_> {
         let row_id = connection_row(index);
         let item = self.item(
             row_id.clone(),
-            &entry.connection.name,
+            &entry.connection.shown_name(),
             Node::Connection(index),
             None,
         );
