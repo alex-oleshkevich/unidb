@@ -236,6 +236,15 @@ enum Cancel {
 }
 
 impl Canceller {
+    // For a driver that holds its thread. The others end with their tasks
+    fn interrupt(&self) {
+        match self {
+            Self::Postgres(_) | Self::MySql(_) => {}
+            Self::Sqlite(canceller) => canceller.cancel(),
+            Self::Remote(canceller) => canceller.cancel(),
+        }
+    }
+
     async fn cancel(&self, over: &mut watch::Receiver<bool>) -> Cancel {
         match self {
             Self::Postgres(canceller) => canceller.cancel(over).await,
@@ -469,6 +478,23 @@ impl Session {
     }
 }
 
+// What the watcher of a statement holds. The thread that runs the statement waits for its word, and
+// a closing runtime drops the watcher before it has said it
+struct Watch {
+    canceller: Canceller,
+    over: watch::Sender<bool>,
+    cancel_sent: watch::Sender<bool>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if !*self.over.borrow() {
+            self.canceller.interrupt();
+        }
+        self.cancel_sent.send_replace(true);
+    }
+}
+
 // False when the session is closed, for nothing else keeps a late cancel from the next statement
 async fn perform(
     db: &mut Db,
@@ -497,6 +523,11 @@ async fn perform(
     let mut over = sink.over.subscribe();
     let mut rest_dropped = sink.rest_dropped.subscribe();
     let busy = Busy::new();
+    let guard = Watch {
+        canceller,
+        over: sink.over.clone(),
+        cancel_sent,
+    };
     sink.watcher = Some(tokio::spawn(async move {
         let _busy = busy;
         let timed_out = tokio::select! {
@@ -514,11 +545,11 @@ async fn perform(
         let mut pause = CANCEL_AGAIN;
         let mut is_unanswered = false;
         loop {
-            let cancel = canceller.cancel(&mut over).await;
+            let cancel = guard.canceller.cancel(&mut over).await;
             is_unanswered |= cancel == Cancel::Unanswered;
             // A server that takes no cancel must not hold the statement for good
             if cancel == Cancel::Landed || started.elapsed() >= CANCEL_TIMEOUT {
-                cancel_sent.send_replace(true);
+                guard.cancel_sent.send_replace(true);
             }
             // One that came before the statement had started is lost
             tokio::select! {
