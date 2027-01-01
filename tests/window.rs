@@ -4036,10 +4036,11 @@ fn a_write_that_was_let_go_has_no_known_end(cx: &mut TestAppContext) {
     });
 }
 
-// A page of it loads, and an export of all of it writes these rows and then never ends
-const ENDLESS_ORDERS: &str =
-    "create view orders as with recursive n(id) as (select 1 union all select id + 1 from n)
-     select id from n where id <= 5000 or id < 0";
+// A page of it loads, and an export of all of it writes these rows and then searches for more for
+// longer than a test takes. It does end, so a failed test does not wait for it forever
+const ENDLESS_ORDERS: &str = "create view orders as with recursive n(id) as
+     (select 1 union all select id + 1 from n where id < 300000000)
+     select id from n where id <= 5000";
 
 // The rows of the view go to a file in the returned folder
 fn start_export(opening: &Opening, cx: &mut TestAppContext) -> TempDir {
