@@ -1,4 +1,3 @@
-use std::fmt::Display;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -33,7 +32,22 @@ trait Wire: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Wire for T {}
 
-type Line = Box<dyn Wire>;
+// The way to the server, whatever it is made of
+struct Line {
+    wire: Box<dyn Wire>,
+    // The server closes the line of a cancel once the statement has the signal. That is its only
+    // answer, so such a line is shut down when the other end has closed
+    is_for_cancel: bool,
+}
+
+impl Line {
+    fn new(wire: impl Wire + 'static) -> Self {
+        Self {
+            wire: Box::new(wire),
+            is_for_cancel: false,
+        }
+    }
+}
 
 // Where the session is, for its cancels: a name can have the addresses of several servers
 #[derive(Clone)]
@@ -45,8 +59,8 @@ enum Place {
 impl Place {
     async fn connect(&self) -> io::Result<Line> {
         Ok(match self {
-            Self::Address(address) => Box::new(TcpStream::connect(address).await?),
-            Self::Socket(path) => Box::new(UnixStream::connect(path).await?),
+            Self::Address(address) => Line::new(TcpStream::connect(address).await?),
+            Self::Socket(path) => Line::new(UnixStream::connect(path).await?),
         })
     }
 }
@@ -78,42 +92,42 @@ async fn connect(server: &Server, tunnel: Option<&Path>) -> io::Result<(Line, Pl
     socket.set_tcp_user_timeout(Some(KEEPALIVE_AFTER + KEEPALIVE_AGAIN * KEEPALIVE_TIMES))?;
     let place = Place::Address(stream.peer_addr()?);
 
-    Ok((Box::new(stream), place))
+    Ok((Line::new(stream), place))
 }
 
-// The line of a cancel. The server closes it once the statement has the signal, and that is its
-// only answer, so the line is shut down when the other end has closed
-struct UntilClosed(Line);
-
-impl AsyncRead for UntilClosed {
+impl AsyncRead for Line {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, bytes)
+        Pin::new(&mut self.wire).poll_read(cx, bytes)
     }
 }
 
-impl AsyncWrite for UntilClosed {
+impl AsyncWrite for Line {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, bytes)
+        Pin::new(&mut self.wire).poll_write(cx, bytes)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        Pin::new(&mut self.wire).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(Pin::new(&mut self.0).poll_flush(cx))?;
+        if !self.is_for_cancel {
+            return Pin::new(&mut self.wire).poll_shutdown(cx);
+        }
+
+        ready!(Pin::new(&mut self.wire).poll_flush(cx))?;
         loop {
             let mut bytes = [0; 64];
             let mut read = ReadBuf::new(&mut bytes);
-            let result = ready!(Pin::new(&mut self.0).poll_read(cx, &mut read));
+            let result = ready!(Pin::new(&mut self.wire).poll_read(cx, &mut read));
             if result.is_err() || read.filled().is_empty() {
                 return Poll::Ready(Ok(()));
             }
@@ -145,14 +159,15 @@ impl Canceller {
             let connect = timeout(CANCEL_TIMEOUT, self.place.connect());
             connect.await.ok()?.ok()
         };
-        let Some(line) = unless_over(over, connected).await else {
+        let Some(mut line) = unless_over(over, connected).await else {
             return Cancel::NotSent;
         };
-        let Ok(tls) = tls_to::<UntilClosed>(&self.tls, &self.tls_name) else {
+        let Ok(tls) = tls_to(&self.tls, &self.tls_name) else {
             return Cancel::NotSent;
         };
 
-        let request = self.token.cancel_query_raw(UntilClosed(line), tls);
+        line.is_for_cancel = true;
+        let request = self.token.cancel_query_raw(line, tls);
         match timeout(CANCEL_TIMEOUT, request).await {
             Ok(Ok(())) => Cancel::Landed,
             // Broken before all of it was out
@@ -162,14 +177,11 @@ impl Canceller {
     }
 }
 
-fn tls_to<S>(
+fn tls_to(
     tls: &MakeRustlsConnect,
     name: &str,
-) -> Result<<MakeRustlsConnect as MakeTlsConnect<S>>::TlsConnect, DbError>
-where
-    MakeRustlsConnect: MakeTlsConnect<S, Error: Display>,
-{
-    MakeTlsConnect::<S>::make_tls_connect(&mut tls.clone(), name)
+) -> Result<<MakeRustlsConnect as MakeTlsConnect<Line>>::TlsConnect, DbError> {
+    MakeTlsConnect::<Line>::make_tls_connect(&mut tls.clone(), name)
         .map_err(|error| DbError::new(format!("TLS: {error}")))
 }
 
@@ -216,7 +228,7 @@ impl Postgres {
             .map_err(|error| DbError::lost(format!("error connecting to server: {error}")))?;
         let notices = Arc::new(Mutex::new(Messages::default()));
         let (client, connection) = config
-            .connect_raw(line, tls_to::<Line>(&tls, &tls_name)?)
+            .connect_raw(line, tls_to(&tls, &tls_name)?)
             .await
             .map_err(|error| db_error(&error, ""))?;
         let connection = listen(connection, notices.clone());
