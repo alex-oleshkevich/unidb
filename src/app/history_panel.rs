@@ -195,7 +195,10 @@ impl HistoryPanel {
                 Ok(Some(text)) => done(text, cx),
                 // Another window cleared it, or its time has passed
                 Ok(None) => this.reload(cx),
-                Err(error) => this.fail(&error, cx),
+                Err(error) => {
+                    this.unread = Some(told(&error));
+                    cx.notify();
+                }
             })
             .ok();
         })
