@@ -153,13 +153,20 @@ impl HistoryPanel {
 
     // The list holds only the start of each text
     pub fn open(&mut self, command_id: i64, cx: &mut Context<Self>) {
-        self.read(command_id, cx, |text, cx| cx.emit(HistoryEvent::Open(text)));
+        self.read(command_id, cx, |text, cx| {
+            if let Some(text) = text {
+                cx.emit(HistoryEvent::Open(text));
+            }
+        });
     }
 
     fn copy(&mut self, command_id: i64, cx: &mut Context<Self>) {
         let claim = Claim::new(cx);
-        self.read(command_id, cx, move |text, cx| {
-            claim.fulfil(text.sql, cx);
+        self.read(command_id, cx, move |text, cx| match text {
+            Some(text) => {
+                claim.fulfil(text.sql, cx);
+            }
+            None => claim.give_back(cx),
         });
     }
 
@@ -167,17 +174,23 @@ impl HistoryPanel {
         &mut self,
         command_id: i64,
         cx: &mut Context<Self>,
-        done: impl FnOnce(Text, &mut Context<Self>) + 'static,
+        done: impl FnOnce(Option<Text>, &mut Context<Self>) + 'static,
     ) {
         let history = self.history.clone();
         let work = cx.background_spawn(async move { history.text(command_id) });
         cx.spawn(async move |this, cx| {
             let text = work.await;
             this.update(cx, |this, cx| match text {
-                Ok(Some(text)) => done(text, cx),
+                Ok(Some(text)) => done(Some(text), cx),
                 // Another window cleared it, or its time has passed
-                Ok(None) => this.reload(cx),
-                Err(error) => this.fail(&error, cx),
+                Ok(None) => {
+                    done(None, cx);
+                    this.reload(cx);
+                }
+                Err(error) => {
+                    done(None, cx);
+                    this.fail(&error, cx);
+                }
             })
             .ok();
         })

@@ -354,7 +354,12 @@ impl Exporter {
                             }
                             cx.notify();
                         }
-                        Err(error) => this.fail(&format!("{error:#}"), cx),
+                        Err(error) => {
+                            if let Some(claim) = claim {
+                                claim.give_back(cx);
+                            }
+                            this.fail(&format!("{error:#}"), cx);
+                        }
                     }
                 })
                 .ok();
@@ -417,7 +422,10 @@ impl Exporter {
                 Ok(text) => {
                     claim.fulfil(text.unwrap_or_default(), cx);
                 }
-                Err(error) => this.fail(&format!("{error:#}"), cx),
+                Err(error) => {
+                    claim.give_back(cx);
+                    this.fail(&format!("{error:#}"), cx);
+                }
             })
             .ok();
         }));
