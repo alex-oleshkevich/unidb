@@ -140,8 +140,9 @@ async fn backup(
     copy.flush().await.map_err(not_written)
 }
 
-// Nobody there can lock the file without python3, or without files that lock out its owner. But when a second reading finds what the first
-// one did, both files stood still in between, and SQLite reads what stood still like after a crash
+// Nobody there can lock the file without python3, or without locking out those who write it. But when
+// a second reading finds what the first one did, both files stood still in between, and SQLite reads
+// what stood still like after a crash
 async fn read_twice(
     tunnel: &Tunnel,
     path: &Path,
