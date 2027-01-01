@@ -334,6 +334,25 @@ fn broken_text_literal(bytes: &[u8]) -> String {
     )
 }
 
+// Without the letter that the cut went through
+fn whole_letters(head: &[u8]) -> &[u8] {
+    let Some(last) = head.iter().rposition(|byte| byte & 0xc0 != 0x80) else {
+        return head;
+    };
+    let width = match head[last] {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => 1,
+    };
+
+    if head.len() - last < width {
+        &head[..last]
+    } else {
+        head
+    }
+}
+
 // None for a value that was cut, and for NULL, which nothing equals
 pub(crate) fn literal(cell: &Cell, engine: Engine) -> Option<String> {
     match cell {
@@ -451,13 +470,11 @@ fn looks_same(column: &Column, cell: &Cell, engine: Engine) -> Option<String> {
                 None
             } else if head.len() == *len {
                 Some(format!("{name} = {}", literal(cell, engine)?))
+            } else if *is_text {
+                // As for a cut text, for substr stops at a zero byte
+                let start = broken_text_literal(whole_letters(head));
+                Some(format!("instr({name}, {start}) = 1"))
             } else {
-                // The head of a text is counted in letters, and its bytes are wanted
-                let name = if *is_text {
-                    format!("cast({name} as blob)")
-                } else {
-                    name
-                };
                 let start = head_of(&name, head.len(), true, engine);
                 Some(format!("{start} = {}", bytes_literal(head, engine)))
             }

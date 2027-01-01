@@ -785,20 +785,37 @@ async fn finds_rows_by_a_broken_text() {
         }
     }
 
-    let (_dir, session) = sqlite(
-        "create table long (body text);
-         insert into long values (cast(x'ff' || printf('%.100000c', 'x') as text));
-         create view v as select body from long",
-    )
-    .await;
-    for name in ["long", "v"] {
-        let values = cut_values(&session, Engine::Sqlite, name).await;
-        let [(_, rows)] = values.as_slice() else {
-            panic!("{name}: {} cut values", values.len());
-        };
-        assert!(
-            matches!(&rows[0][0], Cell::Bytes { len: 100_001, head, is_text: true } if head.len() == 100_001),
-            "{name}"
-        );
+    // The cut of the second and third goes through a letter, and the last unit is half a pair
+    let long = [
+        ("UTF-8", format!("ff{}", "78".repeat(100_000)), 100_001),
+        (
+            "UTF-16le",
+            format!("6100{}00d8", "e900".repeat(50_000)),
+            100_004,
+        ),
+        (
+            "UTF-16be",
+            format!("0061{}d800", "00e9".repeat(50_000)),
+            100_004,
+        ),
+    ];
+    for (encoding, text, length) in long {
+        let (_dir, session) = sqlite(&format!(
+            "pragma encoding = '{encoding}';
+             create table long (body text);
+             insert into long values (cast(x'{text}' as text));
+             create view v as select body from long"
+        ))
+        .await;
+        for name in ["long", "v"] {
+            let values = cut_values(&session, Engine::Sqlite, name).await;
+            let [(_, rows)] = values.as_slice() else {
+                panic!("{encoding} {name}: {} cut values", values.len());
+            };
+            assert!(
+                matches!(&rows[0][0], Cell::Bytes { len, head, is_text: true } if *len == length && head.len() == length),
+                "{encoding} {name}"
+            );
+        }
     }
 }
