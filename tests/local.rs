@@ -237,3 +237,21 @@ fn refuses_a_state_file_over_the_cap() {
     }
     assert_eq!(fs::metadata(&path).unwrap().len(), size as u64);
 }
+
+// What the program writes, it can read again.
+// GIVEN a local.json with one project
+// WHEN a change would make it larger than 16 MB
+// THEN the change is refused with the cap in the message, and the project is still there
+#[test]
+fn writes_no_state_file_over_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Local::at(dir.path());
+    local.opened("/work/shop".as_ref()).unwrap();
+
+    let huge = "x".repeat(17 * 1024 * 1024);
+    let saved = local.update(|state| state.keys.insert("quit".into(), huge.into()));
+
+    let error = format!("{:#}", saved.unwrap_err());
+    assert!(error.contains("larger than 16 MB"), "{error}");
+    assert_eq!(local.read().unwrap().projects.len(), 1);
+}
