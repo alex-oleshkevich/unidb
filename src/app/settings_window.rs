@@ -20,7 +20,7 @@ use rever_ui::{Palette, icon_button, title_bar};
 
 use super::controls::{SMALL_TEXT, segments, small, text_input};
 use super::grid::short;
-use super::keys::{self, COMMANDS, Command};
+use super::keys::{self, COMMANDS, ChosenKeys, Command};
 use super::preferences::{self, Preferences};
 use super::saves::Saves;
 use super::window_controls::window_controls;
@@ -523,7 +523,8 @@ impl SettingsWindow {
             .refused
             .as_ref()
             .filter(|(name, _)| *name == command.name)
-            .map(|(_, problem)| problem.clone());
+            .map(|(_, problem)| problem.clone())
+            .or_else(|| keys::ignored(command, chosen, cx));
 
         let button = small(rever_ui::text_button(
             command.name,
@@ -593,12 +594,11 @@ impl SettingsWindow {
 
     // Another command may have taken the key in the meantime
     fn reset_key(&mut self, command: &'static Command, cx: &mut Context<Self>) {
-        let mut chosen = cx.global::<Preferences>().keys.clone();
-        chosen.remove(command.name);
+        let chosen = &cx.global::<Preferences>().keys;
         let problem = command
-            .keys(&chosen, cx)
+            .keys(&ChosenKeys::new(), cx)
             .iter()
-            .find_map(|key| keys::problem(command, key, &chosen, cx));
+            .find_map(|key| keys::problem(command, key, chosen, cx));
         match problem {
             Some(problem) => self.refused = Some((command.name, problem)),
             None => preferences::set_key(command, None, cx),

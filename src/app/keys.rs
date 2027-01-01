@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui_kit::component::input::ShowCompletions;
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, NoAction};
 
 use super::{
     CloseForm, CloseTab, CloseWindow, CopyCell, FilterTree, GoToObject, MarkAll, MarkDown,
-    MarkLeft, MarkRight, MarkUp, NewQuery, NextPage, NextPane, OpenFinder, OpenFolder, OpenRow,
-    OpenScratchpad, OpenSettings, PreviousPage, Quit, ReloadRows, RunAll, RunStatement, SaveQuery,
-    StopStatement, ToggleHistory, ToggleTree, ToggleValue,
+    MarkLeft, MarkRight, MarkUp, MoveColumnDown, MoveColumnUp, NewQuery, NextPage, NextPane,
+    OpenFinder, OpenFolder, OpenRow, OpenScratchpad, OpenSettings, PreviousPage, Quit, ReloadRows,
+    RunAll, RunStatement, SaveQuery, StopStatement, ToggleHistory, ToggleTree, ToggleValue,
 };
 
 pub struct Command {
@@ -138,37 +139,32 @@ pub static COMMANDS: [Command; 22] = [
     command("quit", "Quit", &["secondary-q"], WINDOW, || Box::new(Quit)),
 ];
 
-// Editing text and rows works everywhere, so these stay where they are
-const FIXED: [(&str, &str); 8] = [
-    ("secondary-c", "Copy"),
-    ("secondary-x", "Cut"),
-    ("secondary-v", "Paste"),
-    ("secondary-a", "Select all"),
-    ("secondary-z", "Undo"),
-    ("secondary-shift-z", "Redo"),
-    ("secondary-y", "Redo"),
-    ("shift-f10", "Open menu"),
-];
-
 // The keys the user chose, by the name of the command
 pub type ChosenKeys = BTreeMap<String, String>;
 
-// The kit's own keys: clearing ours clears them too
-struct KitKeys(Vec<KeyBinding>);
+// The kit's keys and our own that no command moves: a command can not have any of them
+struct BoundKeys {
+    kit: Vec<KeyBinding>,
+    fixed: Vec<KeyBinding>,
+}
 
-impl Global for KitKeys {}
+impl Global for BoundKeys {}
 
 impl Command {
-    // A chord the file has wrong is no chord
     pub fn keys(&self, chosen: &ChosenKeys, cx: &App) -> Vec<Keystroke> {
-        let own = chosen
-            .get(self.name)
-            .and_then(|key| parse(key, cx))
-            .filter(|key| is_usable(key) && fixed(key, cx).is_none());
-        match own {
-            Some(key) => vec![key],
-            None => self.keys.iter().filter_map(|key| parse(key, cx)).collect(),
-        }
+        let place = COMMANDS.iter().position(|it| it.name == self.name);
+        place
+            .and_then(|place| resolve(chosen, cx).into_iter().nth(place))
+            .unwrap_or_default()
+    }
+
+    fn own_keys(&self, cx: &App) -> Vec<Keystroke> {
+        self.keys.iter().filter_map(|key| parse(key, cx)).collect()
+    }
+
+    // A chord the file has wrong is no chord
+    fn saved(&self, chosen: &ChosenKeys, cx: &App) -> Option<Keystroke> {
+        chosen.get(self.name).and_then(|key| parse(key, cx))
     }
 
     fn meets(&self, other: &Command) -> bool {
@@ -215,11 +211,93 @@ fn is_same(key: &Keystroke, other: &Keystroke) -> bool {
     key.modifiers == other.modifiers && key.key == other.key
 }
 
-fn fixed(key: &Keystroke, cx: &App) -> Option<&'static str> {
-    FIXED
+// Every command's keys: a saved one that another key is in the way of gives way to the own ones
+fn resolve(chosen: &ChosenKeys, cx: &App) -> Vec<Vec<Keystroke>> {
+    let defaults: Vec<_> = COMMANDS.iter().map(|it| it.own_keys(cx)).collect();
+    let mut saved: Vec<Option<Keystroke>> = COMMANDS
         .iter()
-        .find(|(taken, _)| parse(taken, cx).is_some_and(|taken| is_same(&taken, key)))
-        .map(|(_, label)| *label)
+        .map(|it| {
+            it.saved(chosen, cx)
+                .filter(|key| refused_by_bindings(it, key, cx).is_none())
+        })
+        .collect();
+
+    loop {
+        // Against the keys of a command that has its own, or against an earlier saved one
+        let clashes = |place: usize, with_saved: bool| {
+            let Some(key) = &saved[place] else {
+                return false;
+            };
+            COMMANDS.iter().enumerate().any(|(other, command)| {
+                let taken = match &saved[other] {
+                    Some(taken) if with_saved && other < place => std::slice::from_ref(taken),
+                    None if !with_saved => &defaults[other],
+                    _ => return false,
+                };
+
+                other != place
+                    && command.meets(&COMMANDS[place])
+                    && taken.iter().any(|taken| is_same(taken, key))
+            })
+        };
+        let places = 0..COMMANDS.len();
+        let lost = places
+            .clone()
+            .find(|place| clashes(*place, false))
+            .or_else(|| places.rev().find(|place| clashes(*place, true)));
+        let Some(lost) = lost else {
+            break;
+        };
+        saved[lost] = None;
+    }
+
+    saved
+        .into_iter()
+        .zip(defaults)
+        .map(|(saved, own)| saved.map_or(own, |key| vec![key]))
+        .collect()
+}
+
+// What holds for a key whatever the other commands have
+fn refused_by_bindings(command: &Command, key: &Keystroke, cx: &App) -> Option<String> {
+    if !is_usable(key) {
+        return Some("Use Ctrl, Alt or a function key".to_string());
+    }
+    // The editor has some of the keys that commands come with
+    if command.own_keys(cx).iter().any(|own| is_same(own, key)) {
+        return None;
+    }
+
+    let bound = cx.try_global::<BoundKeys>()?;
+    let action = (command.action)();
+    bound
+        .kit
+        .iter()
+        .chain(&bound.fixed)
+        // NoAction only holds a key back from a field, and a binding of the same action is no rival
+        .filter(|it| !it.action().partial_eq(&NoAction) && !it.action().partial_eq(action.as_ref()))
+        .find(|it| matches!(it.keystrokes(), [taken, ..] if is_same(taken.inner(), key)))
+        .map(|it| taken_by(&words(it.action().name())))
+}
+
+// "input::SelectAll" reads "Select all"
+fn words(action: &str) -> String {
+    let name = action.rsplit(':').next().unwrap_or(action);
+    let mut words = String::new();
+    for letter in name.chars() {
+        if letter.is_uppercase() && !words.is_empty() {
+            words.push(' ');
+            words.extend(letter.to_lowercase());
+        } else {
+            words.push(letter);
+        }
+    }
+
+    words
+}
+
+fn taken_by(label: &str) -> String {
+    format!("{label} has this key")
 }
 
 // Why the command can not have this key
@@ -229,50 +307,29 @@ pub fn problem(
     chosen: &ChosenKeys,
     cx: &App,
 ) -> Option<String> {
-    if !is_usable(key) {
-        return Some("Use Ctrl, Alt or a function key".to_string());
-    }
-
-    let other = COMMANDS
-        .iter()
-        .filter(|other| other.name != command.name && other.meets(command))
-        .find(|other| {
-            other
-                .keys(chosen, cx)
-                .iter()
-                .any(|taken| is_same(taken, key))
-        })
-        .map(|other| other.label);
-    let is_own = command
-        .keys(&ChosenKeys::new(), cx)
-        .iter()
-        .any(|own| is_same(own, key));
-    let wins = command
-        .contexts
-        .iter()
-        .flatten()
-        .any(|context| context.ends_with("Input"));
-    let editor = (!is_own && !wins && is_in_editor(key, cx)).then_some("The text editor");
-
-    fixed(key, cx)
-        .or(other)
-        .or(editor)
-        .map(|label| format!("{label} has this key"))
-}
-
-// While text is edited, one key can not do both
-fn is_in_editor(key: &Keystroke, cx: &App) -> bool {
-    let input = KeyBindingContextPredicate::Identifier("Input".into());
-
-    cx.try_global::<KitKeys>().is_some_and(|kit| {
-        kit.0.iter().any(|binding| {
-            binding.predicate().as_deref() == Some(&input)
-                && matches!(binding.keystrokes(), [taken] if is_same(taken.inner(), key))
-        })
+    refused_by_bindings(command, key, cx).or_else(|| {
+        COMMANDS
+            .iter()
+            .zip(resolve(chosen, cx))
+            .filter(|(other, _)| other.name != command.name && other.meets(command))
+            .find(|(_, keys)| keys.iter().any(|taken| is_same(taken, key)))
+            .map(|(other, _)| taken_by(other.label))
     })
 }
 
-fn bindings(chosen: &ChosenKeys, cx: &App) -> Vec<KeyBinding> {
+// Why the command does not have the key that is saved for it
+pub fn ignored(command: &Command, chosen: &ChosenKeys, cx: &App) -> Option<String> {
+    let key = command.saved(chosen, cx)?;
+    if command.keys(chosen, cx).iter().any(|it| is_same(it, &key)) {
+        return None;
+    }
+
+    let reason = problem(command, &key, chosen, cx)?;
+
+    Some(format!("{} is not used: {reason}", Kbd::format(&key)))
+}
+
+fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
     let fixed = [
         ("secondary-c", CopyCell.boxed_clone(), "Query > DataTable"),
         ("secondary-c", CopyCell.boxed_clone(), "Table > DataTable"),
@@ -288,20 +345,27 @@ fn bindings(chosen: &ChosenKeys, cx: &App) -> Vec<KeyBinding> {
         ("enter", NoAction.boxed_clone(), "Guarded > Input"),
         ("shift-enter", NoAction.boxed_clone(), "Guarded > Input"),
         ("secondary-enter", NoAction.boxed_clone(), "Guarded > Input"),
+        ("alt-up", MoveColumnUp.boxed_clone(), "ColumnOrder"),
+        ("alt-down", MoveColumnDown.boxed_clone(), "ColumnOrder"),
         ("escape", CloseWindow.boxed_clone(), "Settings"),
         ("secondary-w", CloseWindow.boxed_clone(), "Settings"),
     ];
+
+    fixed
+        .into_iter()
+        .filter_map(|(key, action, context)| bind(key, action, Some(context), cx))
+        .collect()
+}
+
+fn command_bindings(chosen: &ChosenKeys, cx: &App) -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
-    for command in &COMMANDS {
-        for key in command.keys(chosen, cx) {
+    for (command, keys) in COMMANDS.iter().zip(resolve(chosen, cx)) {
+        for key in keys {
             let key = written(&key, cx);
             for context in command.contexts {
                 bindings.extend(bind(&key, (command.action)(), *context, cx));
             }
         }
-    }
-    for (key, action, context) in fixed {
-        bindings.extend(bind(key, action, Some(context), cx));
     }
 
     bindings
@@ -318,14 +382,17 @@ fn bind(key: &str, action: Box<dyn Action>, context: Option<&str>, cx: &App) -> 
 
 pub fn start(cx: &mut App) {
     let kit = cx.key_bindings().borrow().bindings().cloned().collect();
-    cx.set_global(KitKeys(kit));
+    let fixed = fixed_bindings(cx);
+    cx.set_global(BoundKeys { kit, fixed });
     apply(&ChosenKeys::new(), cx);
 }
 
 pub fn apply(chosen: &ChosenKeys, cx: &mut App) {
-    let kit = cx.global::<KitKeys>().0.clone();
-    let own = bindings(chosen, cx);
+    let bound = cx.global::<BoundKeys>();
+    let (kit, fixed) = (bound.kit.clone(), bound.fixed.clone());
+    let own = command_bindings(chosen, cx);
     cx.clear_key_bindings();
     cx.bind_keys(kit);
     cx.bind_keys(own);
+    cx.bind_keys(fixed);
 }
