@@ -117,7 +117,6 @@ pub struct Exporter {
     // The columns an insert may not name
     computed: Vec<String>,
     has_identity: bool,
-    counter: Option<String>,
     scopes: &'static [Scope],
     scope: Scope,
     format: Format,
@@ -157,7 +156,6 @@ impl Exporter {
             name,
             computed: Vec::new(),
             has_identity: false,
-            counter: None,
             scopes,
             scope: scopes[0],
             format: Format::Csv,
@@ -182,10 +180,6 @@ impl Exporter {
             .map(|column| column.name.clone())
             .collect();
         self.has_identity = columns.iter().any(|column| column.fill == Fill::Identity);
-        self.counter = columns
-            .iter()
-            .find(|column| column.fill == Fill::Counter)
-            .map(|column| column.name.clone());
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
@@ -229,7 +223,6 @@ impl Exporter {
             has_header: self.has_header,
             null_text: self.null_text.read(cx).value().to_string(),
             overrides_identity: false,
-            counter: None,
         }
     }
 
@@ -246,10 +239,6 @@ impl Exporter {
             if order.is_empty() {
                 bail!("The server computes these columns, so no SQL can insert them");
             }
-            options.counter = self.counter.as_ref().and_then(|name| {
-                let is_counter = |place: &usize| columns[*place].name == *name;
-                order.iter().position(is_counter)
-            });
         }
 
         Ok(Job {

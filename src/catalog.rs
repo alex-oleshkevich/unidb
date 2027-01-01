@@ -21,8 +21,6 @@ pub enum Fill {
     Computed,
     // An insert may name it only when it insists
     Identity,
-    // MySQL counts it on when it gets a 0
-    Counter,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,7 +185,6 @@ impl Catalog {
                     fill: match fill.as_str() {
                         "computed" => Fill::Computed,
                         "identity" => Fill::Identity,
-                        "counter" => Fill::Counter,
                         _ => Fill::Anyone,
                     },
                     has_order: has_order != "0",
@@ -394,8 +391,7 @@ const MYSQL: Queries = Queries {
        case when c.is_nullable = 'YES' then 1 else 0 end,
        k.ordinal_position, null, null, c.extra like '%INVISIBLE%',
        case when c.extra like '%VIRTUAL GENERATED%' or c.extra like '%STORED GENERATED%'
-            then 'computed'
-            when c.extra like '%auto_increment%' then 'counter' end,
+            then 'computed' end,
        null, null
 from information_schema.tables t
 left join information_schema.columns c
