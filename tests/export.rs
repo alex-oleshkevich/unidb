@@ -480,7 +480,8 @@ async fn changed_columns_fail_the_export() {
 // A stopped export leaves nothing behind, in every format.
 // GIVEN a query that never ends, exported to a new path
 // WHEN the export is stopped after its first rows
-// THEN it ends soon
+// THEN the folder was empty while it ran, so a killed program leaves nothing there
+// AND the export ends soon
 // AND the folder is empty
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_export_leaves_no_file() {
@@ -502,11 +503,17 @@ async fn a_stopped_export_leaves_no_file() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
+        let while_running = fs::read_dir(out.path()).unwrap().count();
+        // Stopped before any assert: a panic would wait for the endless export
         progress.stop();
         let stopped = Instant::now();
         assert!(work.await.unwrap().is_err(), "{format:?}");
 
         assert!(stopped.elapsed() < Duration::from_secs(5), "{format:?}");
+        // A named temporary file is macOS, and a Linux file system without anonymous ones
+        if cfg!(target_os = "linux") {
+            assert_eq!(while_running, 0, "{format:?}");
+        }
         assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0, "{format:?}");
     }
 }

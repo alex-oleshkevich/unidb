@@ -35,6 +35,7 @@ use super::column_order::ColumnOrder;
 use super::connection_form::{ConnectionForm, FormEvent};
 use super::controls::{SMALL_TEXT, heading, menu_item, normal, small, text_input};
 use super::dialogs::{Changed, DialogEvent, SaveAs, SignIn, ValueDialog};
+use super::exporter::Exporter;
 use super::finder::{Finder, FinderEvent, Found, Pick};
 use super::frame_stats::FrameStats;
 use super::history_panel::{HistoryEvent, HistoryPanel, clock, one_line};
@@ -77,6 +78,8 @@ use crate::value::Related;
 use crate::visible::visible;
 
 const MESSAGE_CHARS: usize = 500;
+const EXPORT_PATIENCE: Duration = Duration::from_secs(60);
+const STILL_SAVING: &str = "Still saving. Close anyway?";
 const PATH_CHARS: usize = 28;
 const ROW_HEIGHT: f32 = 26.;
 const SAVE_LAYOUT: Duration = Duration::from_secs(1);
@@ -165,6 +168,14 @@ struct Home {
     // Changes of a connection reach each file in the order the user made them
     project_turn: Arc<tokio::sync::Mutex<()>>,
     local_turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+// What the user has already agreed to lose with a closing window
+#[derive(Default)]
+struct Agreed {
+    // The titles of the changed tabs
+    changed: Vec<SharedString>,
+    exports: Vec<SharedString>,
 }
 
 // How the saves a closing window waits for have ended
@@ -1766,16 +1777,34 @@ impl Shell {
         let connection = entry.connection.clone();
         let approval = entry.approval.clone();
         let local = home.local.clone();
+        // The exports the question names: one that begins later asks for itself
+        let exporting: Vec<Entity<Exporter>> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                matches!(tab, OpenTab::Table(_))
+                    && tab.connection(cx).connection_id == connection.connection_id
+            })
+            .map(|tab| tab.exporter(cx))
+            .filter(|exporter| exporter.read(cx).writes().is_some())
+            .collect();
+        let mut detail = "The database itself stays as it is.".to_string();
+        if !exporting.is_empty() {
+            detail.push_str(" The running export stops.");
+        }
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Remove {}?", connection.shown_name()),
-            Some("The database itself stays as it is."),
+            Some(&detail),
             &[PromptButton::ok("Remove"), PromptButton::cancel("Cancel")],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
                 return;
+            }
+            for exporter in exporting {
+                exporter.update(cx, |exporter, _| exporter.set_agreed(true));
             }
 
             let save = saves.start(connection.name.clone());
@@ -2346,20 +2375,34 @@ impl Shell {
     }
 
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.may_close_after(Agreed::default(), window, cx)
+    }
+
+    fn may_close_after(
+        &mut self,
+        agreed: Agreed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.is_closing {
             return false;
         }
 
+        // Before anything is asked: a yes stops an export, and the window must then go
         if self.holds_settings(cx) {
             self.ask_waiting(window, cx);
             return false;
         }
+        if self.ask_export(window, cx) {
+            return false;
+        }
+
         let waiters = [self.saves.wait(), cx.global::<Preferences>().saves.wait()];
         let tabs = self.tabs.clone();
         let scratchpad = tabs.iter().find_map(|tab| tab.write_scratchpad(cx));
         let layout = self.write_layout(cx);
         if waiters.iter().all(Waiter::has_landed) && scratchpad.is_none() && layout.is_none() {
-            return self.ask_unsaved(true, window, cx);
+            return self.ask_unsaved(true, &agreed.changed, window, cx);
         }
 
         self.is_closing = true;
@@ -2387,6 +2430,14 @@ impl Shell {
                 landed = &mut landing => Some(landed),
                 () = cx.background_executor().timer(CLOSE_PATIENCE) => None,
             };
+            // A written file that a slow disk still takes is no second question so soon
+            let only_agreed = this.update(cx, |this, cx| this.waits_only_for(&agreed.exports, cx));
+            if landed.is_none() && only_agreed.unwrap_or(false) {
+                landed = tokio::select! {
+                    landed = &mut landing => Some(landed),
+                    () = cx.background_executor().timer(EXPORT_PATIENCE) => None,
+                };
+            }
             if landed.is_none() {
                 let asked = this.update_in(cx, |this, window, cx| this.ask_slow(window, cx));
                 let closes = match asked {
@@ -2447,9 +2498,9 @@ impl Shell {
                     return;
                 }
                 let closes = if landed.has_scratchpad && landed.has_layout {
-                    this.may_close(window, cx)
+                    this.may_close_after(agreed, window, cx)
                 } else {
-                    this.ask_unsaved(landed.has_scratchpad, window, cx)
+                    this.ask_unsaved(landed.has_scratchpad, &agreed.changed, window, cx)
                 };
                 if closes {
                     window.remove_window();
@@ -2485,7 +2536,76 @@ impl Shell {
         let detail: String = names.join(", ").chars().take(MESSAGE_CHARS).collect();
         window.activate_window();
 
-        Some(ask_still_saving(&detail, window, cx))
+        Some(ask_close(STILL_SAVING, &detail, window, cx))
+    }
+
+    fn waits_only_for(&self, files: &[SharedString], cx: &App) -> bool {
+        let mut names = self.saves.names();
+        names.extend(cx.global::<Preferences>().saves.names());
+
+        !names.is_empty() && names.iter().all(|name| files.contains(name))
+    }
+
+    // True when an export writes a file: the window stays unless the user agrees
+    fn ask_export(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // The answer is about these: an export that begins while the question is up asks again
+        let (asked, files): (Vec<Entity<Exporter>>, Vec<SharedString>) = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let exporter = tab.exporter(cx);
+                let file = exporter.read(cx).writes()?;
+                Some((exporter, file))
+            })
+            .unzip();
+        if files.is_empty() {
+            return false;
+        }
+        if window.has_active_prompt() {
+            return true;
+        }
+
+        // One question names all that closing loses. The layout is written after it and brings the
+        // text back, and a failed write has a question of its own
+        let is_restored =
+            self.settings.read(cx).is_on(Setting::RestoreTabs) && self.layout_file.is_some();
+        let changed: Vec<SharedString> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.is_dirty(cx) && !is_restored)
+            .map(|tab| tab.title(cx))
+            .collect();
+        // Long file names must not push the changed tabs out of the question
+        let mut detail: String = files.join(", ").chars().take(MESSAGE_CHARS).collect();
+        if !changed.is_empty() {
+            detail = format!("{detail}. Not saved: {}", changed.join(", "));
+        }
+        window.activate_window();
+        let answer = ask_close("Still exporting. Close anyway?", &detail, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let closes = answer.await == Some(0);
+            this.update_in(cx, |this, window, cx| {
+                // The settings can be typed in while the question is up
+                if !closes || this.holds_settings(cx) {
+                    this.ask_waiting(window, cx);
+                    return;
+                }
+                for exporter in asked {
+                    exporter.update(cx, Exporter::stop);
+                }
+                let agreed = Agreed {
+                    changed,
+                    exports: files,
+                };
+                if this.may_close_after(agreed, window, cx) {
+                    window.remove_window();
+                }
+            })
+            .ok();
+        })
+        .detach();
+
+        true
     }
 
     fn unsaved(&self, has_scratchpad: bool, cx: &App) -> Vec<SharedString> {
@@ -2507,11 +2627,12 @@ impl Shell {
     fn ask_unsaved(
         &mut self,
         has_scratchpad: bool,
+        agreed: &[SharedString],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let unsaved = self.unsaved(has_scratchpad, cx);
-        if unsaved.is_empty() {
+        if unsaved.iter().all(|title| agreed.contains(title)) {
             return true;
         }
         // Closing the window twice asks once
@@ -2530,10 +2651,11 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             this.update_in(cx, |this, window, cx| {
-                if answer == Ok(0) && !this.holds_settings(cx) {
-                    window.remove_window();
-                } else {
+                if answer != Ok(0) || this.holds_settings(cx) {
                     this.ask_waiting(window, cx);
+                } else if !this.ask_export(window, cx) {
+                    // A path can be chosen in the system's dialog while this question is up
+                    window.remove_window();
                 }
             })
             .ok();
@@ -2853,13 +2975,30 @@ impl Shell {
     }
 
     fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // A new wish to close asks about the export again, a repeated one does not
+        let waits = |tab: &&OpenTab| {
+            tab.query()
+                .is_some_and(|query| query.read(cx).waits_to_close())
+        };
+        if let Some(tab) = self.tabs.get(index).filter(|tab| !waits(tab)) {
+            tab.exporter(cx)
+                .update(cx, |exporter, _| exporter.set_agreed(false));
+        }
+        self.close_on(index, window, cx);
+    }
+
+    // Also after a save that the close has waited for
+    fn close_on(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(index).cloned() else {
             return;
         };
+        if tab
+            .query()
+            .is_some_and(|query| query.read(cx).waits_to_close())
+        {
+            return;
+        }
         if let Some(query) = tab.query().cloned() {
-            if query.read(cx).waits_to_close() {
-                return;
-            }
             if query.read(cx).needs_write() {
                 query.update(cx, |query, cx| query.save(true, window, cx));
                 self.wait_to_close(&query, window, cx);
@@ -2877,10 +3016,14 @@ impl Shell {
             return;
         }
 
+        // One question for the text and for the export
+        let exporter = tab.exporter(cx);
+        let export = exporter.read(cx).writes();
+        let detail = export.map(|file| format!("The export to {file} stops."));
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Save {}?", tab.title(cx)),
-            None,
+            detail.as_deref(),
             &[
                 PromptButton::ok("Save"),
                 PromptButton::new("Discard"),
@@ -2895,6 +3038,9 @@ impl Shell {
                 let Some(index) = this.tabs.iter().position(|other| *other == tab) else {
                     return;
                 };
+                if detail.is_some() && matches!(answer, Ok(0 | 1)) {
+                    exporter.update(cx, |exporter, _| exporter.set_agreed(true));
+                }
                 match answer {
                     Ok(0) => {
                         let Some(query) = tab.query().cloned() else {
@@ -2908,6 +3054,34 @@ impl Shell {
                     }
                     Ok(1) => this.remove_tab(index, window, cx),
                     _ => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn ask_tab_export(
+        &mut self,
+        tab: OpenTab,
+        file: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_prompt() {
+            return;
+        }
+
+        let answer = ask_close("Still exporting. Close anyway?", file, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let closes = answer.await == Some(0);
+            this.update_in(cx, |this, window, cx| {
+                this.ask_waiting(window, cx);
+                let index = this.tabs.iter().position(|other| *other == tab);
+                if let Some(index) = index.filter(|_| closes) {
+                    tab.exporter(cx)
+                        .update(cx, |exporter, _| exporter.set_agreed(true));
+                    this.remove_tab(index, window, cx);
                 }
             })
             .ok();
@@ -2935,9 +3109,15 @@ impl Shell {
                         return None;
                     }
 
-                    let title = visible(&tab.title);
+                    let mut detail = visible(&tab.title);
+                    let export = tab.exporter.read(cx).writes();
+                    let says_export = export.is_some();
+                    if let Some(file) = export {
+                        detail = format!("{detail}. The export to {file} stops.");
+                    }
                     Some(
-                        (!window.has_active_prompt()).then(|| ask_still_saving(&title, window, cx)),
+                        (!window.has_active_prompt())
+                            .then(|| (says_export, ask_close(STILL_SAVING, &detail, window, cx))),
                     )
                 });
                 match asked {
@@ -2947,6 +3127,7 @@ impl Shell {
                     _ => return,
                 }
             };
+            let (says_export, answer) = answer;
             let closes = answer.await == Some(0);
             this.update_in(cx, |this, window, cx| {
                 this.ask_waiting(window, cx);
@@ -2956,11 +3137,15 @@ impl Shell {
                 let tab_id = query.entity_id();
                 let is_saving = query.read(cx).is_saving();
                 query.update(cx, |query, _| query.close_after_saves(false));
+                if closes && says_export {
+                    let exporter = query.read(cx).exporter.clone();
+                    exporter.update(cx, |exporter, _| exporter.set_agreed(true));
+                }
                 let index = this.tabs.iter().position(|tab| tab.entity_id() == tab_id);
                 match index.filter(|_| closes) {
                     Some(index) if is_saving => this.remove_tab(index, window, cx),
                     // It has landed or failed in the meantime
-                    Some(index) => this.close(index, window, cx),
+                    Some(index) => this.close_on(index, window, cx),
                     None => {}
                 }
             })
@@ -2972,11 +3157,19 @@ impl Shell {
     pub fn close_tab(&mut self, tab_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.tabs.iter().position(|tab| tab.entity_id() == tab_id);
         if let Some(index) = index {
-            self.close(index, window, cx);
+            self.close_on(index, window, cx);
         }
     }
 
+    // The one place a single tab goes: its export stops here, and never without the user knowing
     fn remove_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tabs[index].clone();
+        let exporter = tab.exporter(cx);
+        if let Some(file) = exporter.read(cx).unagreed() {
+            self.ask_tab_export(tab, &file, window, cx);
+            return;
+        }
+        exporter.update(cx, Exporter::stop);
         self.tabs.remove(index);
         let next = if index < self.active || self.active == self.tabs.len() {
             self.active.saturating_sub(1)
@@ -3006,7 +3199,11 @@ impl Shell {
     fn close_tables(&mut self, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.tabs.get(self.active).cloned();
         self.tabs.retain(|tab| match tab {
-            OpenTab::Table(tab) => tab.read(cx).connection.connection_id != connection_id,
+            OpenTab::Table(tab) => {
+                let tab = tab.read(cx);
+                tab.connection.connection_id != connection_id
+                    || tab.exporter.read(cx).unagreed().is_some()
+            }
             OpenTab::Query(_) => true,
         });
         let place = self
@@ -3015,6 +3212,14 @@ impl Shell {
             .position(|tab| Some(tab) == active.as_ref());
         let last = self.tabs.len().saturating_sub(1);
         self.uncover(place.unwrap_or(self.active.min(last)), window, cx);
+
+        // An export that began after the question still asks
+        let left = self.tabs.iter().position(|tab| {
+            matches!(tab, OpenTab::Table(_)) && tab.connection(cx).connection_id == connection_id
+        });
+        if let Some(index) = left {
+            self.remove_tab(index, window, cx);
+        }
     }
 
     // A tab with unsaved text stays: closing many at once must not lose any
@@ -3032,16 +3237,22 @@ impl Shell {
         else {
             return;
         };
+        let exports = |tab: &OpenTab, cx: &App| tab.exporter(cx).read(cx).writes().is_some();
         let writes: Vec<OpenTab> = self
             .tabs
             .iter()
             .enumerate()
-            .filter(|(place, tab)| !range.contains(place) && tab.needs_write(cx))
+            .filter(|(place, tab)| {
+                !range.contains(place) && tab.needs_write(cx) && !exports(tab, cx)
+            })
             .map(|(_, tab)| tab.clone())
             .collect();
         let mut place = 0;
         self.tabs.retain(|tab| {
-            let stays = range.contains(&place) || tab.is_dirty(cx) || writes.contains(tab);
+            let stays = range.contains(&place)
+                || tab.is_dirty(cx)
+                || writes.contains(tab)
+                || exports(tab, cx);
             place += 1;
             stays
         });
@@ -3870,14 +4081,15 @@ fn shown_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String 
     format!("…{end}")
 }
 
-fn ask_still_saving(
+fn ask_close(
+    question: &str,
     what: &str,
     window: &mut Window,
     cx: &mut App,
 ) -> impl Future<Output = Option<usize>> + use<> {
     let answer = window.prompt(
         PromptLevel::Warning,
-        "Still saving. Close anyway?",
+        question,
         Some(what),
         &[PromptButton::ok("Close"), PromptButton::cancel("Cancel")],
         cx,

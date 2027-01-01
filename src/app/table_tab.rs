@@ -180,7 +180,8 @@ impl TableTab {
         let exporter = cx.new(|cx| {
             let engine = entry.connection.target.engine();
             let scopes = &[Scope::Filtered, Scope::Loaded, Scope::Marked];
-            Exporter::new(engine, table.name.clone(), scopes, window, cx)
+            let saves = entry.saves.clone();
+            Exporter::new(engine, table.name.clone(), scopes, saves, window, cx)
         });
         cx.subscribe(&exporter, Self::export).detach();
         cx.subscribe_in(&exporter, window, |this, _, _: &Answered, window, cx| {
