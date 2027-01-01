@@ -4042,6 +4042,24 @@ const ENDLESS_ORDERS: &str = "create view orders as with recursive n(id) as
      (select 1 union all select id + 1 from n where id < 300000000)
      select id from n where id <= 5000";
 
+// The view is not in the shown part of the tree, so `open_table` would not see it come
+fn open_endless(cx: &mut TestAppContext) -> Opening {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let file = root.path().join("till.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch(ENDLESS_ORDERS)
+        .unwrap();
+    let mut opened = Opened::quick(&format!("sqlite://{}", file.display()), None).unwrap();
+    opened.scratchpad = data.path().join("scratchpad.sql");
+    let opening = show(opened, root, data, Runtime::new().unwrap(), cx);
+    opening.wait_for_table("orders", cx);
+    opening.press("enter", cx);
+
+    opening
+}
+
 // The rows of the view go to a file in the returned folder
 fn start_export(opening: &Opening, cx: &mut TestAppContext) -> TempDir {
     let out = tempfile::tempdir().unwrap();
@@ -4081,7 +4099,7 @@ fn wait_for_no_window(cx: &mut TestAppContext) {
 // AND the folder of rows.csv is empty
 #[gpui_kit::test]
 fn quitting_during_an_export_asks_once(cx: &mut TestAppContext) {
-    let opening = open_table(ENDLESS_ORDERS, cx);
+    let opening = open_endless(cx);
     opening.with(cx, |window, cx| window.press("secondary-t", cx));
     opening.with(cx, |window, cx| window.input("select 1", cx));
     opening.go_to("orders", cx);
@@ -4112,7 +4130,7 @@ fn quitting_during_an_export_asks_once(cx: &mut TestAppContext) {
 // AND the window then closes without a question, and the folder of rows.csv is empty
 #[gpui_kit::test]
 fn closing_the_tab_of_an_export_asks(cx: &mut TestAppContext) {
-    let opening = open_table(ENDLESS_ORDERS, cx);
+    let opening = open_endless(cx);
     let out = start_export(&opening, cx);
 
     opening.with(cx, |window, cx| window.press("secondary-w", cx));
