@@ -662,6 +662,59 @@ async fn reads_a_cut_value_on_mysql() {
     assert_eq!(names, ["body", "id", "parent", "id"]);
 }
 
+// A FLOAT finds its row again, although MySQL takes 0.1 in a condition for another number.
+// GIVEN a table with FLOAT keys and long texts, and a child that points to its rows
+// WHEN a long text is read by the key of its row, and the filters between the two tables run
+// THEN each finds one row
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server"]
+async fn finds_a_row_by_a_float_on_mysql() {
+    let session = prepare(
+        "UNIDB_TEST_MYSQL",
+        &[
+            "drop table if exists float_child, float_parent",
+            "create table float_parent (f float, g float(10, 2), body longtext, primary key (f, g))",
+            "insert into float_parent values (0.1, 1234567.89, repeat('a', 100000)), (16777216, 0.1, repeat('b', 100000)),
+               (7.038530691851209e-26, 0, repeat('c', 100000)), (1e20, 1, repeat('d', 100000)), (0.3, 1, repeat('e', 100000))",
+            "create table float_child (id int primary key, f float, g float(10, 2), foreign key (f, g) references float_parent (f, g))",
+            "insert into float_child select row_number() over (order by f), f, g from float_parent",
+        ],
+    )
+    .await;
+
+    let found = cut_values(&session, Engine::MySql, "float_parent").await;
+    assert_eq!(found.len(), 5);
+    for (head, rows) in &found {
+        assert_eq!(rows.len(), 1, "{head:?}");
+    }
+
+    let catalog = Catalog::load(&session, Engine::MySql).await.unwrap();
+    let here = |name: &str| {
+        let schema = &catalog.current_schema;
+        catalog.table(Engine::MySql, schema, name).unwrap()
+    };
+    for (from, to) in [
+        ("float_child", "float_parent"),
+        ("float_parent", "float_child"),
+    ] {
+        let links = links(&catalog, here(from), Engine::MySql);
+        let seen = all(&session, &format!("select f, g from {from}")).await;
+        assert_eq!(seen.rows.len(), 5);
+        for row in &seen.rows {
+            let cell = |name: &str| row.get(usize::from(name == "g"));
+            let found = relations(&links, Engine::MySql, cell);
+            let [related] = [found.targets, found.sources].concat().try_into().unwrap();
+            let page = Page {
+                filter: related.filter,
+                ..Page::default()
+            };
+            let page = PageSql::new(here(to), Engine::MySql, &page).unwrap();
+            let seen = all(&session, &page.text).await;
+            assert_eq!(seen.rows.len(), 1, "{}: {:?}", page.text, seen.end);
+        }
+    }
+}
+
 // A document is laid out, and what only looks like one stays as it is.
 // GIVEN a document with entities, a text of its own between tags, and texts that are no document
 // WHEN each is laid out

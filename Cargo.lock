@@ -8346,6 +8346,7 @@ dependencies = [
  "keyring-core",
  "lsp-types",
  "mysql_async",
+ "mysql_common",
  "nix",
  "nucleo-matcher",
  "percent-encoding",

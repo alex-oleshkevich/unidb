@@ -1,6 +1,9 @@
-use mysql_async::consts::ColumnType;
-use mysql_async::prelude::Queryable as _;
-use mysql_async::{ClientIdentity, Conn, Error, Opts, OptsBuilder, SslOpts, Value};
+use mysql_async::consts::{ColumnFlags, ColumnType};
+use mysql_async::prelude::{Protocol, Queryable as _};
+use mysql_async::{
+    ClientIdentity, Conn, Error, Opts, OptsBuilder, QueryResult, SslOpts, Statement, Value,
+};
+use mysql_common::named_params::ParsedNamedParams;
 use secrecy::ExposeSecret as _;
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr};
@@ -11,20 +14,32 @@ use tokio::time::timeout;
 
 use super::MAX_MESSAGE_CHARS;
 use super::bridge::Bridge;
-use super::run::{Answer, Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
+use super::run::{Answer, Cell, Column, Kind, MAX_MESSAGES, Messages, ROUNDED, Sink};
 use super::{
     Access, CANCEL_TIMEOUT, Cancel, DbError, Engine, KEEPALIVE_AFTER, MAX_RESULT_LONG_BYTES,
     PING_TIMEOUT, Password, Server, Tls, first_word, only_reads, tls,
 };
 use crate::split::{Scan, Token};
+use crate::text::shortest;
 
 const BINARY_CHARSET: u16 = 63;
+// More decimals than a type can have: the server chooses them for each value
+const ANY_DECIMALS: u8 = 31;
+// No type is wider, and a hostile server names any width
+const MAX_DISPLAY_WIDTH: usize = 255;
 
 pub struct MySql {
     conn: Conn,
     server_id: String,
     access: Access,
     bridge: Option<Arc<Bridge>>,
+}
+
+// What a read-only connection asks the server before it sends a statement
+#[derive(Default)]
+struct Prepared {
+    statement: Option<Statement>,
+    warnings: Vec<String>,
 }
 
 pub struct Canceller {
@@ -44,6 +59,8 @@ const READ_ONLY_REFUSED: &str = "1792";
 // The client's own limit: left to the driver it is the server's limit for what the server takes,
 // 16 MB on MariaDB, and a longer row ends the connection
 const MAX_ROW_BYTES: usize = MAX_RESULT_LONG_BYTES;
+// A server lists no more of them by default: 64 on MariaDB, 1024 on MySQL
+const LISTED_WARNINGS: usize = 64;
 // All that a read-only connection sends. A list of what to refuse does not hold: MariaDB has
 // many statements that turn the mode off or slip past it, as SET STATEMENT, CALL and XA do
 const READING: [&str; 14] = [
@@ -199,16 +216,23 @@ impl MySql {
         matches!(timeout(PING_TIMEOUT, self.conn.ping()).await, Ok(Ok(())))
     }
 
+    fn is_mariadb(&self) -> bool {
+        self.conn.server_version().0 >= 10
+    }
+
     pub async fn run(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
-        let is_mariadb = self.conn.server_version().0 >= 10;
-        let mut result = self.statement(sql, sink).await;
+        let mut prepared = Prepared::default();
+        let mut result = self.statement(sql, &mut prepared, sink).await;
         let may_send = sink.settle().await;
         // A statement killed at the limit warns only about being killed
         let was_killed = sink.stopped() && (self.access == Access::ReadOnly || only_reads(sql));
-        let warned = self.conn.get_warnings();
-        if may_send && result.is_ok() && !was_killed && warned > 0 {
+        let warned = usize::from(self.conn.get_warnings());
+        if may_send && result.is_ok() && !was_killed {
+            let mut messages = prepared.warnings;
             // SHOW WARNINGS would change what the next statement sees, as in ROW_COUNT()
-            let messages = if sink.is_closed() {
+            let later = if warned == 0 {
+                Vec::new()
+            } else if sink.is_closed() && messages.is_empty() {
                 let noun = if warned == 1 { "warning" } else { "warnings" };
                 vec![format!(
                     "{warned} {noun}, not read: another statement follows"
@@ -216,80 +240,53 @@ impl MySql {
             } else {
                 self.warnings().await
             };
+            // A server repeats some of them when the prepared statement runs
+            messages.retain(|message| !later.contains(message));
+            messages.extend(later);
             sink.messages(messages).await;
+        }
+        // Without an answer to a cancel the session ends here anyway
+        if let Some(statement) = prepared.statement.filter(|_| may_send) {
+            let _ = self.conn.close(statement).await;
         }
         if let Err(error) = &mut result {
             error.connection_lost |=
-                !is_mariadb && error.code.as_deref() == Some(MYSQL_IDLE_TOO_LONG);
+                !self.is_mariadb() && error.code.as_deref() == Some(MYSQL_IDLE_TOO_LONG);
         }
 
         result
     }
 
-    async fn statement(&mut self, sql: &str, sink: &mut Sink) -> Result<Answer, DbError> {
+    async fn statement(
+        &mut self,
+        sql: &str,
+        prepared: &mut Prepared,
+        sink: &mut Sink,
+    ) -> Result<Answer, DbError> {
+        // Not where it can write: on MariaDB a prepare already runs some of the functions, and a
+        // deadlock in it would end the transaction before the statement
         if self.access == Access::ReadOnly {
-            self.guard(sql).await?;
+            self.guard(sql, prepared).await?;
         }
 
-        let droppable = self.access == Access::ReadOnly || only_reads(sql);
-        let mut result = self
+        let access = self.access;
+        // A prepared statement sends a FLOAT as it is stored, and a plain one six digits of it
+        let exact = prepared.statement.as_ref();
+        if let Some(exact) = exact.filter(|statement| has_exact(statement, sql)) {
+            let result = self
+                .conn
+                .exec_iter(exact, ())
+                .await
+                .map_err(|error| db_error(error, sql))?;
+            return read(result, sql, access, true, sink).await;
+        }
+        let result = self
             .conn
             .query_iter(sql)
             .await
             .map_err(|error| db_error(error, sql))?;
-        let has_rows = !result.columns_ref().is_empty();
-        let answer = Answer {
-            affected: (!has_rows).then(|| result.affected_rows()),
-            may_have_written: self.access == Access::Write,
-            // Without a table to read, KILL QUERY only cuts sleep() short, and no error tells it
-            is_cut: *sink.stop_asked.borrow()
-                && (self.access == Access::ReadOnly || may_hide_stop(sql, has_rows)),
-        };
-        let columns: Vec<Column> = result
-            .columns_ref()
-            .iter()
-            .map(|column| Column {
-                name: column.name_str().into_owned(),
-                type_name: type_name(column.column_type(), column.character_set()).to_string(),
-            })
-            .collect();
-        let kinds: Vec<Kind> = result
-            .columns_ref()
-            .iter()
-            .map(|column| kind(column.column_type(), column.character_set()))
-            .collect();
-        if columns.is_empty() {
-            result
-                .drop_result()
-                .await
-                .map_err(|error| db_error(error, sql))?;
-            return Ok(answer);
-        }
-        sink.columns(columns).await;
 
-        loop {
-            match result.next().await {
-                Ok(Some(row)) => {
-                    let cells = row
-                        .unwrap()
-                        .into_iter()
-                        .zip(&kinds)
-                        .map(|(value, kind)| cell(value, *kind, sink))
-                        .collect();
-                    if !sink.row(cells).await && droppable {
-                        sink.drop_rest();
-                    }
-                }
-                Ok(None) => break,
-                Err(error) => return Err(db_error(error, sql)),
-            }
-        }
-        result
-            .drop_result()
-            .await
-            .map_err(|error| db_error(error, sql))?;
-
-        Ok(answer)
+        read(result, sql, access, false, sink).await
     }
 
     // Read once the rows of a run's last statement are through; the statement is not sent again
@@ -332,17 +329,35 @@ impl MySql {
         Ok(())
     }
 
-    async fn guard(&mut self, sql: &str) -> Result<(), DbError> {
+    async fn guard(&mut self, sql: &str, prepared: &mut Prepared) -> Result<(), DbError> {
+        self.prepare(sql, prepared).await?;
+
+        // A prepare without a warning on MariaDB leaves the list of the statement before, so the
+        // list is cleared and made again. Few statements clear it; this one keeps FOUND_ROWS()
+        if !prepared.warnings.is_empty() && self.is_mariadb() {
+            self.conn
+                .query_drop("SHOW CREATE TABLE information_schema.engines")
+                .await
+                .map_err(|error| db_error(error, ""))?;
+            if let Some(statement) = prepared.statement.take() {
+                let closed = self.conn.close(statement).await;
+                closed.map_err(|error| db_error(error, ""))?;
+            }
+            self.prepare(sql, prepared).await?;
+        }
+
+        // Once more, for a function in the prepare can also lift the mode
+        self.forbid_writes().await
+    }
+
+    async fn prepare(&mut self, sql: &str, prepared: &mut Prepared) -> Result<(), DbError> {
+        // On MariaDB a prepare runs some of the functions, and one of them may write
+        self.forbid_writes().await?;
         // The driver always allows several statements in one text; a prepare on the server does not
-        let statement = self
-            .conn
-            .prep(sql)
-            .await
-            .map_err(|error| db_error(error, sql))?;
-        self.conn
-            .close(statement)
-            .await
-            .map_err(|error| db_error(error, sql))?;
+        let statement = self.conn.prep(sql).await;
+        let statement = statement.map_err(|error| db_error(error, sql))?;
+        let is_exact = has_exact(&statement, sql);
+        prepared.statement = Some(statement);
 
         // After the prepare, so that a mistake in the words is told by the server
         if !is_reading(sql) {
@@ -355,19 +370,119 @@ impl MySql {
             });
         }
 
-        // With completion_type=1 a plain ROLLBACK opens the next transaction, one that can write
-        for step in [
+        // Running the prepared statement does not repeat all of them
+        if is_exact {
+            let mut messages = Messages::default();
+            self.read_warnings(0, &mut messages)
+                .await
+                .map_err(|error| db_error(error, ""))?;
+            prepared.warnings = messages.take();
+            // To ask how many there were would change FOUND_ROWS() for the statement
+            if prepared.warnings.len() >= LISTED_WARNINGS {
+                let line = "More warnings may have been left out";
+                prepared.warnings.push(line.into());
+            }
+        }
+
+        Ok(())
+    }
+
+    // With completion_type=1 a plain ROLLBACK opens the next transaction, one that can write
+    async fn forbid_writes(&mut self) -> Result<(), DbError> {
+        // Not in one text: a KILL QUERY between the two takes away the answer to the second
+        for sql in [
             "ROLLBACK AND NO CHAIN NO RELEASE",
             "SET SESSION TRANSACTION READ ONLY",
         ] {
             self.conn
-                .query_drop(step)
+                .query_drop(sql)
                 .await
                 .map_err(|error| db_error(error, ""))?;
         }
 
         Ok(())
     }
+}
+
+async fn read<P: Protocol>(
+    mut result: QueryResult<'_, '_, P>,
+    sql: &str,
+    access: Access,
+    is_exact: bool,
+    sink: &mut Sink,
+) -> Result<Answer, DbError> {
+    let droppable = access == Access::ReadOnly || only_reads(sql);
+    let described = result.columns().unwrap_or_default();
+    let has_rows = !described.is_empty();
+    let answer = Answer {
+        affected: (!has_rows).then(|| result.affected_rows()),
+        may_have_written: access == Access::Write,
+        // Without a table to read, KILL QUERY only cuts sleep() short, and no error tells it
+        is_cut: *sink.stop_asked.borrow()
+            && (access == Access::ReadOnly || may_hide_stop(sql, has_rows)),
+    };
+    if !has_rows {
+        result
+            .drop_result()
+            .await
+            .map_err(|error| db_error(error, sql))?;
+        return Ok(answer);
+    }
+
+    let columns = described
+        .iter()
+        .map(|column| {
+            let type_name = type_name(column.column_type(), column.character_set());
+            Column {
+                name: column.name_str().into_owned(),
+                type_name: if !is_exact && is_rounded_as_text(column) {
+                    format!("{type_name}{ROUNDED}")
+                } else {
+                    type_name.to_string()
+                },
+            }
+        })
+        .collect();
+    sink.columns(columns).await;
+
+    loop {
+        match result.next().await {
+            Ok(Some(row)) => {
+                let cells = row
+                    .unwrap()
+                    .into_iter()
+                    .zip(&*described)
+                    .map(|(value, column)| cell(value, column, sink))
+                    .collect();
+                if !sink.row(cells).await && droppable {
+                    sink.drop_rest();
+                }
+            }
+            Ok(None) => break,
+            Err(error) => return Err(db_error(error, sql)),
+        }
+    }
+    result
+        .drop_result()
+        .await
+        .map_err(|error| db_error(error, sql))?;
+
+    Ok(answer)
+}
+
+fn has_exact(statement: &Statement, sql: &str) -> bool {
+    statement.columns().iter().any(is_rounded_as_text)
+        && statement.num_params() == 0
+        && is_sent_as_written(sql)
+}
+
+// The driver prepares another text when it takes a part of this one, as :name, for a parameter
+fn is_sent_as_written(sql: &str) -> bool {
+    ParsedNamedParams::parse(sql.as_bytes()).is_ok_and(|parsed| parsed.params().is_empty())
+}
+
+fn is_rounded_as_text(column: &mysql_async::Column) -> bool {
+    column.column_type() == ColumnType::MYSQL_TYPE_FLOAT && column.decimals() >= ANY_DECIMALS
 }
 
 // A write is not among them: MySQL saves what it had, and says so
@@ -429,25 +544,99 @@ fn sets_the_session(sql: &str, mut scan: Scan) -> bool {
     }
 }
 
-fn cell(value: Value, kind: Kind, sink: &mut Sink) -> Cell {
-    let text = |text: &str, sink: &mut Sink| Cell::text(text, sink.cap(text.len()));
+fn cell(value: Value, column: &mysql_async::Column, sink: &mut Sink) -> Cell {
+    let Some(bytes) = printed(value, column) else {
+        return Cell::Null;
+    };
 
-    match value {
-        Value::NULL => Cell::Null,
-        Value::Bytes(bytes) => match kind {
-            Kind::Bytes => Cell::bytes(&bytes, sink.cap(bytes.len())),
-            Kind::Number => {
-                let number = String::from_utf8_lossy(&bytes);
-                Cell::number(&number, sink.cap(number.len()))
-            }
-            Kind::Text => match str::from_utf8(&bytes) {
-                Ok(value) => text(value, sink),
-                // Letters put in for the broken ones would pass for the value
-                Err(_) => Cell::bytes(&bytes, sink.cap(bytes.len())),
-            },
+    let cap = sink.cap(bytes.len());
+    match kind(column.column_type(), column.character_set()) {
+        Kind::Bytes => Cell::bytes(&bytes, cap),
+        Kind::Number => Cell::number(&String::from_utf8_lossy(&bytes), cap),
+        Kind::Text => match str::from_utf8(&bytes) {
+            Ok(text) => Cell::text(text, cap),
+            // Letters put in for the broken ones would pass for the value
+            Err(_) => Cell::bytes(&bytes, cap),
         },
-        value => text(value.as_sql(true).trim_matches('\''), sink),
     }
+}
+
+// The value as the server prints it for a plain statement, but for a FLOAT, which comes whole.
+// None for NULL
+fn printed(value: Value, column: &mysql_async::Column) -> Option<Vec<u8>> {
+    let decimals = column.decimals();
+    let text = match value {
+        Value::NULL => return None,
+        Value::Bytes(bytes) => return Some(bytes),
+        Value::Int(number) => number.to_string(),
+        Value::UInt(number) => number.to_string(),
+        Value::Float(number) => float(number, decimals),
+        Value::Double(number) if decimals < ANY_DECIMALS => fixed(number, decimals),
+        Value::Double(number) => shortest(number),
+        Value::Date(year, month, day, hour, minute, second, micros) => {
+            let date = format!("{year:04}-{month:02}-{day:02}");
+            if column.column_type() == ColumnType::MYSQL_TYPE_DATE {
+                date
+            } else {
+                let fraction = fraction(micros, decimals);
+                format!("{date} {hour:02}:{minute:02}:{second:02}{fraction}")
+            }
+        }
+        Value::Time(is_negative, days, hours, minutes, seconds, micros) => {
+            let sign = if is_negative { "-" } else { "" };
+            let hours = u64::from(days) * 24 + u64::from(hours);
+            let fraction = fraction(micros, decimals);
+            format!("{sign}{hours:02}:{minutes:02}:{seconds:02}{fraction}")
+        }
+    };
+
+    let is_filled = column.flags().contains(ColumnFlags::ZEROFILL_FLAG);
+    let width = if is_filled {
+        (column.column_length() as usize).min(MAX_DISPLAY_WIDTH)
+    } else {
+        0
+    };
+    Some(format!("{text:0>width$}").into_bytes())
+}
+
+// The shortest text that the server reads as the same number. It reads a DOUBLE first: for a few
+// numbers that one rounds to the FLOAT next to it, and one above the largest FLOAT is refused
+fn float(number: f32, decimals: u8) -> String {
+    let is_same = |text: &String| {
+        text.parse::<f64>()
+            .is_ok_and(|read| read as f32 == number && read.abs() <= f64::from(f32::MAX))
+    };
+    let fixed = (decimals < ANY_DECIMALS).then(|| fixed(f64::from(number), decimals));
+
+    fixed
+        .into_iter()
+        .chain([shortest(number)])
+        .find(is_same)
+        .unwrap_or_else(|| shortest(f64::from(number)))
+}
+
+// Zeros follow the last digit that tells the number from the next one
+fn fixed(number: f64, decimals: u8) -> String {
+    let short = number.to_string();
+    let (whole, part) = short.split_once('.').unwrap_or((&short, ""));
+    let decimals = usize::from(decimals);
+
+    if part.len() > decimals {
+        format!("{number:.decimals$}")
+    } else if decimals == 0 {
+        short
+    } else {
+        format!("{whole}.{part:0<decimals$}")
+    }
+}
+
+fn fraction(micros: u32, decimals: u8) -> String {
+    let digits = usize::from(decimals.min(6));
+    if digits == 0 {
+        return String::new();
+    }
+
+    format!(".{}", &format!("{micros:06}")[..digits])
 }
 
 fn kind(column_type: ColumnType, charset: u16) -> Kind {
