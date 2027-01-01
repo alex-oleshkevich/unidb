@@ -377,7 +377,7 @@ impl Opening {
     }
 
     // What the keyboard sends for a key that was down before: repeats, then the release
-    fn hold(&self, key: &str, cx: &mut TestAppContext) {
+    fn hold(&self, key: &'static str, cx: &mut TestAppContext) {
         let keystroke = Keystroke::parse(key).unwrap();
         self.with(cx, |window, cx| {
             for _ in 0..3 {
