@@ -3354,7 +3354,10 @@ fn a_file_on_a_server_opens_or_is_copied(cx: &mut TestAppContext) {
     });
     opening.press("escape", cx);
     steps_shown(&opening, cx);
-    opening.type_into("SSH host", &lab.plain, cx);
+    opening.type_into("SSH host", "", cx);
+    opening.press("secondary-a", cx);
+    opening.with(cx, |window, cx| window.input(&lab.plain, cx));
+    assert_eq!(opening.value("SSH host", cx), lab.plain);
     opening.with(cx, |window, cx| window.click(("sign-in", 0_usize), cx));
     opening.with(cx, |window, cx| window.click(("page", 0_usize), cx));
 

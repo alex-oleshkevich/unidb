@@ -667,15 +667,16 @@ fn write_forever() -> String {
 // On a file that is only read, "begin immediate" alone passes
 fn can_write(lab: &Lab, host: &str, path: &str) -> bool {
     let program = "import sqlite3, sys; db = sqlite3.connect(sys.argv[1], timeout=0, \
-                   isolation_level=None); db.execute('begin immediate'); \
-                   db.execute('create table probe (a)'); db.execute('rollback'); print('yes')";
+                   isolation_level=None); db.execute(\"begin immediate\"); \
+                   db.execute(\"create table probe (a)\"); db.execute(\"rollback\"); print(\"yes\")";
     let script = format!(
         "python3 -c {} {} 2>/dev/null || true",
         quoted(program),
         quoted(path)
     );
 
-    lab.there(host, &script, b"") == "yes\n"
+    // After the greeting of a shell
+    lab.there(host, &script, b"").ends_with("yes\n")
 }
 
 // Whatever ends the session, nothing there holds the file.

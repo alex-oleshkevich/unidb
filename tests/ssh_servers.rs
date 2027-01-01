@@ -465,7 +465,8 @@ async fn cancels_through_the_tunnel() {
             .await
             .unwrap();
         assert!(matches!(seen.end, Some(End::Cancelled)), "{seen:?}");
-        assert_eq!(all(&session, "select 1").await.texts(), [["1"]]);
+        let seen = all(&session, "select 1").await;
+        assert_eq!(seen.texts(), [["1"]], "{sleep}: {seen:?}");
     }
 }
 
