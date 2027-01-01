@@ -160,7 +160,15 @@ pub fn table(
 ) -> String {
     let names: Vec<String> = order
         .iter()
-        .map(|column| line(&columns[*column].name))
+        .map(|column| {
+            let column = &columns[*column];
+            let sign = if column.is_rounded() {
+                " (rounded)"
+            } else {
+                ""
+            };
+            line(&column.name) + sign
+        })
         .collect();
     let numbers: Vec<bool> = order
         .iter()

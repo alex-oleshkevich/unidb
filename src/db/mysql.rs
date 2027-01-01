@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 use super::MAX_MESSAGE_CHARS;
 use super::bridge::Bridge;
-use super::run::{Answer, Cell, Column, Kind, MAX_MESSAGES, Messages, Sink};
+use super::run::{Answer, Cell, Column, Kind, MAX_MESSAGES, Messages, ROUNDED, Sink};
 use super::{
     Access, CANCEL_TIMEOUT, Cancel, DbError, Engine, KEEPALIVE_AFTER, MAX_RESULT_LONG_BYTES,
     PING_TIMEOUT, Password, Server, Tls, first_word, only_reads, tls,
@@ -395,7 +395,7 @@ async fn read<P: Protocol>(
             Column {
                 name: column.name_str().into_owned(),
                 type_name: if !is_exact && is_rounded_as_text(column) {
-                    format!("{type_name} (rounded)")
+                    format!("{type_name}{ROUNDED}")
                 } else {
                     type_name.to_string()
                 },

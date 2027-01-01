@@ -135,3 +135,20 @@ fn writes_the_local_time() {
         assert_eq!(local_time(text, &zone), None, "{text}");
     }
 }
+
+// A number that the server rounded is not taken for the stored one.
+// GIVEN a column whose FLOAT came rounded, and one that came whole
+// WHEN the result is written as text
+// THEN only the name of the first one says so
+#[test]
+fn a_rounded_column_says_so() {
+    let columns = [column("reading", "float (rounded)"), column("id", "float")];
+    let row = Arc::new(vec![
+        Cell::Number("16777200".into()),
+        Cell::Number("1".into()),
+    ]);
+
+    let text = table(&columns, &[0, 1], &[row], 1, 1_000);
+
+    assert!(text.starts_with(" reading (rounded) | id\n"), "{text}");
+}
